@@ -80,8 +80,11 @@ _DIA_RE_TAIL = re.compile(r"^(\d{3,4})\s*(?:DIA|dia|Ø|ø)$")
 # match: "C2 (ABOVE)" / "H-C2 (BELOW)" for transfer columns, and
 # "800x800 CIS" / "1130 Ø CIS" where CIS = "cast in situ". Strip these
 # trailing markers before classifying so the spec regexes still apply
-# unchanged.
-_LEVEL_SUFFIX_RE = re.compile(r"\s*\((?:ABOVE|BELOW)\)\s*$", re.IGNORECASE)
+# unchanged. The ABOVE/BELOW marker also flags the *storey* — only
+# (ABOVE) is the current floor we model; (BELOW) belongs to the floor
+# beneath, so its (type, dim) pair is consumed but discarded before
+# column binding.
+_LEVEL_SUFFIX_RE = re.compile(r"\s*\((?P<marker>ABOVE|BELOW)\)\s*$", re.IGNORECASE)
 _CIS_SUFFIX_RE   = re.compile(r"\s+CIS\s*$", re.IGNORECASE)
 
 
@@ -115,13 +118,19 @@ def _classify_text(s: str) -> tuple[str, dict] | None:
     Beam-tag prefixes (SB, RCB, GB, …) match the spec's permissive
     type-code regex but never label columns — v4's column_annotator
     already centralises that prefix list, so we reuse it.
+
+    Type-code payloads also carry ``is_below`` — True when the original
+    text ended in "(BELOW)". Used downstream to discard the lower-storey
+    pair after type↔dim matching consumes its dim.
     """
     s = (s or "").strip()
     if not s:
         return None
+    suffix_match = _LEVEL_SUFFIX_RE.search(s)
+    is_below = bool(suffix_match and suffix_match.group("marker").upper() == "BELOW")
     s_typed = _LEVEL_SUFFIX_RE.sub("", s).strip()
     if _TYPE_RE.match(s_typed) and not _BEAM_MARK_PREFIX.match(s_typed):
-        return "type", {"label": s_typed}
+        return "type", {"label": s_typed, "is_below": is_below}
     s_dim = _CIS_SUFFIX_RE.sub("", s).strip()
     m = _RECT_RE.match(s_dim)
     if m:
@@ -402,8 +411,18 @@ async def extract_enlarged(
     # The pair's pixel anchor is the *type-code* position — the dim text
     # typically sits a glyph or two further out, and pulling the anchor to
     # the midpoint can push the pair past the 2×bbox-diagonal column radius.
+    #
+    # (BELOW)-marked types are SKIPPED here even though they consumed
+    # their dim during the matching above. That is deliberate: the
+    # consumed dim becomes unavailable to the (ABOVE) sibling type, so
+    # each storey's annotation pairs cleanly with its own dim. Discarding
+    # the (BELOW) pair after consumption is what keeps the column at
+    # this storey (the (ABOVE) one) without the lower-floor's section
+    # leaking into the recipe.
     pairs: list[dict] = []
     for ti, tt in enumerate(types):
+        if tt["payload"].get("is_below"):
+            continue
         di = type_dim.get(ti)
         if di is not None:
             dd = dims[di]
