@@ -870,6 +870,22 @@ class PipelineOrchestrator:
                 )
             # else: label only, no dim → leave the v4-derived geometry alone.
 
+        # Drop canonical -00 YOLO detections that found no annotation
+        # anywhere (neither v4 column_annotator on -00, nor v5 cross-page
+        # lookup on -01..04). With every consultant column carrying a
+        # type-mark on at least one of its drawings, an unannotated YOLO
+        # detection at this stage is a false positive (logo, dimension
+        # bubble, schedule cell). Keeping them would leak phantom 800×800
+        # square columns into Revit at fictitious grid intersections.
+        kept = [c for c in cols if c.get("type_mark")]
+        dropped = len(cols) - len(kept)
+        if dropped:
+            logger.info(
+                f"v5 stamp: dropped {dropped} canonical column(s) with "
+                "no annotation match (likely YOLO false positives on -00)"
+            )
+            recipe["columns"] = kept
+
         return [review_to_dict(r) for r in review]
 
 
