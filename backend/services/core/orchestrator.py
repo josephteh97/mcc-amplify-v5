@@ -34,7 +34,10 @@ from loguru import logger
 from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import format_column_symbol
 from backend.services.yolo_runner import load_yolo
-from backend.services.enlarged_plan_extractor import extract_enlarged
+from backend.services.enlarged_plan_extractor import (
+    FLAG_ORPHAN_ANNOTATION,
+    extract_enlarged,
+)
 from backend.services.cross_page_mapper import (
     map_enlarged_to_canonical,
     review_to_dict,
@@ -80,6 +83,138 @@ from backend.chat_agent.pipeline_observer import observer
 def _drop_by_id(seq: list[dict], dropped_ids: set[int]) -> list[dict]:
     """Filter dicts out of *seq* whose Python id() is in *dropped_ids*."""
     return [d for d in seq if id(d) not in dropped_ids]
+
+
+def _world_to_pixel(
+    x_mm: float, y_mm: float, grid_info: dict,
+) -> tuple[float, float]:
+    """Inverse of GridDetector.pixel_to_world. Image-down convention."""
+    def _interp(world_mm: float, lines_px: list, spacings_mm: list) -> float:
+        if not lines_px:
+            return 0.0
+        cum = 0.0
+        for i, sp in enumerate(spacings_mm):
+            if world_mm < cum + sp:
+                cell_frac = (world_mm - cum) / sp if sp > 0 else 0
+                cell_px   = lines_px[i + 1] - lines_px[i] if i + 1 < len(lines_px) else 0
+                return lines_px[i] + cell_frac * cell_px
+            cum += sp
+        return lines_px[-1]
+    return (
+        _interp(x_mm, grid_info.get("x_lines_px", []),
+                      grid_info.get("x_spacings_mm", [])),
+        _interp(y_mm, grid_info.get("y_lines_px", []),
+                      grid_info.get("y_spacings_mm", [])),
+    )
+
+
+def _validate_canonical_via_paths(
+    cols:        list[dict],
+    vector_data: dict,
+    image_data:  dict,
+    grid_info:   dict,
+    search_px:    float = 25.0,
+    min_side_mm:  float = 200.0,
+    max_side_mm:  float = 2000.0,
+    min_aspect:   float = 0.4,
+    max_aspect:   float = 2.5,
+) -> tuple[list[dict], int]:
+    """Pass-A: confirm each canonical column has a column-shape vector
+    path nearby. Drops detections at empty grid intersections (slab
+    voids, stair openings, schedule cells) that YOLO falsely classified
+    as columns. Accepts both filled and outline-only closed shapes —
+    real columns aren't always shaded.
+    """
+    paths = vector_data.get("paths") or []
+    if not paths or not cols:
+        return cols, 0
+
+    page_rect = vector_data.get("page_rect", [0, 0, 0, 0])
+    disp_w_pt = max(page_rect[2] - page_rect[0], 1.0)
+    disp_h_pt = max(page_rect[3] - page_rect[1], 1.0)
+    rotation  = int(vector_data.get("page_rotation", 0))
+    dpi       = float(image_data.get("dpi", 300))
+    scale     = dpi / 72.0
+    px_per_mm = grid_info.get("pixels_per_mm", 0.0) or 0.0
+    if px_per_mm <= 0:
+        return cols, 0
+
+    min_side_px = min_side_mm * px_per_mm
+    max_side_px = max_side_mm * px_per_mm
+
+    # Pre-compute path centres in image-pixel space, filtered to
+    # column-typical sizes. ~73k paths → ~500 candidates after filter.
+    candidates: list[tuple[float, float]] = []
+    for p in paths:
+        rect = p.get("rect")
+        if rect is None:
+            continue
+        try:
+            x0 = float(getattr(rect, "x0", rect[0]))
+            y0 = float(getattr(rect, "y0", rect[1]))
+            x1 = float(getattr(rect, "x1", rect[2]))
+            y1 = float(getattr(rect, "y1", rect[3]))
+        except (TypeError, IndexError, AttributeError):
+            continue
+        ix_list, iy_list = [], []
+        for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            if rotation == 90:
+                ix_list.append((disp_w_pt - cy) * scale)
+                iy_list.append(cx * scale)
+            elif rotation == 180:
+                ix_list.append((disp_w_pt - cx) * scale)
+                iy_list.append((disp_h_pt - cy) * scale)
+            elif rotation == 270:
+                ix_list.append(cy * scale)
+                iy_list.append((disp_h_pt - cx) * scale)
+            else:
+                ix_list.append(cx * scale)
+                iy_list.append(cy * scale)
+        ix0, iy0 = min(ix_list), min(iy_list)
+        ix1, iy1 = max(ix_list), max(iy_list)
+        w = ix1 - ix0
+        h = iy1 - iy0
+        if w < min_side_px or w > max_side_px:
+            continue
+        if h < min_side_px or h > max_side_px:
+            continue
+        # Require roughly column-shaped aspect ratio — beam tags, lintels,
+        # and dimension-string boxes are very elongated; real columns are
+        # within a 1:2.5 ratio either way.
+        aspect = w / h if h > 0 else 0
+        if aspect < min_aspect or aspect > max_aspect:
+            continue
+        candidates.append(((ix0 + ix1) / 2.0, (iy0 + iy1) / 2.0))
+
+    if not candidates:
+        logger.warning(
+            f"v5 path-validation: 0 column-shaped paths in vector data "
+            f"({min_side_mm:.0f}-{max_side_mm:.0f} mm range) — keeping all"
+        )
+        return cols, 0
+
+    total_y_mm = sum(grid_info.get("y_spacings_mm", []) or [0.0])
+
+    kept = []
+    for col in cols:
+        # Skip orphan-synthesised columns — they're already
+        # annotation-validated (text pair found). Their recipe position
+        # sits at the text anchor, often offset from the actual column
+        # drawing, so the path-distance check would falsely drop them.
+        if FLAG_ORPHAN_ANNOTATION in (col.get("flags") or []):
+            kept.append(col)
+            continue
+        x_mm = float(col.get("location", {}).get("x", 0.0))
+        y_mm = float(col.get("location", {}).get("y", 0.0))
+        # Recipe Y is Revit-up; flip to image-down for grid_info lookup.
+        y_image_mm = total_y_mm - y_mm
+        x_px, y_px = _world_to_pixel(x_mm, y_image_mm, grid_info)
+        for cx_px, cy_px in candidates:
+            if abs(cx_px - x_px) <= search_px and abs(cy_px - y_px) <= search_px:
+                kept.append(col)
+                break
+
+    return kept, len(cols) - len(kept)
 
 
 class PipelineOrchestrator:
@@ -459,6 +594,7 @@ class PipelineOrchestrator:
                 progress(80, "v5 enlarged-quadrant stamp pass…")
                 review_entries = await self._v5_stamp_columns(
                     recipe, grid_info, enlarged_paths, job_id,
+                    vector_data=vector_data, image_data=image_data,
                 )
                 parsed_overall = parse_filename(pdf_filename) if pdf_filename else None
                 storey_stem = parsed_overall.stem if parsed_overall else job_id
@@ -776,12 +912,21 @@ class PipelineOrchestrator:
         overall_grid_info: dict,
         enlarged_paths:   list[str],
         job_id:           str,
+        vector_data:      dict | None = None,
+        image_data:       dict | None = None,
     ) -> list[dict]:
         """v5 Phase 4 stamp pass: copy (label, shape, dim_x, dim_y, diameter)
         from the four enlarged-quadrant pages onto the canonical -00 column
         recipe entries via the cross-page mapper. Returns the list of
         review-entry dicts (label_missing + label_conflict cases) to be
         written to ``data/models/rvt/{job_id}_review.json``.
+
+        When ``vector_data`` and ``image_data`` are supplied, runs a Pass-A
+        vector-path validation: drops canonical YOLO detections at grid
+        intersections that have no column-shape vector path drawn there
+        (slab voids, stair openings, schedule cells the YOLO mistook for
+        columns). Real columns are kept whether they're filled or just
+        outlined.
         """
         cols = recipe.get("columns", [])
         if not cols:
@@ -870,19 +1015,44 @@ class PipelineOrchestrator:
                 )
             # else: label only, no dim → leave the v4-derived geometry alone.
 
-        # Drop canonical -00 YOLO detections that found no annotation
-        # anywhere (neither v4 column_annotator on -00, nor v5 cross-page
-        # lookup on -01..04). With every consultant column carrying a
-        # type-mark on at least one of its drawings, an unannotated YOLO
-        # detection at this stage is a false positive (logo, dimension
-        # bubble, schedule cell). Keeping them would leak phantom 800×800
-        # square columns into Revit at fictitious grid intersections.
-        kept = [c for c in cols if c.get("type_mark")]
+        # Pass-A vector-path validation: confirm a column-shape vector
+        # path exists at each canonical position. Drops false positives
+        # at empty grid intersections (slab voids, stair openings,
+        # schedule cells) the YOLO model picked up. Orphan-flagged
+        # columns are skipped — they're already annotation-validated
+        # and their recipe position sits at the text anchor, not the
+        # column drawing, so a path-distance check would falsely drop
+        # real round columns the YOLO missed.
+        if vector_data is not None and image_data is not None:
+            cols, n_path_dropped = _validate_canonical_via_paths(
+                cols, vector_data, image_data, overall_grid_info,
+            )
+            if n_path_dropped:
+                logger.info(
+                    f"v5 path-validation: dropped {n_path_dropped} canonical "
+                    "column(s) with no column-shape vector path nearby"
+                )
+                recipe["columns"] = cols
+
+        # Drop canonical -00 YOLO detections that v5's cross-page mapper
+        # did NOT confirm. The discriminator is whether `Parameters.Symbol`
+        # has a v5 type-mark prefix (e.g. "C2 800x800mm") rather than the
+        # bare v4-default form ("800x800mm" / "Φ1130"). Every real column
+        # in the consultant's drawings carries a label on at least one
+        # quadrant page; a column reaching the recipe still without a v5
+        # prefix is either a YOLO false positive on -00 (logo, dimension
+        # bubble, schedule cell) or a v4-column_annotator mis-attribution
+        # — neither describes a real Revit column.
+        def _v5_confirmed(c: dict) -> bool:
+            sym = (c.get("Parameters") or {}).get("Symbol") or ""
+            return " " in sym  # presence of "{label} {size}" space separator
+        kept = [c for c in cols if _v5_confirmed(c)]
         dropped = len(cols) - len(kept)
         if dropped:
             logger.info(
-                f"v5 stamp: dropped {dropped} canonical column(s) with "
-                "no annotation match (likely YOLO false positives on -00)"
+                f"v5 stamp: dropped {dropped} canonical column(s) without "
+                "a v5 type-mark prefix (YOLO false positives or unconfirmed "
+                "v4 attributions)"
             )
             recipe["columns"] = kept
 
