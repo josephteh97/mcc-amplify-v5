@@ -173,6 +173,48 @@ def _dedupe_column_detections(dets: list[dict]) -> list[dict]:
     return kept
 
 
+def propagate_label_dims(cols: list, scope: str = "page") -> int:
+    """For each unique type-code label in ``cols``, pick the first
+    instance that has explicit dimensions as the prototype, and copy its
+    (shape, dims) onto every same-label instance that has only a label.
+
+    Consultant convention: a type code is a contract — every "C9" on a
+    storey is the same section. Most instances carry only the label
+    (the diameter or W×D is implied by the schedule), and the small
+    fraction of instances that DO carry a dim text becomes the
+    propagation prototype for the rest. Without this pass, the C# add-in
+    falls back to v4's 800×800 default for every dimension-less labelled
+    column — wrong section in Revit.
+
+    Used both per-enlarged-page (inside extract_enlarged) and
+    across all four pages (inside the cross-page mapper) — same
+    algorithm, just a wider input set the second time.
+
+    `scope` ("page" / "cross-page") is appended to the
+    `dim_from_label_consensus_{scope}` flag so reviewers can tell which
+    pass filled the column.
+    """
+    proto: dict[str, tuple] = {}
+    for c in cols:
+        if not c.label or c.label in proto:
+            continue
+        if c.diameter_mm is not None or (c.dim_x_mm is not None and c.dim_y_mm is not None):
+            proto[c.label] = (c.shape, c.dim_x_mm, c.dim_y_mm, c.diameter_mm)
+    n = 0
+    for c in cols:
+        if not c.label:
+            continue
+        if c.diameter_mm is not None or (c.dim_x_mm is not None and c.dim_y_mm is not None):
+            continue
+        p = proto.get(c.label)
+        if p is None:
+            continue
+        c.shape, c.dim_x_mm, c.dim_y_mm, c.diameter_mm = p
+        c.flags.append(f"dim_from_label_consensus_{scope}")
+        n += 1
+    return n
+
+
 def _resolve_orientation(
     label: str,
     ax: float, ay: float,
@@ -426,12 +468,14 @@ async def extract_enlarged(
                 col.flags.append(flag)
         out.append(col)
 
+    n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
     logger.info(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out)} labelled "
         f"(dropped {n_dropped_unmatched} unmatched), "
-        f"{n_dim} dim'd, {len(types)} type-codes, {len(dims)} dim-codes "
+        f"{n_dim} dim'd (+{n_propagated} from label consensus), "
+        f"{len(types)} type-codes, {len(dims)} dim-codes "
         f"(grid residual {residual:.2f} px)"
     )
     return EnlargedExtractionResult(

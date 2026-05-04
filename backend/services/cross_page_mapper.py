@@ -41,6 +41,7 @@ from loguru import logger
 from backend.services.enlarged_plan_extractor import (
     EnlargedExtractionResult,
     LabelledColumn,
+    propagate_label_dims,
 )
 
 # PLAN spec: 50 mm. In practice each page's GridDetector locates the grid
@@ -173,6 +174,21 @@ def map_enlarged_to_canonical(
     """Stamp enlarged-page (label, shape, dims) onto each canonical -00
     column. Returns the stamped column list plus a review-entry list for
     label_missing and label_conflict cases."""
+
+    # ── Step 0: cross-page label→dim consensus ────────────────────────────
+    # The per-page pass inside extract_enlarged already filled label-only
+    # columns from any same-label sibling on the same page. Run the same
+    # propagation across ALL four pages now, so e.g. a "C9 / 1130 Ø"
+    # annotation that only appears on -02 fills every label-only "C9" on
+    # -01 / -03 / -04 too. Round columns benefit the most: most instances
+    # carry only the type code, only a handful carry the diameter glyph.
+    all_enl_cols: list[LabelledColumn] = []
+    for er in enlarged_results:
+        if not er.rejected:
+            all_enl_cols.extend(er.columns)
+    n_xpage = propagate_label_dims(all_enl_cols, scope="cross-page")
+    if n_xpage:
+        logger.info(f"  cross-page consensus: backfilled {n_xpage} columns from sibling labels")
 
     # ── Step 1-2: translate every enlarged column to overall mm ───────────
     enlarged_global: list[tuple[LabelledColumn, str, tuple[float, float]]] = []
