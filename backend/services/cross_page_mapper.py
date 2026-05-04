@@ -46,11 +46,12 @@ from backend.services.enlarged_plan_extractor import (
 
 # PLAN spec: 50 mm. In practice each page's GridDetector locates the grid
 # bubble pixel positions independently, and the typical disagreement between
-# -00 (rendered at ~34 mm/px) and -01..04 (~17 mm/px) is 100–200 mm at the
-# bay scale of 8400 mm. 250 mm covers that drift while staying well under
-# half-bay (4200 mm), so a column never matches a wrong neighbour. If a
-# future drawing set has tighter affines, lower this back toward 50.
-DEDUPE_TOL_MM: float = 250.0
+# -00 (rendered at ~34 mm/px) and -01..04 (~17 mm/px) is 100–400 mm at the
+# bay scale of 8400 mm. The L3 fixture has at least one column showing 373
+# mm of drift between -00 and -02, so 250 mm misses it. 500 mm covers the
+# observed worst case while staying well under half-bay (4200 mm) — a
+# canonical column can never accidentally match a neighbouring bay.
+DEDUPE_TOL_MM: float = 500.0
 
 
 # ── Result types ────────────────────────────────────────────────────────────

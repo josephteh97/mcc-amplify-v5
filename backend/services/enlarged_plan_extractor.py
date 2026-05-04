@@ -63,7 +63,7 @@ TYPE_DIM_PAIR_TOL_PT: float = TYPE_DIM_PAIR_TOL_MM_PAPER / (25.4 / 72.0)  # ≈ 
 COLUMN_RADIUS_MULT: float = 2.0      # text→column search radius = mult × bbox-diag
 AFFINE_RESIDUAL_MAX_PX: float = 1.0  # spec: reject the page if fit > 1 px
 
-_TYPE_RE = re.compile(r"^(H-)?[A-Z]{1,3}\d+$")
+_TYPE_RE = re.compile(r"^(H-)?[A-Z]{1,3}\d+[A-Z]?$")
 _RECT_RE = re.compile(r"^(\d{3,4})\s*[xX]\s*(\d{3,4})$")
 _DIA_RE_LEAD = re.compile(r"^[ØøD]\s*(\d{3,4})$")
 _DIA_RE_TAIL = re.compile(r"^(\d{3,4})\s*(?:DIA|dia|Ø|ø)$")
@@ -358,23 +358,43 @@ async def extract_enlarged(
     dims  = [t for t in texts if t["kind"] in ("rect", "dia")]
 
     # ── Pair (type, dim) tuples within 50 paper-mm (PDF-pt space) ───────────
-    used_dim_idx: set[int] = set()
-    pairs: list[dict] = []
-    for tt in types:
-        best_idx, best_d = -1, math.inf
-        for i, dd in enumerate(dims):
-            if i in used_dim_idx:
-                continue
+    # Global nearest-first matching: build all valid (type, dim, distance)
+    # candidates, sort, then greedy-assign so the absolute closest pair wins
+    # — iteration order of `types` no longer steals a dim from a different
+    # type's true partner. Tie-break: when distances are equal-ish (≤ 1 pt),
+    # prefer the dim ABOVE the type (smaller y in PDF natural coords).
+    # Structural-drawing convention: the dim text sits on the line above
+    # the column callout when there's also a sibling column below sharing
+    # an annotation.
+    type_dim_candidates: list[tuple[float, float, int, int]] = []
+    for ti, tt in enumerate(types):
+        for di, dd in enumerate(dims):
             d = math.hypot(tt["cx_pt"] - dd["cx_pt"], tt["cy_pt"] - dd["cy_pt"])
-            if d < best_d and d <= TYPE_DIM_PAIR_TOL_PT:
-                best_idx, best_d = i, d
-        # The pair's pixel anchor is the *type-code* position (next to the
-        # column), not the midpoint — the dim text typically sits a glyph or
-        # two further out, and pulling the anchor to the midpoint can push
-        # the pair past the 2×bbox-diagonal column-search radius.
-        if best_idx >= 0:
-            dd = dims[best_idx]
-            used_dim_idx.add(best_idx)
+            if d <= TYPE_DIM_PAIR_TOL_PT:
+                # Sort key: (distance, !is_above) so on near-tie the "above"
+                # candidate (smaller dd cy_pt) wins.
+                above_penalty = 0.0 if dd["cy_pt"] <= tt["cy_pt"] else 0.5
+                type_dim_candidates.append((d + above_penalty, d, ti, di))
+    type_dim_candidates.sort()
+
+    type_dim: dict[int, int] = {}
+    used_dims: set[int] = set()
+    used_types: set[int] = set()
+    for _key, _d, ti, di in type_dim_candidates:
+        if ti in used_types or di in used_dims:
+            continue
+        used_types.add(ti)
+        used_dims.add(di)
+        type_dim[ti] = di
+
+    # The pair's pixel anchor is the *type-code* position — the dim text
+    # typically sits a glyph or two further out, and pulling the anchor to
+    # the midpoint can push the pair past the 2×bbox-diagonal column radius.
+    pairs: list[dict] = []
+    for ti, tt in enumerate(types):
+        di = type_dim.get(ti)
+        if di is not None:
+            dd = dims[di]
             pairs.append({
                 "label":       tt["payload"]["label"],
                 "dim_kind":    dd["kind"],
