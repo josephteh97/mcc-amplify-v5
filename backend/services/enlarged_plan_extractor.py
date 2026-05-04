@@ -42,7 +42,9 @@ from pathlib import Path
 import numpy as np
 from loguru import logger
 
+from backend.services.column_annotator import _BEAM_MARK_PREFIX
 from backend.services.grid_detector import GridDetector
+from backend.services.intelligence.validation_agent import remove_outside_grid
 from backend.services.pdf_processing.processors import (
     StreamingProcessor,
     VectorProcessor,
@@ -100,12 +102,17 @@ class EnlargedExtractionResult:
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _classify_text(s: str) -> tuple[str, dict] | None:
-    """Return ('type'|'rect'|'dia', payload-dict) or None."""
+    """Return ('type'|'rect'|'dia', payload-dict) or None.
+
+    Beam-tag prefixes (SB, RCB, GB, …) match the spec's permissive
+    type-code regex but never label columns — v4's column_annotator
+    already centralises that prefix list, so we reuse it.
+    """
     s = (s or "").strip()
     if not s:
         return None
     s_typed = _LEVEL_SUFFIX_RE.sub("", s).strip()
-    if _TYPE_RE.match(s_typed):
+    if _TYPE_RE.match(s_typed) and not _BEAM_MARK_PREFIX.match(s_typed):
         return "type", {"label": s_typed}
     s_dim = _CIS_SUFFIX_RE.sub("", s).strip()
     m = _RECT_RE.match(s_dim)
@@ -134,39 +141,6 @@ def _affine_residual_px(grid_info: dict) -> float:
         _max_resid(grid_info.get("x_lines_px", [])),
         _max_resid(grid_info.get("y_lines_px", [])),
     )
-
-
-def _filter_to_grid_extent(
-    dets: list[dict], grid_info: dict, margin_bays: float = 1.0,
-) -> list[dict]:
-    """Drop YOLO detections whose centre falls outside the structural grid
-    rectangle (with a one-bay margin for edge columns). The shared YOLO
-    column-detect.pt picks up small graphics in title blocks and company
-    logos as columns — these have no labels, no dimensions, and should not
-    propagate to the canonical -00 column list."""
-    xs = grid_info.get("x_lines_px", [])
-    ys = grid_info.get("y_lines_px", [])
-    if len(xs) < 2 or len(ys) < 2:
-        return dets
-    bay_x = abs(xs[1] - xs[0])
-    bay_y = abs(ys[1] - ys[0])
-    x_lo = min(xs) - margin_bays * bay_x
-    x_hi = max(xs) + margin_bays * bay_x
-    y_lo = min(ys) - margin_bays * bay_y
-    y_hi = max(ys) + margin_bays * bay_y
-
-    kept = []
-    for d in dets:
-        x1, y1, x2, y2 = d["bbox"]
-        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-        if x_lo <= cx <= x_hi and y_lo <= cy <= y_hi:
-            kept.append(d)
-    if len(kept) < len(dets):
-        logger.debug(
-            f"  grid-extent filter: {len(dets)} → {len(kept)} "
-            f"(rect=[{x_lo:.0f},{y_lo:.0f}]–[{x_hi:.0f},{y_hi:.0f}])"
-        )
-    return kept
 
 
 def _dedupe_column_detections(dets: list[dict]) -> list[dict]:
@@ -288,7 +262,15 @@ async def extract_enlarged(
         yolo_model = load_yolo()
     col_dets = run_yolo(yolo_model, image_data, "column")
     col_dets = _dedupe_column_detections(col_dets)
-    col_dets = _filter_to_grid_extent(col_dets, grid_info)
+    # Drop YOLO false-positives in title blocks / company logos / notes
+    # boxes by clipping to the grid rectangle plus one bay's slack — long
+    # enough that an edge column whose bbox spills past the outermost line
+    # still survives, short enough to exclude title-block iconography.
+    bay_px = (
+        abs(grid_info["x_lines_px"][1] - grid_info["x_lines_px"][0])
+        if len(grid_info.get("x_lines_px", [])) >= 2 else 50.0
+    )
+    col_dets, _ = remove_outside_grid(col_dets, grid_info, tolerance_px=bay_px)
 
     # ── Classify + locate each text span (pixel + mm space) ─────────────────
     page_rect = vector_data.get("page_rect", [0, 0, 0, 0])

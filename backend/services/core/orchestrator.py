@@ -804,11 +804,14 @@ class PipelineOrchestrator:
             for c in cols
         ]
 
-        yolo = getattr(self.column_agent, "_yolo", None)
-        enlarged_results = []
-        for path in enlarged_paths:
-            er = await extract_enlarged(Path(path), yolo_model=yolo)
-            enlarged_results.append(er)
+        # Run the four enlarged-quadrant extractors in parallel — each
+        # does PyMuPDF + 300 DPI render + GridDetector + YOLO. Mirrors the
+        # asyncio.gather pattern v4's run_pipeline already uses for Stage 2
+        # vector/raster acquisition and Stage 3 detection agents.
+        yolo = self.column_agent.model
+        enlarged_results = await asyncio.gather(*[
+            extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
+        ])
 
         stamped, review = map_enlarged_to_canonical(
             canonical, overall_grid_info, enlarged_results,
@@ -820,8 +823,12 @@ class PipelineOrchestrator:
             cx, cy = r.center_mm
             r.center_mm = (cx, total_y_mm - cy)
 
-        # Apply each stamp onto its canonical recipe column.
+        # Apply each stamp onto its canonical recipe column. Flags travel
+        # alongside even when a label couldn't be resolved (label_missing
+        # cases still surface their flag in the recipe for the front-end).
         for col, sc in zip(cols, stamped):
+            for f in sc.flags:
+                col.setdefault("flags", []).append(f)
             if not sc.label:
                 continue
             col["type_mark"] = sc.label
@@ -836,8 +843,11 @@ class PipelineOrchestrator:
                 col["Properties"]["Width"]  = d
                 col["Properties"]["Depth"]  = d
                 col["Parameters"]["Family"] = "CJY_RC Round Column"
-                col["Parameters"]["Symbol"] = f"Φ{int(d)}"  # Φ200
+                col["Parameters"]["Symbol"] = f"Φ{int(d)}"
             elif sc.dim_x_mm and sc.dim_y_mm:
+                # square / rectangular / steel all land here — they share
+                # the rectangular concrete-column family geometry, only the
+                # type_mark distinguishes them upstream.
                 w = float(sc.dim_x_mm)
                 d = float(sc.dim_y_mm)
                 col["shape"]                = "rectangular"
@@ -850,11 +860,6 @@ class PipelineOrchestrator:
                 col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
                 col["Parameters"]["Symbol"] = f"{int(big)}x{int(small)}mm"
             # else: label only, no dim → leave the v4-derived geometry alone.
-
-        # Stash the review-flag list on each column too, for the front-end.
-        for col, sc in zip(cols, stamped):
-            for f in sc.flags:
-                col.setdefault("flags", []).append(f)
 
         return [review_to_dict(r) for r in review]
 

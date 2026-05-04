@@ -37,6 +37,7 @@ class YoloDetectionAgent(DetectionAgent):
     ):
         self.element_type = element_type
         self._yolo = yolo_model
+        self.model = yolo_model       # public accessor for downstream sharers
         self._filter_kwargs = {
             "min_squareness": min_squareness,
             "min_side":       min_side,
