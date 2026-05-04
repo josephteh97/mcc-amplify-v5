@@ -40,6 +40,30 @@ STANDARD_SQUARE_COLUMN_SIZES = [200, 250, 300, 350, 400, 450, 500, 600, 700, 800
 # Standard CIRCULAR column diameters (mm).
 STANDARD_CIRCULAR_COLUMN_DIAMETERS = [300, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1200]
 
+
+def format_column_symbol(
+    shape: str,
+    width_mm: float,
+    depth_mm: float,
+    type_mark: str = "",
+) -> str:
+    """Build the Revit Type name for a column from its shape and dims.
+
+    Single source of truth for the column FamilySymbol naming used by both
+    v4's geometry_generator and v5's stamp pass — the format must match
+    the C# add-in's GetOrDuplicateSizedType (revit_server/RevitAddin/App.cs)
+    or the type lookup will miss and the add-in will keep duplicating.
+
+    `type_mark` (e.g. "C2", "H-C9") prefixes the size when set so two
+    columns with identical sections but different structural labels
+    produce *distinct* Revit types.
+    """
+    prefix = f"{type_mark} " if type_mark else ""
+    if shape == "circular":
+        return f"{prefix}Φ{int(width_mm)}"
+    big, small = max(width_mm, depth_mm), min(width_mm, depth_mm)
+    return f"{prefix}{int(big)}x{int(small)}mm"
+
 # Columns with aspect ratio within this fractional threshold are treated as square.
 # 20% absorbs YOLO bbox noise (e.g. 720×880 reported for a true 800×800).
 SQUARE_ASPECT_THRESHOLD = 0.20  # 20%
@@ -594,15 +618,9 @@ class GeometryGenerator:
                 annotated_dimensions=annotated_dims,
             )
 
-            # Symbol uses the family's max×min mm convention (e.g. "800x300mm")
-            # so C# finds the existing type instead of falling back to duplication.
-            if shape == "circular":
-                family_name = "CJY_RC Round Column"
-                symbol_name = f"Φ{int(width_mm)}"
-            else:
-                family_name = "CJY_Concrete-Rectangular-Column"
-                big, small = max(width_mm, depth_mm), min(width_mm, depth_mm)
-                symbol_name = f"{int(big)}x{int(small)}mm"
+            family_name = ("CJY_RC Round Column" if shape == "circular"
+                           else "CJY_Concrete-Rectangular-Column")
+            symbol_name = format_column_symbol(shape, width_mm, depth_mm)
 
             width_r   = round(width_mm, 1)
             depth_r   = round(depth_mm, 1)

@@ -32,6 +32,7 @@ from typing import Callable, Optional
 from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
+from backend.services.geometry_generator import format_column_symbol
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.cross_page_mapper import (
@@ -835,6 +836,12 @@ class PipelineOrchestrator:
             col.setdefault("Properties", {})
             col.setdefault("Parameters", {})
 
+            # Type names embed the type-mark so two columns with identical
+            # dimensions but different annotations (C2 vs H-C2 at 800×800)
+            # produce *distinct* Revit types — required because they carry
+            # different rebar / material / detailing per type even at the
+            # same section. The C# add-in's GetOrDuplicateSizedType reads
+            # ColumnItem.TypeMark to construct the matching typeName.
             if sc.shape == "round" and sc.diameter_mm:
                 d = float(sc.diameter_mm)
                 col["shape"]                = "circular"
@@ -843,7 +850,9 @@ class PipelineOrchestrator:
                 col["Properties"]["Width"]  = d
                 col["Properties"]["Depth"]  = d
                 col["Parameters"]["Family"] = "CJY_RC Round Column"
-                col["Parameters"]["Symbol"] = f"Φ{int(d)}"
+                col["Parameters"]["Symbol"] = format_column_symbol(
+                    "circular", d, d, sc.label,
+                )
             elif sc.dim_x_mm and sc.dim_y_mm:
                 # square / rectangular / steel all land here — they share
                 # the rectangular concrete-column family geometry, only the
@@ -855,10 +864,10 @@ class PipelineOrchestrator:
                 col["depth"]                = d
                 col["Properties"]["Width"]  = w
                 col["Properties"]["Depth"]  = d
-                big   = max(w, d)
-                small = min(w, d)
                 col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
-                col["Parameters"]["Symbol"] = f"{int(big)}x{int(small)}mm"
+                col["Parameters"]["Symbol"] = format_column_symbol(
+                    "rectangular", w, d, sc.label,
+                )
             # else: label only, no dim → leave the v4-derived geometry alone.
 
         return [review_to_dict(r) for r in review]

@@ -2625,8 +2625,14 @@ namespace RevitModelBuilderAddin
                     continue;
                 }
 
-                // Get or create a properly-sized family type.
-                FamilySymbol symbol = GetOrDuplicateSizedType(doc, baseSymbol, w, d);
+                // Get or create a properly-sized family type. Pass TypeMark
+                // and shape so the typeName embeds the structural label
+                // (e.g. "C2 800x800mm" vs "H-C2 800x800mm") — distinct
+                // Revit types per (annotation, size) combination, since
+                // two columns can share dimensions yet need different
+                // rebar / material / detailing per type.
+                FamilySymbol symbol = GetOrDuplicateSizedType(
+                    doc, baseSymbol, w, d, col.TypeMark, useRound);
                 if (symbol == null)
                 {
                     Log($"Column {col.Id}: type creation failed — falling back to base symbol " +
@@ -3039,12 +3045,20 @@ namespace RevitModelBuilderAddin
         /// ("b"/"h", "Width"/"Depth") are identical for both.
         /// </summary>
         private FamilySymbol GetOrDuplicateSizedType(
-            Document doc, FamilySymbol baseSymbol, double wMm, double dMm)
+            Document doc, FamilySymbol baseSymbol, double wMm, double dMm,
+            string typeMark = null, bool isRound = false)
         {
             // Round to nearest 50 mm so we reuse types across similar-sized sections.
             double w = Math.Round(wMm / 50.0) * 50;
             double d = Math.Round(dMm / 50.0) * 50;
-            string typeName = $"{(int)w}x{(int)d}mm";
+            // Round columns: name by diameter only ("Φ1130"). Rectangular: "WxDmm".
+            // When TypeMark is non-empty, prefix it so two columns with the
+            // same section but different structural labels (C2 vs H-C2) get
+            // distinct Revit types.
+            string sizeName = isRound ? $"Φ{(int)w}" : $"{(int)w}x{(int)d}mm";
+            string typeName = string.IsNullOrEmpty(typeMark)
+                ? sizeName
+                : $"{typeMark} {sizeName}";
 
             // Re-use existing type if available.
             var found = new FilteredElementCollector(doc)

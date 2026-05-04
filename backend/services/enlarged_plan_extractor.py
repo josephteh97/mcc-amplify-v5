@@ -180,19 +180,30 @@ def _resolve_orientation(
 ) -> tuple[str | None, float | None, float | None, str | None]:
     """Decide shape + (dim_x, dim_y) for a rect-style annotation.
 
-    Returns (shape, dim_x_mm, dim_y_mm, flag).
-    `flag` is None on success or "orientation_ambiguous" on failure.
+    Returns (shape, dim_x_mm, dim_y_mm, flag). `flag` is None on a clean
+    fit or ``"orientation_ambiguous"`` when bbox aspect is too noisy to
+    pick an ordering.
+
+    Even when ambiguous, we stamp ``(larger, smaller)`` so the Revit type
+    lookup ("{big}x{small}mm") still finds the right type — the visual
+    rotation of the placed instance is a separate Revit parameter, not the
+    type's W/D. This preserves correct *section* dimensions; the spec's
+    "never coerce wrong dimensions" rule still holds because 1150 and 800
+    are both genuinely the column's section sizes regardless of which axis
+    they're assigned to.
     """
     if ax == ay:
         return "square", float(ax), float(ay), None
 
-    shape = "steel" if label.startswith("H-") else "rectangular"
+    shape       = "steel" if label.startswith("H-") else "rectangular"
+    big, small  = (ax, ay) if ax >= ay else (ay, ax)
+
     if bbox_h_px <= 0 or bbox_w_px <= 0:
-        return shape, None, None, "orientation_ambiguous"
+        return shape, float(big), float(small), "orientation_ambiguous"
 
     bbox_aspect = bbox_w_px / bbox_h_px
-    ann_xy      = ax / ay        # if dim_x maps along page-X
-    ann_yx      = ay / ax        # if dim_x maps along page-Y (swap)
+    ann_xy      = ax / ay
+    ann_yx      = ay / ax
     diff_xy     = abs(bbox_aspect - ann_xy)
     diff_yx     = abs(bbox_aspect - ann_yx)
 
@@ -203,11 +214,10 @@ def _resolve_orientation(
     if fit_yx and not fit_xy:
         return shape, float(ay), float(ax), None
     if fit_xy and fit_yx:
-        # Both fit (column ≈ square in pixel space) — take the smaller diff.
         if diff_xy <= diff_yx:
             return shape, float(ax), float(ay), None
         return shape, float(ay), float(ax), None
-    return shape, None, None, "orientation_ambiguous"
+    return shape, float(big), float(small), "orientation_ambiguous"
 
 
 # ── Main entry point ────────────────────────────────────────────────────────
