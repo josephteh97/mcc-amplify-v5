@@ -66,6 +66,14 @@ _RECT_RE = re.compile(r"^(\d{3,4})\s*[xX]\s*(\d{3,4})$")
 _DIA_RE_LEAD = re.compile(r"^[ØøD]\s*(\d{3,4})$")
 _DIA_RE_TAIL = re.compile(r"^(\d{3,4})\s*(?:DIA|dia|Ø|ø)$")
 
+# Real consultant drawings carry annotations the spec regexes don't quite
+# match: "C2 (ABOVE)" / "H-C2 (BELOW)" for transfer columns, and
+# "800x800 CIS" / "1130 Ø CIS" where CIS = "cast in situ". Strip these
+# trailing markers before classifying so the spec regexes still apply
+# unchanged.
+_LEVEL_SUFFIX_RE = re.compile(r"\s*\((?:ABOVE|BELOW)\)\s*$", re.IGNORECASE)
+_CIS_SUFFIX_RE   = re.compile(r"\s+CIS\s*$", re.IGNORECASE)
+
 
 @dataclass
 class LabelledColumn:
@@ -96,12 +104,14 @@ def _classify_text(s: str) -> tuple[str, dict] | None:
     s = (s or "").strip()
     if not s:
         return None
-    if _TYPE_RE.match(s):
-        return "type", {"label": s}
-    m = _RECT_RE.match(s)
+    s_typed = _LEVEL_SUFFIX_RE.sub("", s).strip()
+    if _TYPE_RE.match(s_typed):
+        return "type", {"label": s_typed}
+    s_dim = _CIS_SUFFIX_RE.sub("", s).strip()
+    m = _RECT_RE.match(s_dim)
     if m:
         return "rect", {"x": int(m.group(1)), "y": int(m.group(2))}
-    m = _DIA_RE_LEAD.match(s) or _DIA_RE_TAIL.match(s)
+    m = _DIA_RE_LEAD.match(s_dim) or _DIA_RE_TAIL.match(s_dim)
     if m:
         return "dia", {"d": int(m.group(1))}
     return None
@@ -124,6 +134,69 @@ def _affine_residual_px(grid_info: dict) -> float:
         _max_resid(grid_info.get("x_lines_px", [])),
         _max_resid(grid_info.get("y_lines_px", [])),
     )
+
+
+def _filter_to_grid_extent(
+    dets: list[dict], grid_info: dict, margin_bays: float = 1.0,
+) -> list[dict]:
+    """Drop YOLO detections whose centre falls outside the structural grid
+    rectangle (with a one-bay margin for edge columns). The shared YOLO
+    column-detect.pt picks up small graphics in title blocks and company
+    logos as columns — these have no labels, no dimensions, and should not
+    propagate to the canonical -00 column list."""
+    xs = grid_info.get("x_lines_px", [])
+    ys = grid_info.get("y_lines_px", [])
+    if len(xs) < 2 or len(ys) < 2:
+        return dets
+    bay_x = abs(xs[1] - xs[0])
+    bay_y = abs(ys[1] - ys[0])
+    x_lo = min(xs) - margin_bays * bay_x
+    x_hi = max(xs) + margin_bays * bay_x
+    y_lo = min(ys) - margin_bays * bay_y
+    y_hi = max(ys) + margin_bays * bay_y
+
+    kept = []
+    for d in dets:
+        x1, y1, x2, y2 = d["bbox"]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        if x_lo <= cx <= x_hi and y_lo <= cy <= y_hi:
+            kept.append(d)
+    if len(kept) < len(dets):
+        logger.debug(
+            f"  grid-extent filter: {len(dets)} → {len(kept)} "
+            f"(rect=[{x_lo:.0f},{y_lo:.0f}]–[{x_hi:.0f},{y_hi:.0f}])"
+        )
+    return kept
+
+
+def _dedupe_column_detections(dets: list[dict]) -> list[dict]:
+    """Collapse YOLO column detections whose centres lie within half the
+    bbox diagonal of a higher-confidence detection. The shared column-detect
+    NMS at IoU=0.45 leaves "doubles" along tile boundaries where the same
+    physical column is detected at two different scales (e.g. 39×36 next to
+    59×59); both pass NMS but the smaller one then steals text-pair anchors
+    from the larger, leaving the larger column unlabelled."""
+    if not dets:
+        return dets
+    by_conf = sorted(dets, key=lambda d: d.get("confidence", 0.0), reverse=True)
+    kept: list[dict] = []
+    for d in by_conf:
+        x1, y1, x2, y2 = d["bbox"]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        half_diag = math.hypot(x2 - x1, y2 - y1) / 2
+        is_dup = False
+        for k in kept:
+            kx1, ky1, kx2, ky2 = k["bbox"]
+            kcx, kcy = (kx1 + kx2) / 2, (ky1 + ky2) / 2
+            k_half = math.hypot(kx2 - kx1, ky2 - ky1) / 2
+            if math.hypot(cx - kcx, cy - kcy) < max(half_diag, k_half):
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(d)
+    if len(kept) < len(dets):
+        logger.debug(f"  column dedupe: {len(dets)} → {len(kept)}")
+    return kept
 
 
 def _resolve_orientation(
@@ -214,6 +287,8 @@ async def extract_enlarged(
     if yolo_model is None:
         yolo_model = load_yolo()
     col_dets = run_yolo(yolo_model, image_data, "column")
+    col_dets = _dedupe_column_detections(col_dets)
+    col_dets = _filter_to_grid_extent(col_dets, grid_info)
 
     # ── Classify + locate each text span (pixel + mm space) ─────────────────
     page_rect = vector_data.get("page_rect", [0, 0, 0, 0])
@@ -282,12 +357,16 @@ async def extract_enlarged(
                 "anchor_py":   tt["py"],
             })
 
-    # ── Map each YOLO column → nearest pair within 2× bbox diagonal ─────────
-    # Build all valid (column, pair, distance) candidates and assign in
-    # nearest-first order. Local greedy in detection order can give a far
-    # text-code a column whose nearer text-code was already consumed by an
-    # earlier-iterated column (e.g. row of identical C2/H-C2 columns where
-    # an out-of-place "SB2" beam tag steals one).
+    # ── Map each YOLO column → nearest text-pair within 2× bbox diagonal ────
+    # Build all valid (column, pair, distance) edges and assign in
+    # nearest-first order so every text-pair binds to *its* column. Each
+    # pair is consumed by exactly one column.
+    #
+    # Cross-validation: if a YOLO detection has no annotation in range, the
+    # detection itself is treated as a false positive (the consultant's
+    # convention is one type-code per real column on every quadrant). The
+    # unmatched detection is dropped from the output rather than carried
+    # forward as an unlabelled column.
     cols_meta: list[dict] = []
     for det in col_dets:
         x1, y1, x2, y2 = det["bbox"]
@@ -321,16 +400,21 @@ async def extract_enlarged(
         col_pair[ci] = pi
 
     out: list[LabelledColumn] = []
+    n_dropped_unmatched = 0
     for ci, m in enumerate(cols_meta):
+        pi = col_pair.get(ci)
+        if pi is None:
+            # Cross-validation: YOLO detection with no annotation in range
+            # is a false positive (or an edge column whose label sits on a
+            # neighbouring quadrant — which the cross-page mapper recovers
+            # from the neighbour's extracted columns).
+            n_dropped_unmatched += 1
+            continue
         col = LabelledColumn(
             bbox_px=(float(m["x1"]), float(m["y1"]), float(m["x2"]), float(m["y2"])),
             center_px=(float(m["cx"]), float(m["cy"])),
             center_mm_local=(float(m["cx_mm"]), float(m["cy_mm"])),
         )
-        pi = col_pair.get(ci)
-        if pi is None:
-            out.append(col)
-            continue
         p = pairs[pi]
         col.label = p["label"]
         if p["dim_kind"] == "dia":
@@ -350,12 +434,12 @@ async def extract_enlarged(
                 col.flags.append(flag)
         out.append(col)
 
-    n_label = sum(1 for c in out if c.label)
-    n_dim   = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
+    n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
     logger.info(
         f"  {pdf_path.name}: "
-        f"{len(col_dets)} columns, {len(types)} type-codes, "
-        f"{len(dims)} dim-codes, {n_label} labelled, {n_dim} dim'd "
+        f"{len(col_dets)} YOLO cols → {len(out)} labelled "
+        f"(dropped {n_dropped_unmatched} unmatched), "
+        f"{n_dim} dim'd, {len(types)} type-codes, {len(dims)} dim-codes "
         f"(grid residual {residual:.2f} px)"
     )
     return EnlargedExtractionResult(
