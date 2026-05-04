@@ -268,8 +268,8 @@ def map_enlarged_to_canonical(
 def review_to_dict(entry: ReviewEntry) -> dict:
     """Serialise a ReviewEntry into JSON-friendly dict for the review file."""
     return {
-        "center_mm_x":  entry.center_mm[0],
-        "center_mm_y":  entry.center_mm[1],
+        "center_mm_x":  round(entry.center_mm[0]),
+        "center_mm_y":  round(entry.center_mm[1]),
         "reason":       entry.reason,
         "primary":      entry.primary,
         "others":       entry.others,
