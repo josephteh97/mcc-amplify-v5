@@ -47,11 +47,18 @@ from backend.services.enlarged_plan_extractor import (
 # PLAN spec: 50 mm. In practice each page's GridDetector locates the grid
 # bubble pixel positions independently, and the typical disagreement between
 # -00 (rendered at ~34 mm/px) and -01..04 (~17 mm/px) is 100–400 mm at the
-# bay scale of 8400 mm. The L3 fixture has at least one column showing 373
-# mm of drift between -00 and -02, so 250 mm misses it. 500 mm covers the
-# observed worst case while staying well under half-bay (4200 mm) — a
-# canonical column can never accidentally match a neighbouring bay.
+# bay scale of 8400 mm. 500 mm covers the worst observed drift while
+# staying well under half-bay (4200 mm) — a canonical column can never
+# accidentally match a neighbouring bay.
 DEDUPE_TOL_MM: float = 500.0
+
+# Orphan annotations (label-and-dim text pairs without a YOLO column
+# nearby on the enlarged page) sit at the *text* position, not the
+# column position — typically half a column width to one bay outside the
+# column rectangle. Use a much wider tolerance for them so orphans bind
+# to the canonical column they actually describe. Still under half-bay
+# so it can't reach a neighbouring grid intersection.
+ORPHAN_TOL_MM: float = 2500.0
 
 
 # ── Result types ────────────────────────────────────────────────────────────
@@ -217,11 +224,16 @@ def map_enlarged_to_canonical(
 
     for canon in canonical_columns:
         cx, cy = canon["center_mm"]
-        # Collect every enlarged column within DEDUPE_TOL_MM of the canonical centre.
-        hits: list[tuple[float, LabelledColumn, str]] = []   # (distance, col, source_page)
+        # Collect every enlarged column within tolerance of the canonical
+        # centre. Orphan annotations (text-only, no YOLO bbox) get a wider
+        # tolerance because the text position is offset from the column —
+        # the YOLO-confirmed columns still use the tight DEDUPE_TOL_MM.
+        hits: list[tuple[float, LabelledColumn, str]] = []
         for ec, page, (gx, gy) in enlarged_global:
             d = math.hypot(gx - cx, gy - cy)
-            if d <= DEDUPE_TOL_MM:
+            tol = (ORPHAN_TOL_MM if "from_orphan_annotation" in ec.flags
+                   else DEDUPE_TOL_MM)
+            if d <= tol:
                 hits.append((d, ec, page))
         hits.sort(key=lambda h: h[0])
 

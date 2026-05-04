@@ -492,12 +492,47 @@ async def extract_enlarged(
                 col.flags.append(flag)
         out.append(col)
 
+    # ── Orphan-annotation synthesis ──────────────────────────────────────
+    # When a (type, dim) pair on the page has no YOLO column in its
+    # 2× bbox-diagonal radius, YOLO has missed a real column — typically
+    # round columns rendered as a thin circle outline that the
+    # column-detect.pt model (trained on solid-square symbols) doesn't
+    # recognise. The annotation is right there at a known grid spot, so
+    # we synthesise a column entry from it: the cross-page mapper then
+    # assigns it to the canonical -00 column at that position regardless
+    # of YOLO's miss. Only pairs WITH a dim are emitted — type-code-only
+    # text would create phantom columns at every "C2" label.
+    n_orphan = 0
+    for pi, p in enumerate(pairs):
+        if pi in used_pairs or p["dim_kind"] is None:
+            continue
+        ax_px, ay_px = p["anchor_px"], p["anchor_py"]
+        cx_mm, cy_mm = grid_detector.pixel_to_world(ax_px, ay_px, grid_info)
+        col = LabelledColumn(
+            bbox_px=(float(ax_px) - 1, float(ay_px) - 1,
+                     float(ax_px) + 1, float(ay_px) + 1),
+            center_px=(float(ax_px), float(ay_px)),
+            center_mm_local=(float(cx_mm), float(cy_mm)),
+            label=p["label"],
+            flags=["from_orphan_annotation"],
+        )
+        if p["dim_kind"] == "dia":
+            col.shape       = "round"
+            col.diameter_mm = float(p["dim_payload"]["d"])
+        else:
+            col.shape    = "steel" if p["label"].startswith("H-") else "rectangular"
+            col.dim_x_mm = float(p["dim_payload"]["x"])
+            col.dim_y_mm = float(p["dim_payload"]["y"])
+        out.append(col)
+        n_orphan += 1
+
     n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
     logger.info(
         f"  {pdf_path.name}: "
-        f"{len(col_dets)} YOLO cols → {len(out)} labelled "
+        f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
         f"(dropped {n_dropped_unmatched} unmatched), "
+        f"+{n_orphan} orphan annotations, "
         f"{n_dim} dim'd (+{n_propagated} from label consensus), "
         f"{len(types)} type-codes, {len(dims)} dim-codes "
         f"(grid residual {residual:.2f} px)"
