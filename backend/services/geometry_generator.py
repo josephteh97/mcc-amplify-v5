@@ -54,6 +54,13 @@ def format_column_symbol(
     the C# add-in's GetOrDuplicateSizedType (revit_server/RevitAddin/App.cs)
     or the type lookup will miss and the add-in will keep duplicating.
 
+    Width and depth are written in *annotation order* (not normalised to
+    big-first) so the type name encodes the column's orientation: a
+    "565x800mm" type sits 565 along X / 800 along Y; "800x565mm" is the
+    rotated equivalent. The C# add-in's `GetOrDuplicateSizedType` honours
+    the same convention when it sets the Revit type's b/h parameters from
+    the recipe's `width`/`depth`.
+
     `type_mark` (e.g. "C2", "H-C9") prefixes the size when set so two
     columns with identical sections but different structural labels
     produce *distinct* Revit types.
@@ -61,8 +68,7 @@ def format_column_symbol(
     prefix = f"{type_mark} " if type_mark else ""
     if shape == "circular":
         return f"{prefix}Φ{int(width_mm)}"
-    big, small = max(width_mm, depth_mm), min(width_mm, depth_mm)
-    return f"{prefix}{int(big)}x{int(small)}mm"
+    return f"{prefix}{int(width_mm)}x{int(depth_mm)}mm"
 
 # Columns with aspect ratio within this fractional threshold are treated as square.
 # 20% absorbs YOLO bbox noise (e.g. 720×880 reported for a true 800×800).

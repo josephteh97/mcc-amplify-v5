@@ -237,11 +237,10 @@ def _resolve_orientation(
     if ax == ay:
         return "square", float(ax), float(ay), None
 
-    shape       = "steel" if label.startswith("H-") else "rectangular"
-    big, small  = (ax, ay) if ax >= ay else (ay, ax)
+    shape = "steel" if label.startswith("H-") else "rectangular"
 
     if bbox_h_px <= 0 or bbox_w_px <= 0:
-        return shape, float(big), float(small), "orientation_ambiguous"
+        return shape, float(ax), float(ay), "orientation_ambiguous"
 
     bbox_aspect = bbox_w_px / bbox_h_px
     ann_xy      = ax / ay
@@ -259,7 +258,12 @@ def _resolve_orientation(
         if diff_xy <= diff_yx:
             return shape, float(ax), float(ay), None
         return shape, float(ay), float(ax), None
-    return shape, float(big), float(small), "orientation_ambiguous"
+    # Ambiguous fallback: trust the annotation order — first number is W
+    # (along page X), second is D (along page Y). The YOLO bbox is often
+    # noisy because it pads around surrounding annotation glyphs; forcing
+    # `(big, small)` always makes the Revit column wide-short regardless of
+    # the actual drawing, which mis-orients tall columns like C1A 565×800.
+    return shape, float(ax), float(ay), "orientation_ambiguous"
 
 
 # ── Main entry point ────────────────────────────────────────────────────────
