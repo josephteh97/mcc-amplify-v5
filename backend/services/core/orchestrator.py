@@ -33,6 +33,11 @@ from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
 from backend.services.yolo_runner import load_yolo
+from backend.services.enlarged_plan_extractor import extract_enlarged
+from backend.services.cross_page_mapper import (
+    map_enlarged_to_canonical,
+    review_to_dict,
+)
 
 from backend.services.security.secure_renderer import SecurePDFRenderer, ResourceMonitor
 from backend.services.pdf_processing.processors import VectorProcessor, StreamingProcessor
@@ -121,10 +126,16 @@ class PipelineOrchestrator:
         project_name: str = "Project",
         pdf_filename: str = "",
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        enlarged_paths: Optional[list[str]] = None,
     ):
         """
         Main execution flow.  Calls progress_callback(pct, message) at each
         stage so the frontend progress bar stays alive.
+
+        v5 addition: when ``enlarged_paths`` is the four -01..04 quadrant
+        PDFs, a stamp pass runs between Stage 6.5 (column dedup) and the
+        Stage 6.7 sanitizer to copy each canonical column's label/shape/
+        dims from the enlarged-quadrant extractor + cross-page mapper.
         """
 
         def progress(pct: int, msg: str):
@@ -441,6 +452,31 @@ class PipelineOrchestrator:
                     )
                     recipe["columns"] = _unique
 
+            # ── v5 Stage 6.6: enlarged-plan stamp pass ─────────────────────────
+            if enlarged_paths:
+                from backend.services.storey_filename import parse_filename
+                progress(80, "v5 enlarged-quadrant stamp pass…")
+                review_entries = await self._v5_stamp_columns(
+                    recipe, grid_info, enlarged_paths, job_id,
+                )
+                parsed_overall = parse_filename(pdf_filename) if pdf_filename else None
+                storey_stem = parsed_overall.stem if parsed_overall else job_id
+                review_path = Path(f"data/models/rvt/{job_id}_review.json")
+                review_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(review_path, "w") as f:
+                    json.dump({
+                        "storey":          storey_stem,
+                        "canonical_count":  len(recipe.get("columns", [])),
+                        "labelled_count":   sum(1 for c in recipe.get("columns", [])
+                                                if c.get("type_mark")),
+                        "missing_count":    sum(1 for r in review_entries
+                                                if r["reason"] == "label_missing"),
+                        "conflict_count":   sum(1 for r in review_entries
+                                                if r["reason"] == "label_conflict"),
+                        "entries":          review_entries,
+                    }, f, indent=2, default=str)
+                logger.info(f"v5 review written → {review_path}")
+
             # ── Pre-clash validation ───────────────────────────────────────────
             validation_warnings = self._validate_recipe(recipe)
             if validation_warnings:
@@ -732,6 +768,96 @@ class PipelineOrchestrator:
                 logger.warning(f"Vision comparison skipped: {ve}")
 
         return result["rvt_path"], vision_diff
+
+    async def _v5_stamp_columns(
+        self,
+        recipe:           dict,
+        overall_grid_info: dict,
+        enlarged_paths:   list[str],
+        job_id:           str,
+    ) -> list[dict]:
+        """v5 Phase 4 stamp pass: copy (label, shape, dim_x, dim_y, diameter)
+        from the four enlarged-quadrant pages onto the canonical -00 column
+        recipe entries via the cross-page mapper. Returns the list of
+        review-entry dicts (label_missing + label_conflict cases) to be
+        written to ``data/models/rvt/{job_id}_review.json``.
+        """
+        cols = recipe.get("columns", [])
+        if not cols:
+            return []
+
+        # v4's geometry_generator Y-flips column locations to Revit's Y-up
+        # convention (line 449 of geometry_generator.py). The cross-page
+        # mapper works in the image-down convention that GridDetector and
+        # the enlarged extractor produce, so we have to undo the flip
+        # before matching, then redo it for the review entries.
+        total_y_mm = sum(overall_grid_info.get("y_spacings_mm", []) or [0.0])
+
+        canonical = [
+            {
+                "center_mm": (
+                    float(c.get("location", {}).get("x", 0.0)),
+                    total_y_mm - float(c.get("location", {}).get("y", 0.0)),
+                ),
+                "bbox_px": (),
+            }
+            for c in cols
+        ]
+
+        yolo = getattr(self.column_agent, "_yolo", None)
+        enlarged_results = []
+        for path in enlarged_paths:
+            er = await extract_enlarged(Path(path), yolo_model=yolo)
+            enlarged_results.append(er)
+
+        stamped, review = map_enlarged_to_canonical(
+            canonical, overall_grid_info, enlarged_results,
+        )
+
+        # Re-flip the mapper's image-down review-entry centres back to
+        # Revit Y-up so they line up with the recipe's location.y values.
+        for r in review:
+            cx, cy = r.center_mm
+            r.center_mm = (cx, total_y_mm - cy)
+
+        # Apply each stamp onto its canonical recipe column.
+        for col, sc in zip(cols, stamped):
+            if not sc.label:
+                continue
+            col["type_mark"] = sc.label
+            col.setdefault("Properties", {})
+            col.setdefault("Parameters", {})
+
+            if sc.shape == "round" and sc.diameter_mm:
+                d = float(sc.diameter_mm)
+                col["shape"]                = "circular"
+                col["width"]                = d
+                col["depth"]                = d
+                col["Properties"]["Width"]  = d
+                col["Properties"]["Depth"]  = d
+                col["Parameters"]["Family"] = "CJY_RC Round Column"
+                col["Parameters"]["Symbol"] = f"Φ{int(d)}"  # Φ200
+            elif sc.dim_x_mm and sc.dim_y_mm:
+                w = float(sc.dim_x_mm)
+                d = float(sc.dim_y_mm)
+                col["shape"]                = "rectangular"
+                col["width"]                = w
+                col["depth"]                = d
+                col["Properties"]["Width"]  = w
+                col["Properties"]["Depth"]  = d
+                big   = max(w, d)
+                small = min(w, d)
+                col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
+                col["Parameters"]["Symbol"] = f"{int(big)}x{int(small)}mm"
+            # else: label only, no dim → leave the v4-derived geometry alone.
+
+        # Stash the review-flag list on each column too, for the front-end.
+        for col, sc in zip(cols, stamped):
+            for f in sc.flags:
+                col.setdefault("flags", []).append(f)
+
+        return [review_to_dict(r) for r in review]
+
 
     def _save_job_checkpoint(self, job_id: str, filename: str, data) -> None:
         """

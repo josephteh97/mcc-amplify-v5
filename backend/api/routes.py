@@ -24,7 +24,8 @@ from services.core.orchestrator import PipelineOrchestrator
 from services.corrections_logger import CorrectionsLogger
 from services.job_store import JobStore
 from services.revit_client import RevitClient
-from utils.file_handler import save_upload_file
+from services.storey_filename import validate_batch
+from utils.file_handler import save_storey_uploads, save_upload_file
 
 # Concurrency limiter — prevents resource exhaustion from parallel pipeline runs
 _MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT_JOBS", "3"))
@@ -48,23 +49,48 @@ class ProcessRequest(BaseModel):
 
 
 @router.post("/upload")
-async def upload_floor_plan(file: UploadFile = File(...)):
-    """Accept a PDF floor plan and create a processing job."""
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(400, "Only PDF files are supported")
+async def upload_floor_plan(files: list[UploadFile] = File(...)):
+    """Accept a v5 storey batch (5 PDFs: -00 overall + -01..04 enlarged
+    quadrants) and create a single processing job for the storey.
+
+    All five filenames must share the same `<stem>` and cover suffixes
+    -00..-04. Mismatched stems or any missing suffix is rejected loud
+    per the spec — the pipeline never proceeds with a partial set.
+    """
+    filenames = [f.filename for f in files]
+    try:
+        storey_stem, suffix_map = validate_batch(filenames)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
     job_id = str(uuid.uuid4())
-    file_path = await save_upload_file(file, job_id)
+    try:
+        saved = await save_storey_uploads(files, job_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
+    overall_filename = suffix_map[0]
+    # JSON dict keys must be strings; normalise here so `process` can read
+    # them back without doing int/string lookups twice.
+    suffix_map_str = {str(k): v for k, v in suffix_map.items()}
     job_store.put(job_id, {
-        "status":     "uploaded",
-        "progress":   0,
-        "message":    "File uploaded",
-        "filename":   file.filename,
-        "created_at": time.time(),
+        "status":           "uploaded",
+        "progress":         0,
+        "message":          "Storey batch uploaded",
+        "filename":         overall_filename,
+        "storey":           storey_stem,
+        "suffix_filenames": suffix_map_str,
+        "created_at":       time.time(),
     })
-    logger.info(f"Uploaded: {file.filename} → job {job_id}")
-    return {"job_id": job_id, "filename": file.filename, "message": "Uploaded successfully"}
+    logger.info(
+        f"Storey upload: stem={storey_stem!r} files={list(suffix_map.values())} → job {job_id}"
+    )
+    return {
+        "job_id":   job_id,
+        "storey":   storey_stem,
+        "files":    list(suffix_map.values()),
+        "message":  "Storey batch uploaded successfully",
+    }
 
 
 # ── Process ────────────────────────────────────────────────────────────────────
@@ -75,31 +101,44 @@ async def process_floor_plan(
     request: ProcessRequest,
     background_tasks: BackgroundTasks,
 ):
-    """Start the AI pipeline for an uploaded PDF."""
+    """Start the v5 pipeline for an uploaded storey batch."""
     job = job_store.get(job_id)
     if job is None:
         raise HTTPException(404, "Job not found")
 
-    filename = job.get("filename", f"{job_id}.pdf")
-    ext = Path(filename).suffix.lower()
-    file_path = f"data/uploads/{job_id}{ext}"
+    suffix_map: dict = job.get("suffix_filenames") or {}
+    if not suffix_map:
+        raise HTTPException(404, "Storey batch metadata missing — re-upload required")
 
-    if not Path(file_path).exists():
-        raise HTTPException(404, "Uploaded file not found on disk")
+    job_dir = Path("data/uploads") / job_id
+    try:
+        overall_path = str(job_dir / suffix_map["0"])
+        enlarged_paths = [str(job_dir / suffix_map[str(k)]) for k in (1, 2, 3, 4)]
+    except KeyError as e:
+        raise HTTPException(404, f"Missing required filename in batch metadata: {e}")
+
+    for p in [overall_path, *enlarged_paths]:
+        if not Path(p).exists():
+            raise HTTPException(404, f"Uploaded file not found on disk: {p}")
 
     job_store.update(job_id, {"status": "processing", "progress": 5, "message": "Pipeline starting…"})
-
-    background_tasks.add_task(_run_pipeline_task, job_id, file_path, request.project_name)
+    background_tasks.add_task(
+        _run_pipeline_task, job_id, overall_path, enlarged_paths, request.project_name,
+    )
     return {"job_id": job_id, "status": "processing", "message": "Processing started"}
 
 
-async def _run_pipeline_task(job_id: str, file_path: str, project_name: Optional[str]):
+async def _run_pipeline_task(
+    job_id: str, file_path: str, enlarged_paths: list[str], project_name: Optional[str],
+):
     """Background task — runs the full pipeline and pushes updates via WebSocket."""
     async with _pipeline_semaphore:
-        await _run_pipeline_task_inner(job_id, file_path, project_name)
+        await _run_pipeline_task_inner(job_id, file_path, enlarged_paths, project_name)
 
 
-async def _run_pipeline_task_inner(job_id: str, file_path: str, project_name: Optional[str]):
+async def _run_pipeline_task_inner(
+    job_id: str, file_path: str, enlarged_paths: list[str], project_name: Optional[str],
+):
     """Actual pipeline work, guarded by the concurrency semaphore."""
 
     def on_progress(pct: int, msg: str):
@@ -120,6 +159,7 @@ async def _run_pipeline_task_inner(job_id: str, file_path: str, project_name: Op
             project_name or "Project",
             pdf_filename=pdf_filename,
             progress_callback=on_progress,
+            enlarged_paths=enlarged_paths,
         )
         job_store.update(job_id, {"status": "completed", "progress": 100, "result": result})
         await ws_manager.send_progress(job_id, {
