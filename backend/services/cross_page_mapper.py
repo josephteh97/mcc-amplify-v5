@@ -40,6 +40,7 @@ from loguru import logger
 
 from backend.services.enlarged_plan_extractor import (
     EnlargedExtractionResult,
+    FLAG_ORPHAN_ANNOTATION,
     LabelledColumn,
     propagate_label_dims,
 )
@@ -231,7 +232,7 @@ def map_enlarged_to_canonical(
         hits: list[tuple[float, LabelledColumn, str]] = []
         for ec, page, (gx, gy) in enlarged_global:
             d = math.hypot(gx - cx, gy - cy)
-            tol = (ORPHAN_TOL_MM if "from_orphan_annotation" in ec.flags
+            tol = (ORPHAN_TOL_MM if FLAG_ORPHAN_ANNOTATION in ec.flags
                    else DEDUPE_TOL_MM)
             if d <= tol:
                 hits.append((d, ec, page))

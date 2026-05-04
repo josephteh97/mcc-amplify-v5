@@ -63,6 +63,14 @@ TYPE_DIM_PAIR_TOL_PT: float = TYPE_DIM_PAIR_TOL_MM_PAPER / (25.4 / 72.0)  # ≈ 
 COLUMN_RADIUS_MULT: float = 2.0      # text→column search radius = mult × bbox-diag
 AFFINE_RESIDUAL_MAX_PX: float = 1.0  # spec: reject the page if fit > 1 px
 
+# Flag-string vocabulary — exported so consumers (cross_page_mapper,
+# orchestrator) don't duplicate the literals; mirrors v4's
+# `cross_element_validator` convention. A typo on either side fails
+# silently otherwise (orphan flag check, missing-vs-conflict review row).
+FLAG_ORPHAN_ANNOTATION:    str = "from_orphan_annotation"
+FLAG_ORIENTATION_AMBIGUOUS: str = "orientation_ambiguous"
+FLAG_DIM_CONSENSUS_PREFIX:  str = "dim_from_label_consensus_"
+
 _TYPE_RE = re.compile(r"^(H-)?[A-Z]{1,3}\d+[A-Z]?$")
 _RECT_RE = re.compile(r"^(\d{3,4})\s*[xX]\s*(\d{3,4})$")
 _DIA_RE_LEAD = re.compile(r"^[ØøD]\s*(\d{3,4})$")
@@ -210,7 +218,7 @@ def propagate_label_dims(cols: list, scope: str = "page") -> int:
         if p is None:
             continue
         c.shape, c.dim_x_mm, c.dim_y_mm, c.diameter_mm = p
-        c.flags.append(f"dim_from_label_consensus_{scope}")
+        c.flags.append(f"{FLAG_DIM_CONSENSUS_PREFIX}{scope}")
         n += 1
     return n
 
@@ -240,7 +248,7 @@ def _resolve_orientation(
     shape = "steel" if label.startswith("H-") else "rectangular"
 
     if bbox_h_px <= 0 or bbox_w_px <= 0:
-        return shape, float(ax), float(ay), "orientation_ambiguous"
+        return shape, float(ax), float(ay), FLAG_ORIENTATION_AMBIGUOUS
 
     bbox_aspect = bbox_w_px / bbox_h_px
     ann_xy      = ax / ay
@@ -263,7 +271,7 @@ def _resolve_orientation(
     # noisy because it pads around surrounding annotation glyphs; forcing
     # `(big, small)` always makes the Revit column wide-short regardless of
     # the actual drawing, which mis-orients tall columns like C1A 565×800.
-    return shape, float(ax), float(ay), "orientation_ambiguous"
+    return shape, float(ax), float(ay), FLAG_ORIENTATION_AMBIGUOUS
 
 
 # ── Main entry point ────────────────────────────────────────────────────────
@@ -514,7 +522,7 @@ async def extract_enlarged(
             center_px=(float(ax_px), float(ay_px)),
             center_mm_local=(float(cx_mm), float(cy_mm)),
             label=p["label"],
-            flags=["from_orphan_annotation"],
+            flags=[FLAG_ORPHAN_ANNOTATION],
         )
         if p["dim_kind"] == "dia":
             col.shape       = "round"
