@@ -85,27 +85,22 @@ def _drop_by_id(seq: list[dict], dropped_ids: set[int]) -> list[dict]:
     return [d for d in seq if id(d) not in dropped_ids]
 
 
-def _world_to_pixel(
-    x_mm: float, y_mm: float, grid_info: dict,
-) -> tuple[float, float]:
-    """Inverse of GridDetector.pixel_to_world. Image-down convention."""
-    def _interp(world_mm: float, lines_px: list, spacings_mm: list) -> float:
-        if not lines_px:
-            return 0.0
-        cum = 0.0
-        for i, sp in enumerate(spacings_mm):
-            if world_mm < cum + sp:
-                cell_frac = (world_mm - cum) / sp if sp > 0 else 0
-                cell_px   = lines_px[i + 1] - lines_px[i] if i + 1 < len(lines_px) else 0
-                return lines_px[i] + cell_frac * cell_px
-            cum += sp
-        return lines_px[-1]
-    return (
-        _interp(x_mm, grid_info.get("x_lines_px", []),
-                      grid_info.get("x_spacings_mm", [])),
-        _interp(y_mm, grid_info.get("y_lines_px", []),
-                      grid_info.get("y_spacings_mm", [])),
-    )
+# ── Pass-A path-validation tunables ────────────────────────────────────────
+# Search radius around each canonical column for a supporting vector path.
+# 850 mm covers the snap range (~half a column width plus drift) without
+# spilling into a neighbour bay (8400 mm bay → 4200 mm half-bay).
+_PATH_VALIDATION_SEARCH_MM:    float = 850.0
+# Aspect ratio bounds for "column-shaped" — beam tags / dimension-string
+# boxes are very elongated (often 1:5+), real columns sit within 1:2.5.
+_PATH_VALIDATION_MIN_ASPECT:   float = 0.4
+_PATH_VALIDATION_MAX_ASPECT:   float = 2.5
+
+
+def _has_v5_type_mark(col: dict) -> bool:
+    """True when Parameters.Symbol carries a v5 type-mark prefix
+    ("C2 800x800mm") rather than the bare v4-default form ("800x800mm").
+    The space separator distinguishes the two."""
+    return " " in ((col.get("Parameters") or {}).get("Symbol") or "")
 
 
 def _validate_canonical_via_paths(
@@ -113,104 +108,59 @@ def _validate_canonical_via_paths(
     vector_data: dict,
     image_data:  dict,
     grid_info:   dict,
-    search_px:    float = 25.0,
-    min_side_mm:  float = 200.0,
-    max_side_mm:  float = 2000.0,
-    min_aspect:   float = 0.4,
-    max_aspect:   float = 2.5,
 ) -> tuple[list[dict], int]:
     """Pass-A: confirm each canonical column has a column-shape vector
     path nearby. Drops detections at empty grid intersections (slab
     voids, stair openings, schedule cells) that YOLO falsely classified
     as columns. Accepts both filled and outline-only closed shapes —
     real columns aren't always shaded.
+
+    Reuses recipe_sanitizer's column-rect extractor, which already
+    walks the path list with rotation-aware pt→mm and filters by
+    column-typical size (200-1500 mm). We just layer an aspect-ratio
+    filter on top, then match each canonical's recipe-mm centre to the
+    nearest qualifying rect — both sides are in Revit-up mm.
     """
-    paths = vector_data.get("paths") or []
-    if not paths or not cols:
+    if not cols:
         return cols, 0
 
-    page_rect = vector_data.get("page_rect", [0, 0, 0, 0])
-    disp_w_pt = max(page_rect[2] - page_rect[0], 1.0)
-    disp_h_pt = max(page_rect[3] - page_rect[1], 1.0)
-    rotation  = int(vector_data.get("page_rotation", 0))
-    dpi       = float(image_data.get("dpi", 300))
-    scale     = dpi / 72.0
-    px_per_mm = grid_info.get("pixels_per_mm", 0.0) or 0.0
-    if px_per_mm <= 0:
-        return cols, 0
+    # Local import — avoids pulling sanitizer module into orchestrator's
+    # top-level dependency cycle.
+    from backend.services.intelligence.recipe_sanitizer import (
+        _extract_vector_features_mm,
+    )
 
-    min_side_px = min_side_mm * px_per_mm
-    max_side_px = max_side_mm * px_per_mm
-
-    # Pre-compute path centres in image-pixel space, filtered to
-    # column-typical sizes. ~73k paths → ~500 candidates after filter.
-    candidates: list[tuple[float, float]] = []
-    for p in paths:
-        rect = p.get("rect")
-        if rect is None:
-            continue
-        try:
-            x0 = float(getattr(rect, "x0", rect[0]))
-            y0 = float(getattr(rect, "y0", rect[1]))
-            x1 = float(getattr(rect, "x1", rect[2]))
-            y1 = float(getattr(rect, "y1", rect[3]))
-        except (TypeError, IndexError, AttributeError):
-            continue
-        ix_list, iy_list = [], []
-        for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
-            if rotation == 90:
-                ix_list.append((disp_w_pt - cy) * scale)
-                iy_list.append(cx * scale)
-            elif rotation == 180:
-                ix_list.append((disp_w_pt - cx) * scale)
-                iy_list.append((disp_h_pt - cy) * scale)
-            elif rotation == 270:
-                ix_list.append(cy * scale)
-                iy_list.append((disp_h_pt - cx) * scale)
-            else:
-                ix_list.append(cx * scale)
-                iy_list.append(cy * scale)
-        ix0, iy0 = min(ix_list), min(iy_list)
-        ix1, iy1 = max(ix_list), max(iy_list)
-        w = ix1 - ix0
-        h = iy1 - iy0
-        if w < min_side_px or w > max_side_px:
-            continue
-        if h < min_side_px or h > max_side_px:
-            continue
-        # Require roughly column-shaped aspect ratio — beam tags, lintels,
-        # and dimension-string boxes are very elongated; real columns are
-        # within a 1:2.5 ratio either way.
-        aspect = w / h if h > 0 else 0
-        if aspect < min_aspect or aspect > max_aspect:
-            continue
-        candidates.append(((ix0 + ix1) / 2.0, (iy0 + iy1) / 2.0))
-
-    if not candidates:
-        logger.warning(
-            f"v5 path-validation: 0 column-shaped paths in vector data "
-            f"({min_side_mm:.0f}-{max_side_mm:.0f} mm range) — keeping all"
+    try:
+        _, _, rects_mm = _extract_vector_features_mm(
+            vector_data, grid_info, image_data,
         )
+    except Exception as ex:
+        logger.warning(f"v5 path-validation: feature extraction failed ({ex}) — keeping all")
         return cols, 0
 
-    total_y_mm = sum(grid_info.get("y_spacings_mm", []) or [0.0])
+    candidates = [
+        (cx, cy) for (cx, cy, w, h) in rects_mm
+        if h > 0
+        and _PATH_VALIDATION_MIN_ASPECT <= (w / h) <= _PATH_VALIDATION_MAX_ASPECT
+    ]
+    if not candidates:
+        logger.warning("v5 path-validation: 0 column-shaped rects — keeping all canonicals")
+        return cols, 0
 
     kept = []
     for col in cols:
-        # Skip orphan-synthesised columns — they're already
-        # annotation-validated (text pair found). Their recipe position
-        # sits at the text anchor, often offset from the actual column
-        # drawing, so the path-distance check would falsely drop them.
+        # Orphan-synthesised columns are already annotation-validated;
+        # their recipe position sits at the text anchor, often offset
+        # from the actual column drawing, so a path-distance check would
+        # falsely drop real round columns YOLO missed.
         if FLAG_ORPHAN_ANNOTATION in (col.get("flags") or []):
             kept.append(col)
             continue
         x_mm = float(col.get("location", {}).get("x", 0.0))
         y_mm = float(col.get("location", {}).get("y", 0.0))
-        # Recipe Y is Revit-up; flip to image-down for grid_info lookup.
-        y_image_mm = total_y_mm - y_mm
-        x_px, y_px = _world_to_pixel(x_mm, y_image_mm, grid_info)
-        for cx_px, cy_px in candidates:
-            if abs(cx_px - x_px) <= search_px and abs(cy_px - y_px) <= search_px:
+        for cx_mm, cy_mm in candidates:
+            if (abs(cx_mm - x_mm) <= _PATH_VALIDATION_SEARCH_MM
+                    and abs(cy_mm - y_mm) <= _PATH_VALIDATION_SEARCH_MM):
                 kept.append(col)
                 break
 
@@ -1043,10 +993,7 @@ class PipelineOrchestrator:
         # prefix is either a YOLO false positive on -00 (logo, dimension
         # bubble, schedule cell) or a v4-column_annotator mis-attribution
         # — neither describes a real Revit column.
-        def _v5_confirmed(c: dict) -> bool:
-            sym = (c.get("Parameters") or {}).get("Symbol") or ""
-            return " " in sym  # presence of "{label} {size}" space separator
-        kept = [c for c in cols if _v5_confirmed(c)]
+        kept = [c for c in cols if _has_v5_type_mark(c)]
         dropped = len(cols) - len(kept)
         if dropped:
             logger.info(
