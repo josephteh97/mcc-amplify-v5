@@ -3048,9 +3048,14 @@ namespace RevitModelBuilderAddin
             Document doc, FamilySymbol baseSymbol, double wMm, double dMm,
             string typeMark = null, bool isRound = false)
         {
-            // Round to nearest 50 mm so we reuse types across similar-sized sections.
-            double w = Math.Round(wMm / 50.0) * 50;
-            double d = Math.Round(dMm / 50.0) * 50;
+            // Round to nearest 50 mm to consolidate noisy v4-default sections.
+            // Skip the rounding when typeMark is set: v5 stamps exact dims
+            // read from the consultant's annotation (e.g. 1130 mm diameter
+            // for "C6 1130 Ø") and rounding them mutates real structural
+            // sizes — 1130 would silently snap to 1150.
+            bool exact = !string.IsNullOrEmpty(typeMark);
+            double w = exact ? Math.Round(wMm) : Math.Round(wMm / 50.0) * 50;
+            double d = exact ? Math.Round(dMm) : Math.Round(dMm / 50.0) * 50;
             // Round columns: name by diameter only ("Φ1130"). Rectangular: "WxDmm".
             // When TypeMark is non-empty, prefix it so two columns with the
             // same section but different structural labels (C2 vs H-C2) get

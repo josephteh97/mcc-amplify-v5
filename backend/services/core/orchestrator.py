@@ -103,68 +103,118 @@ def _has_v5_type_mark(col: dict) -> bool:
     return " " in ((col.get("Parameters") or {}).get("Symbol") or "")
 
 
-def _validate_canonical_via_paths(
-    cols:        list[dict],
+def _column_shape_rects(
     vector_data: dict,
     image_data:  dict,
     grid_info:   dict,
-) -> tuple[list[dict], int]:
-    """Pass-A: confirm each canonical column has a column-shape vector
-    path nearby. Drops detections at empty grid intersections (slab
-    voids, stair openings, schedule cells) that YOLO falsely classified
-    as columns. Accepts both filled and outline-only closed shapes —
-    real columns aren't always shaded.
-
-    Reuses recipe_sanitizer's column-rect extractor, which already
-    walks the path list with rotation-aware pt→mm and filters by
-    column-typical size (200-1500 mm). We just layer an aspect-ratio
-    filter on top, then match each canonical's recipe-mm centre to the
-    nearest qualifying rect — both sides are in Revit-up mm.
+) -> list[tuple[float, float, float, float]]:
+    """Walk -00 vector paths once and return column-shape rect tuples
+    ``(cx_mm, cy_mm, w_mm, h_mm)`` filtered by the column-typical aspect
+    band. Reuses recipe_sanitizer's rotation-aware pt→mm extractor; the
+    aspect filter on top excludes elongated beam tags / dim-string boxes.
     """
-    if not cols:
-        return cols, 0
-
     # Local import — avoids pulling sanitizer module into orchestrator's
     # top-level dependency cycle.
     from backend.services.intelligence.recipe_sanitizer import (
         _extract_vector_features_mm,
     )
-
     try:
         _, _, rects_mm = _extract_vector_features_mm(
             vector_data, grid_info, image_data,
         )
     except Exception as ex:
-        logger.warning(f"v5 path-validation: feature extraction failed ({ex}) — keeping all")
-        return cols, 0
-
-    candidates = [
-        (cx, cy) for (cx, cy, w, h) in rects_mm
-        if h > 0
-        and _PATH_VALIDATION_MIN_ASPECT <= (w / h) <= _PATH_VALIDATION_MAX_ASPECT
+        logger.warning(f"v5 path-rects: feature extraction failed ({ex})")
+        return []
+    return [
+        (cx, cy, w, h) for (cx, cy, w, h) in rects_mm
+        if h > 0 and _PATH_VALIDATION_MIN_ASPECT <= (w / h) <= _PATH_VALIDATION_MAX_ASPECT
     ]
-    if not candidates:
-        logger.warning("v5 path-validation: 0 column-shaped rects — keeping all canonicals")
+
+
+def _validate_canonical_via_paths(
+    cols:       list[dict],
+    candidates: list[tuple[float, float, float, float]],
+) -> tuple[list[dict], int]:
+    """Pass-A: drop YOLO false positives at grid intersections that have
+    no column-shape vector path nearby (slab voids, stair openings,
+    schedule cells). Orphan-flagged columns are kept as-is — their
+    recipe position sits at the text anchor, not the column drawing,
+    so a path-distance check would falsely drop real round columns
+    YOLO missed.
+    """
+    if not cols or not candidates:
         return cols, 0
 
     kept = []
     for col in cols:
-        # Orphan-synthesised columns are already annotation-validated;
-        # their recipe position sits at the text anchor, often offset
-        # from the actual column drawing, so a path-distance check would
-        # falsely drop real round columns YOLO missed.
         if FLAG_ORPHAN_ANNOTATION in (col.get("flags") or []):
             kept.append(col)
             continue
         x_mm = float(col.get("location", {}).get("x", 0.0))
         y_mm = float(col.get("location", {}).get("y", 0.0))
-        for cx_mm, cy_mm in candidates:
+        for cx_mm, cy_mm, _, _ in candidates:
             if (abs(cx_mm - x_mm) <= _PATH_VALIDATION_SEARCH_MM
                     and abs(cy_mm - y_mm) <= _PATH_VALIDATION_SEARCH_MM):
                 kept.append(col)
                 break
 
     return kept, len(cols) - len(kept)
+
+
+def _correct_rectangular_orientation_via_paths(
+    cols:       list[dict],
+    candidates: list[tuple[float, float, float, float]],
+) -> int:
+    """Override (width, depth) on rectangular v5 columns using the actual
+    column rectangle drawn on the -00 page.
+
+    YOLO bbox + annotation order are both unreliable signals for orientation:
+    the bbox is padded by neighbouring annotation glyphs, and consultants
+    don't always list dims in physical order (e.g. "H-C9 1150x800" annotates
+    a column that's 800 wide × 1150 deep). The vector path actually drawn
+    for the column is the ground truth — its w_mm/h_mm directly tells us
+    which axis is the longer side, so we assign (width, depth) to match.
+    """
+    if not cols or not candidates:
+        return 0
+
+    n_swapped = 0
+    for col in cols:
+        if not _has_v5_type_mark(col) or col.get("shape") == "circular":
+            continue
+        w_mm = float(col.get("width") or 0.0)
+        d_mm = float(col.get("depth") or 0.0)
+        if w_mm <= 0 or d_mm <= 0 or w_mm == d_mm:
+            continue
+
+        x_mm = float(col.get("location", {}).get("x", 0.0))
+        y_mm = float(col.get("location", {}).get("y", 0.0))
+        best_d = float("inf")
+        best_rect: tuple[float, float] | None = None
+        for cx, cy, rw, rh in candidates:
+            d = math.hypot(cx - x_mm, cy - y_mm)
+            if d <= _PATH_VALIDATION_SEARCH_MM and d < best_d:
+                best_d = d
+                best_rect = (rw, rh)
+        if best_rect is None:
+            continue
+
+        rw, rh = best_rect
+        large, small = max(w_mm, d_mm), min(w_mm, d_mm)
+        new_w, new_d = (large, small) if rw >= rh else (small, large)
+        if (w_mm, d_mm) == (new_w, new_d):
+            continue
+
+        col["width"] = new_w
+        col["depth"] = new_d
+        col.setdefault("Properties", {})
+        col["Properties"]["Width"] = new_w
+        col["Properties"]["Depth"] = new_d
+        col["Parameters"]["Symbol"] = format_column_symbol(
+            "rectangular", new_w, new_d, col.get("type_mark"),
+        )
+        n_swapped += 1
+    return n_swapped
 
 
 class PipelineOrchestrator:
@@ -965,18 +1015,20 @@ class PipelineOrchestrator:
                 )
             # else: label only, no dim → leave the v4-derived geometry alone.
 
-        # Pass-A vector-path validation: confirm a column-shape vector
-        # path exists at each canonical position. Drops false positives
-        # at empty grid intersections (slab voids, stair openings,
-        # schedule cells) the YOLO model picked up. Orphan-flagged
-        # columns are skipped — they're already annotation-validated
-        # and their recipe position sits at the text anchor, not the
-        # column drawing, so a path-distance check would falsely drop
-        # real round columns the YOLO missed.
+        # Walk -00 vector paths once for both the orientation correction and
+        # the path-validation pass below. Re-walking 100k+ paths twice was the
+        # previous shape and there's no reason for it.
         if vector_data is not None and image_data is not None:
-            cols, n_path_dropped = _validate_canonical_via_paths(
-                cols, vector_data, image_data, overall_grid_info,
-            )
+            path_rects = _column_shape_rects(vector_data, image_data, overall_grid_info)
+
+            n_swapped = _correct_rectangular_orientation_via_paths(cols, path_rects)
+            if n_swapped:
+                logger.info(
+                    f"v5 orientation: corrected {n_swapped} rectangular "
+                    "column(s) using -00 vector path aspect"
+                )
+
+            cols, n_path_dropped = _validate_canonical_via_paths(cols, path_rects)
             if n_path_dropped:
                 logger.info(
                     f"v5 path-validation: dropped {n_path_dropped} canonical "
