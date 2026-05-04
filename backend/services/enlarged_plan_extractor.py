@@ -419,6 +419,12 @@ async def extract_enlarged(
     # the (BELOW) pair after consumption is what keeps the column at
     # this storey (the (ABOVE) one) without the lower-floor's section
     # leaking into the recipe.
+    #
+    # Edge case: a column annotated with ONLY (BELOW) and no (ABOVE)
+    # sibling silently loses its label here and falls back to v4's
+    # column_annotator default downstream. Intentional — a lone (BELOW)
+    # describes a different storey than the one being modelled, so
+    # promoting it would mislabel the current floor.
     pairs: list[dict] = []
     for ti, tt in enumerate(types):
         if tt["payload"].get("is_below"):
