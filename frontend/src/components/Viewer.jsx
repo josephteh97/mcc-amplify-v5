@@ -1,27 +1,40 @@
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, useRef, useCallback, useEffect } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
-import { OrbitControls, useGLTF } from '@react-three/drei';
+import { OrbitControls, Stage, useGLTF, Environment } from '@react-three/drei';
 import * as THREE from 'three';
 
-import { fetchStoreys, gltfUrl } from '../api.js';
-
-// Mirrors v4/Viewer.jsx: load a single GLTF, frame the camera so the
-// whole storey fits in view. v5 GLTFs carry columns (boxes/cylinders)
-// and a synthesised plan-extent slab; clickable per-element selection
-// is deferred until Stage 5B annotates each mesh node with its
-// canonical_idx + audit trail.
-
+// Error boundary to catch Three.js / Canvas crashes
 class ViewerErrorBoundary extends React.Component {
-  state = { hasError: false, error: null };
-  static getDerivedStateFromError(error) { return { hasError: true, error }; }
-  retry = () => this.setState({ hasError: false, error: null });
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, error };
+  }
+
+  handleRetry = () => {
+    this.setState({ hasError: false, error: null });
+  };
+
   render() {
     if (this.state.hasError) {
       return (
-        <div className="viewer-error">
-          <p>Model failed to load.</p>
-          <p className="muted">{this.state.error?.message || 'Unknown error.'}</p>
-          <button className="secondary" onClick={this.retry}>Retry</button>
+        <div className="w-full h-full bg-slate-900 flex items-center justify-center">
+          <div className="text-center space-y-4 p-8">
+            <span className="text-5xl block text-red-400">&#x26A0;</span>
+            <p className="text-lg font-medium text-slate-300">Model failed to load</p>
+            <p className="text-sm text-slate-500 max-w-xs">
+              {this.state.error?.message || 'An unexpected rendering error occurred.'}
+            </p>
+            <button
+              onClick={this.handleRetry}
+              className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg transition-colors"
+            >
+              Click to retry
+            </button>
+          </div>
         </div>
       );
     }
@@ -29,118 +42,139 @@ class ViewerErrorBoundary extends React.Component {
   }
 }
 
-function FitToView({ url }) {
+// Matches mesh names produced by the glTF exporter: "wall_0", "column_2", etc.
+const ELEMENT_NAME_RE = /^(wall|column|door|window|floor|ceiling)_(\d+)$/;
+
+/**
+ * Walk from the clicked Three.js object upward through ancestors to find
+ * the first node whose name matches an element type+index pattern.
+ */
+function resolveElementMesh(object) {
+  let current = object;
+  while (current) {
+    if (ELEMENT_NAME_RE.test(current.name)) return current;
+    current = current.parent;
+  }
+  return null;
+}
+
+const SelectableModel = ({ url, onElementSelect, selectedMesh }) => {
   const { scene } = useGLTF(url);
-  const { camera, controls } = useThree();
+  const { camera } = useThree();
+  const prevRef = useRef(null);
+
+  // Zoom-to-fit: frame the entire model after it loads
   useEffect(() => {
     if (!scene) return;
     const box = new THREE.Box3().setFromObject(scene);
     if (box.isEmpty()) return;
+
     const center = box.getCenter(new THREE.Vector3());
-    const size   = box.getSize(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z);
-    if (maxDim <= 0) return;
-    const fov     = camera.fov * (Math.PI / 180);
-    const dist    = (maxDim / (2 * Math.tan(fov / 2))) * 1.6;
-    camera.position.set(center.x + dist * 0.5, center.y + dist * 0.7, center.z + dist * 0.6);
-    camera.near = Math.max(0.1, dist / 1000);
-    camera.far  = dist * 20;
+    const fov = camera.fov * (Math.PI / 180);
+    // Distance to fit object in view, with 1.5x padding
+    const distance = (maxDim / (2 * Math.tan(fov / 2))) * 1.5;
+
+    camera.position.set(
+      center.x + distance * 0.5,
+      center.y + distance * 0.6,
+      center.z + distance * 0.7
+    );
     camera.lookAt(center);
     camera.updateProjectionMatrix();
-    if (controls) {
-      controls.target.copy(center);
-      controls.update();
+  }, [scene, camera]);
+
+  const applyHighlight = (mesh) => {
+    if (!mesh?.material) return;
+    const mat = mesh.material;
+    // Save original state for later restoration
+    mesh.userData._origColor    = mat.color?.clone?.() ?? null;
+    mesh.userData._origEmissive = mat.emissive?.clone?.() ?? null;
+    mesh.userData._origEI       = mat.emissiveIntensity ?? 0;
+    // Apply orange highlight
+    if (mat.emissive !== undefined) {
+      mat.emissive.set(0xffaa00);
+      mat.emissiveIntensity = 0.7;
+    } else if (mat.color) {
+      mat.color.set(0xffdd55);
     }
-  }, [scene, camera, controls]);
-  return <primitive object={scene} />;
-}
+    mat.needsUpdate = true;
+  };
 
-function StoreyDropdown({ storeys, value, onChange, disabled }) {
-  return (
-    <select
-      className="viewer-storey-select"
-      value={value || ''}
-      disabled={disabled}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      {storeys.map((s) => (
-        <option
-          key={s.storey_id}
-          value={s.storey_id}
-          disabled={!s.has_gltf}
-        >
-          {s.storey_id}
-          {s.column_count != null ? ` · ${s.column_count} cols` : ''}
-          {!s.has_gltf ? ' — no GLTF' : ''}
-        </option>
-      ))}
-    </select>
-  );
-}
+  const clearHighlight = (mesh) => {
+    if (!mesh?.material) return;
+    const mat = mesh.material;
+    if (mesh.userData._origEmissive !== null && mat.emissive !== undefined) {
+      mat.emissive.copy(mesh.userData._origEmissive);
+      mat.emissiveIntensity = mesh.userData._origEI;
+    } else if (mesh.userData._origColor !== null && mat.color) {
+      mat.color.copy(mesh.userData._origColor);
+    }
+    mat.needsUpdate = true;
+  };
 
-export function Viewer({ jobId }) {
-  // storeys === null means "still loading"; [] means "loaded, none available".
-  const [storeys, setStoreys] = useState(null);
-  const [active,  setActive]  = useState(null);
-  const [error,   setError]   = useState(null);
+  const handleClick = useCallback((e) => {
+    e.stopPropagation();
+    const target = resolveElementMesh(e.object);
+    if (!target) return;
+    const match = ELEMENT_NAME_RE.exec(target.name);
+    if (!match) return;
 
+    // Clear previous selection highlight
+    if (prevRef.current && prevRef.current !== target) {
+      clearHighlight(prevRef.current);
+    }
+
+    applyHighlight(target);
+    prevRef.current = target;
+
+    onElementSelect(match[1], parseInt(match[2], 10));
+  }, [onElementSelect]);
+
+  // Clear highlight when EditPanel is closed (selectedMesh set to null)
   useEffect(() => {
-    if (!jobId) return;
-    let cancelled = false;
-    setStoreys(null);
-    setError(null);
-    fetchStoreys(jobId)
-      .then((data) => {
-        if (cancelled) return;
-        const list = data.storeys || [];
-        setStoreys(list);
-        const first = list.find((s) => s.has_gltf);
-        if (first) setActive(first.storey_id);
-      })
-      .catch((e) => !cancelled && setError(e.message));
-    return () => { cancelled = true; };
-  }, [jobId]);
+    if (!selectedMesh && prevRef.current) {
+      clearHighlight(prevRef.current);
+      prevRef.current = null;
+    }
+  }, [selectedMesh]);
 
-  if (!jobId) return null;
-  if (error)         return <div className="viewer-empty error">{error}</div>;
-  if (storeys === null) return <div className="viewer-empty muted">Loading storeys…</div>;
-  if (!storeys.some((s) => s.has_gltf)) {
-    return <div className="viewer-empty muted">No storey passed Stage 5B — see review queue.</div>;
+  return <primitive object={scene} onClick={handleClick} />;
+};
+
+const Viewer = ({ modelUrl, onElementSelect, selectedMesh }) => {
+  if (!modelUrl) {
+    return (
+      <div className="w-full h-full bg-slate-900 flex items-center justify-center">
+        <div className="text-center space-y-3 text-slate-500">
+          <span className="text-6xl block">🏗️</span>
+          <p className="text-xl font-light">No Model Loaded</p>
+          <p className="text-sm opacity-60">Upload a floor plan to generate your 3D BIM model</p>
+        </div>
+      </div>
+    );
   }
 
-  const url = active ? gltfUrl(jobId, active) : null;
-
   return (
-    <section className="viewer-panel">
-      <h2>
-        3D preview
-        <StoreyDropdown
-          storeys={storeys}
-          value={active}
-          onChange={setActive}
-        />
-      </h2>
-      <div className="viewer-canvas">
-        <ViewerErrorBoundary key={url}>
-          <Canvas
-            shadows
-            dpr={[1, 2]}
-            camera={{ fov: 50, near: 1, far: 5000, position: [80, 80, 80] }}
-          >
-            <ambientLight intensity={0.6} />
-            <directionalLight
-              position={[40, 80, 60]}
-              intensity={0.9}
-              castShadow
-            />
-            <Suspense fallback={null}>
-              {url && <FitToView url={url} />}
-            </Suspense>
-            <OrbitControls makeDefault enableDamping />
-            <gridHelper args={[200, 40, '#444', '#2a2a2a']} />
-          </Canvas>
-        </ViewerErrorBoundary>
-      </div>
-    </section>
+    <div className="w-full h-full bg-slate-900">
+      <ViewerErrorBoundary>
+        <Canvas shadows dpr={[1, 2]} camera={{ fov: 50, position: [10, 10, 10] }}>
+          <Suspense fallback={null}>
+            <Stage environment="city" intensity={0.6}>
+              <SelectableModel
+                url={modelUrl}
+                onElementSelect={onElementSelect}
+                selectedMesh={selectedMesh}
+              />
+            </Stage>
+          </Suspense>
+          <OrbitControls makeDefault />
+          <Environment preset="city" />
+        </Canvas>
+      </ViewerErrorBoundary>
+    </div>
   );
-}
+};
+
+export default Viewer;
