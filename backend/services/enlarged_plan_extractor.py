@@ -3,7 +3,7 @@ Enlarged-Plan Extractor (v5 only — the *one* feature v5 adds over v4)
 ======================================================================
 For an enlarged-quadrant PDF (suffix -01..04 of the structural set), extract
 labelled column geometry: each column's type code (e.g. "C2"), shape
-(square / rectangular / round / steel) and orientation-resolved dimensions —
+(square / rectangular / round) and orientation-resolved dimensions —
 all in this page's local grid-mm frame. The cross-page mapper then projects
 these onto the canonical -00 columns by grid-coordinate matching.
 
@@ -22,8 +22,7 @@ Per-page pipeline
 7. Pair each (type, dim) tuple to the nearest YOLO column whose bbox centre
    lies within 2.0 × bbox-diagonal of the tuple midpoint (pixel space).
 8. Decide shape from the dim text (NOT bbox aspect — detector is single-class):
-     "AxA" → square, "AxB" → rectangular, Ø/D prefix → round,
-     H- label prefix → steel (rectangular geometry).
+     "AxA" → square, "AxB" → rectangular, Ø/D prefix → round.
 9. Resolve W×H vs H×W for rectangulars: try both orderings of (dim_x, dim_y)
    against the YOLO bbox aspect; the one matching within ASPECT_TOL = 0.15
    wins. Neither fits → flag orientation_ambiguous and skip dim assignment.
@@ -99,7 +98,7 @@ class LabelledColumn:
     center_px:       tuple[float, float]
     center_mm_local: tuple[float, float]
     label:           str | None = None
-    shape:           str | None = None      # square | rectangular | round | steel
+    shape:           str | None = None      # square | rectangular | round
     dim_x_mm:        float | None = None
     dim_y_mm:        float | None = None
     diameter_mm:     float | None = None
@@ -259,7 +258,7 @@ def _resolve_orientation(
     if ax == ay:
         return "square", float(ax), float(ay), None
 
-    shape = "steel" if label.startswith("H-") else "rectangular"
+    shape = "rectangular"
 
     if bbox_h_px <= 0 or bbox_w_px <= 0:
         return shape, float(ax), float(ay), FLAG_ORIENTATION_AMBIGUOUS
@@ -386,29 +385,31 @@ async def extract_enlarged(
     dims  = [t for t in texts if t["kind"] in ("rect", "dia")]
 
     # ── Pair (type, dim) tuples within 50 paper-mm (PDF-pt space) ───────────
-    # Global nearest-first matching: build all valid (type, dim, distance)
-    # candidates, sort, then greedy-assign so the absolute closest pair wins
-    # — iteration order of `types` no longer steals a dim from a different
-    # type's true partner. Tie-break: when distances are equal-ish (≤ 1 pt),
-    # prefer the dim ABOVE the type (smaller y in PDF natural coords).
-    # Structural-drawing convention: the dim text sits on the line above
-    # the column callout when there's also a sibling column below sharing
-    # an annotation.
-    type_dim_candidates: list[tuple[float, float, int, int]] = []
+    # Each type's own dim sits on its next callout line. For writing direction
+    # (a, b) that line lies along the perpendicular (-b, a); dims with
+    # positive projection are on the type's stacking side, negative ones
+    # belong to a sibling type (e.g. H-C6 (BELOW) sharing the cluster).
+    # Sort by (proj_priority, distance) so wrong-side dims never outrank
+    # right-side ones regardless of raw distance.
+    type_dim_candidates: list[tuple[int, float, int, int]] = []
     for ti, tt in enumerate(types):
+        dx_text, dy_text = tt["dir"]
+        perp_x, perp_y = -dy_text, dx_text
         for di, dd in enumerate(dims):
-            d = math.hypot(tt["cx_pt"] - dd["cx_pt"], tt["cy_pt"] - dd["cy_pt"])
-            if d <= TYPE_DIM_PAIR_TOL_PT:
-                # Sort key: (distance, !is_above) so on near-tie the "above"
-                # candidate (smaller dd cy_pt) wins.
-                above_penalty = 0.0 if dd["cy_pt"] <= tt["cy_pt"] else 0.5
-                type_dim_candidates.append((d + above_penalty, d, ti, di))
+            ddx = dd["cx_pt"] - tt["cx_pt"]
+            ddy = dd["cy_pt"] - tt["cy_pt"]
+            d = math.hypot(ddx, ddy)
+            if d > TYPE_DIM_PAIR_TOL_PT:
+                continue
+            proj = ddx * perp_x + ddy * perp_y
+            priority = 0 if proj > 0 else 1
+            type_dim_candidates.append((priority, d, ti, di))
     type_dim_candidates.sort()
 
     type_dim: dict[int, int] = {}
     used_dims: set[int] = set()
     used_types: set[int] = set()
-    for _key, _d, ti, di in type_dim_candidates:
+    for _prio, _d, ti, di in type_dim_candidates:
         if ti in used_types or di in used_dims:
             continue
         used_types.add(ti)
@@ -571,9 +572,10 @@ async def extract_enlarged(
             col.shape       = "round"
             col.diameter_mm = float(p["dim_payload"]["d"])
         else:
-            col.shape    = "steel" if p["label"].startswith("H-") else "rectangular"
-            col.dim_x_mm = float(p["dim_payload"]["x"])
-            col.dim_y_mm = float(p["dim_payload"]["y"])
+            dx, dy = float(p["dim_payload"]["x"]), float(p["dim_payload"]["y"])
+            col.shape    = "square" if dx == dy else "rectangular"
+            col.dim_x_mm = dx
+            col.dim_y_mm = dy
         out.append(col)
         n_orphan += 1
 
