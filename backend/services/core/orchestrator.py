@@ -38,6 +38,7 @@ from backend.services.enlarged_plan_extractor import (
     extract_enlarged,
 )
 from backend.services.cross_page_mapper import (
+    FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
     map_enlarged_to_canonical,
     review_to_dict,
@@ -177,6 +178,15 @@ def _column_shape_rects(
     ]
 
 
+def _orient_to_ref(
+    w_mm: float, d_mm: float, ref_w: float, ref_h: float,
+) -> tuple[float, float]:
+    """Return (width, depth) with the larger dim mapped to whichever
+    axis is longer in the reference rectangle (ref_w, ref_h)."""
+    large, small = max(w_mm, d_mm), min(w_mm, d_mm)
+    return (large, small) if ref_w >= ref_h else (small, large)
+
+
 def _correct_rectangular_orientation_via_paths(
     cols:       list[dict],
     candidates: list[tuple[float, float, float, float]],
@@ -216,8 +226,7 @@ def _correct_rectangular_orientation_via_paths(
             continue
 
         rw, rh = best_rect
-        large, small = max(w_mm, d_mm), min(w_mm, d_mm)
-        new_w, new_d = (large, small) if rw >= rh else (small, large)
+        new_w, new_d = _orient_to_ref(w_mm, d_mm, rw, rh)
         if (w_mm, d_mm) == (new_w, new_d):
             continue
 
@@ -231,6 +240,55 @@ def _correct_rectangular_orientation_via_paths(
         )
         n_swapped += 1
     return n_swapped
+
+
+def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
+    """Copy (width, depth) order onto each promoted-orphan rectangular
+    column from the nearest YOLO-confirmed sibling sharing its type_mark."""
+    promoted_rect = []
+    siblings_by_label: dict[str, list[dict]] = {}
+    for col in cols:
+        is_promoted = FLAG_PROMOTED_FROM_ORPHAN in (col.get("flags") or [])
+        if col.get("shape") != "rectangular":
+            continue
+        type_mark = col.get("type_mark")
+        if not type_mark:
+            continue
+        if is_promoted:
+            promoted_rect.append(col)
+        else:
+            siblings_by_label.setdefault(type_mark, []).append(col)
+
+    n = 0
+    for col in promoted_rect:
+        type_mark = col["type_mark"]
+        siblings = siblings_by_label.get(type_mark) or []
+        if not siblings:
+            continue
+        w_mm = float(col.get("width") or 0.0)
+        d_mm = float(col.get("depth") or 0.0)
+        if w_mm <= 0 or d_mm <= 0 or w_mm == d_mm:
+            continue
+        x_mm = float(col["location"]["x"])
+        y_mm = float(col["location"]["y"])
+        nearest = min(siblings, key=lambda s: math.hypot(
+            float(s["location"]["x"]) - x_mm,
+            float(s["location"]["y"]) - y_mm,
+        ))
+        sw = float(nearest.get("width") or 0.0)
+        sd = float(nearest.get("depth") or 0.0)
+        new_w, new_d = _orient_to_ref(w_mm, d_mm, sw, sd)
+        if (w_mm, d_mm) == (new_w, new_d):
+            continue
+        col["width"] = new_w
+        col["depth"] = new_d
+        col["Properties"]["Width"] = new_w
+        col["Properties"]["Depth"] = new_d
+        col["Parameters"]["Symbol"] = format_column_symbol(
+            "rectangular", new_w, new_d, type_mark,
+        )
+        n += 1
+    return n
 
 
 class PipelineOrchestrator:
@@ -1014,6 +1072,16 @@ class PipelineOrchestrator:
                     f"v5 orientation: corrected {n_swapped} rectangular "
                     "column(s) using -00 vector path aspect"
                 )
+
+        # Fallback for promoted orphans: the path-rect step above can't
+        # help them (no -00 vector path either, since YOLO missed because
+        # the path extractor probably missed too).
+        n_sib = _match_promoted_orientation_to_siblings(cols)
+        if n_sib:
+            logger.info(
+                f"v5 orientation: copied {n_sib} promoted-orphan column(s) "
+                "from nearest same-type sibling"
+            )
 
         # Drop canonical -00 YOLO detections that v5's cross-page mapper
         # did NOT confirm. The discriminator is whether `Parameters.Symbol`

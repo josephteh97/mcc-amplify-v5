@@ -63,6 +63,14 @@ TYPE_DIM_PAIR_TOL_PT: float = TYPE_DIM_PAIR_TOL_MM_PAPER / (25.4 / 72.0)  # ≈ 
 COLUMN_RADIUS_MULT: float = 2.0      # text→column search radius = mult × bbox-diag
 AFFINE_RESIDUAL_MAX_PX: float = 1.0  # spec: reject the page if fit > 1 px
 
+# Min off-axis slant for a type-mark to be accepted as an orphan column
+# label. Consultants rotate column callouts ~45° to fit at the column
+# intersection; orthogonal text at the same position is a beam tag, dim
+# string, or schedule cell. PyMuPDF reports writing direction as a unit
+# vector (horizontal=(1,0), vertical=(0,±1)) so min(|dx|, |dy|) is the
+# slant magnitude.
+ORPHAN_LABEL_SLANT_MIN: float = math.sin(math.radians(15))
+
 # Flag-string vocabulary — exported so consumers (cross_page_mapper,
 # orchestrator) don't duplicate the literals; mirrors v4's
 # `cross_element_validator` convention. A typo on either side fails
@@ -369,10 +377,12 @@ async def extract_enlarged(
             bbox, disp_w_pt, disp_h_pt, scale, rotation,
         )
         kind, payload = cls
+        dx, dy = t.get("dir") or (1.0, 0.0)
         texts.append({
             "kind": kind, "payload": payload, "raw": t["text"],
             "cx_pt": float(cx_pt), "cy_pt": float(cy_pt),
             "px": float(px), "py": float(py),
+            "dir": (float(dx), float(dy)),
         })
 
     types = [t for t in texts if t["kind"] == "type"]
@@ -438,6 +448,7 @@ async def extract_enlarged(
                 "dim_payload": dd["payload"],
                 "anchor_px":   tt["px"],
                 "anchor_py":   tt["py"],
+                "type_dir":    tt["dir"],
             })
         else:
             pairs.append({
@@ -446,6 +457,7 @@ async def extract_enlarged(
                 "dim_payload": None,
                 "anchor_px":   tt["px"],
                 "anchor_py":   tt["py"],
+                "type_dir":    tt["dir"],
             })
 
     # ── Map each YOLO column → nearest text-pair within 2× bbox diagonal ────
@@ -536,8 +548,17 @@ async def extract_enlarged(
     # of YOLO's miss. Only pairs WITH a dim are emitted — type-code-only
     # text would create phantom columns at every "C2" label.
     n_orphan = 0
+    n_orphan_skipped_orthogonal = 0
     for pi, p in enumerate(pairs):
         if pi in used_pairs or p["dim_kind"] is None:
+            continue
+        # Only slanted type-mark text is a column label — horizontal /
+        # vertical text at this position is a beam tag, dim string, or
+        # schedule cell. Reject orthogonal pairs to avoid synthesising
+        # phantom columns at non-column annotations.
+        dx, dy = p.get("type_dir") or (1.0, 0.0)
+        if min(abs(dx), abs(dy)) < ORPHAN_LABEL_SLANT_MIN:
+            n_orphan_skipped_orthogonal += 1
             continue
         ax_px, ay_px = p["anchor_px"], p["anchor_py"]
         cx_mm, cy_mm = grid_detector.pixel_to_world(ax_px, ay_px, grid_info)
@@ -565,7 +586,8 @@ async def extract_enlarged(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
         f"(dropped {n_dropped_unmatched} unmatched), "
-        f"+{n_orphan} orphan annotations, "
+        f"+{n_orphan} orphan annotations "
+        f"(skipped {n_orphan_skipped_orthogonal} orthogonal), "
         f"{n_dim} dim'd (+{n_propagated} from label consensus), "
         f"{len(types)} type-codes, {len(dims)} dim-codes "
         f"(grid residual {residual:.2f} px)"

@@ -56,12 +56,14 @@ class VectorProcessor:
             for block in page.get_text("dict")["blocks"]:
                 if block["type"] == 0:
                     for line in block["lines"]:
+                        line_dir = line.get("dir") or (1.0, 0.0)
                         for span in line["spans"]:
                             vector_data["text"].append({
                                 "text": span["text"],
                                 "bbox": span["bbox"],
                                 "size": span["size"],
                                 "font": span["font"],
+                                "dir":  (float(line_dir[0]), float(line_dir[1])),
                             })
 
             # Store page dimensions in PDF points for the grid detector.

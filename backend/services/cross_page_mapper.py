@@ -33,6 +33,7 @@ Algorithm (PLAN.md §"Cross-page mapping")
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 
@@ -101,6 +102,21 @@ def _label_index_to_mm(label: str, labels: list[str], spacings_mm: list[float]) 
     except ValueError:
         return None
     return sum(spacings_mm[:idx]) if idx > 0 else 0.0
+
+
+def _snap_to_grid_intersection(
+    x_mm: float, y_mm: float, grid_info: dict,
+) -> tuple[float, float]:
+    """Snap (x_mm, y_mm) to the nearest grid-line intersection. Returns
+    the input unchanged if the grid has no spacings."""
+    xs = list(itertools.accumulate([0.0, *(grid_info.get("x_spacings_mm") or [])]))
+    ys = list(itertools.accumulate([0.0, *(grid_info.get("y_spacings_mm") or [])]))
+    if len(xs) < 2 or len(ys) < 2:
+        return x_mm, y_mm
+    return (
+        min(xs, key=lambda v: abs(v - x_mm)),
+        min(ys, key=lambda v: abs(v - y_mm)),
+    )
 
 
 def compute_page_offset(
@@ -307,11 +323,15 @@ def map_enlarged_to_canonical(
             continue
         if id(ec) in bound_orphan_ids:
             continue
+        # Snap to the nearest -00 grid intersection: the orphan position
+        # sits at the text anchor (offset from the actual column by half
+        # a callout) so the grid line is the authoritative anchor.
+        sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
         # Already promoted as the same column from another quadrant?
         merged = False
         for sc in promoted:
             px, py = sc.center_mm
-            if math.hypot(gx - px, gy - py) <= DEDUPE_TOL_MM:
+            if math.hypot(sx - px, sy - py) <= DEDUPE_TOL_MM:
                 if page not in sc.source_pages:
                     sc.source_pages.append(page)
                 merged = True
@@ -319,7 +339,7 @@ def map_enlarged_to_canonical(
         if merged:
             continue
         sc = StampedColumn(
-            center_mm=(float(gx), float(gy)),
+            center_mm=(float(sx), float(sy)),
             bbox_px=(),
             label=ec.label,
             shape=ec.shape,
