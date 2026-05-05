@@ -61,6 +61,12 @@ DEDUPE_TOL_MM: float = 500.0
 # so it can't reach a neighbouring grid intersection.
 ORPHAN_TOL_MM: float = 2500.0
 
+# Stamped onto every column promoted from an unbound orphan annotation
+# (Step 5). Distinct from FLAG_ORPHAN_ANNOTATION (which marks the
+# enlarged-page synthesis): a promoted column has *no* canonical -00
+# YOLO detection backing it.
+FLAG_PROMOTED_FROM_ORPHAN: str = "promoted_from_orphan"
+
 
 # ── Result types ────────────────────────────────────────────────────────────
 
@@ -222,6 +228,7 @@ def map_enlarged_to_canonical(
     # ── Step 3-4: per-canonical match + stamp + review ────────────────────
     stamped: list[StampedColumn] = []
     review:  list[ReviewEntry]   = []
+    bound_orphan_ids: set[int]   = set()
 
     for canon in canonical_columns:
         cx, cy = canon["center_mm"]
@@ -232,10 +239,12 @@ def map_enlarged_to_canonical(
         hits: list[tuple[float, LabelledColumn, str]] = []
         for ec, page, (gx, gy) in enlarged_global:
             d = math.hypot(gx - cx, gy - cy)
-            tol = (ORPHAN_TOL_MM if FLAG_ORPHAN_ANNOTATION in ec.flags
-                   else DEDUPE_TOL_MM)
+            is_orphan = FLAG_ORPHAN_ANNOTATION in ec.flags
+            tol = ORPHAN_TOL_MM if is_orphan else DEDUPE_TOL_MM
             if d <= tol:
                 hits.append((d, ec, page))
+                if is_orphan:
+                    bound_orphan_ids.add(id(ec))
         hits.sort(key=lambda h: h[0])
 
         sc = StampedColumn(
@@ -283,14 +292,57 @@ def map_enlarged_to_canonical(
             ))
         stamped.append(sc)
 
+    # ── Step 5: promote unbound orphan annotations to canonical ───────────
+    # When YOLO misses a column entirely on -00 (typically thin-outline
+    # round columns at stair / lift cores that the column-detect.pt model
+    # — trained on solid-square symbols — doesn't recognise), no canonical
+    # entry exists for the orphan to stamp in step 3-4. Promote each
+    # unbound orphan into a fresh StampedColumn at its grid-aligned
+    # position so the recipe still carries the consultant's annotation.
+    # Cluster orphans within DEDUPE_TOL_MM of each other, since the same
+    # column is often annotated on overlapping quadrant pages.
+    promoted: list[StampedColumn] = []
+    for ec, page, (gx, gy) in enlarged_global:
+        if FLAG_ORPHAN_ANNOTATION not in ec.flags:
+            continue
+        if id(ec) in bound_orphan_ids:
+            continue
+        # Already promoted as the same column from another quadrant?
+        merged = False
+        for sc in promoted:
+            px, py = sc.center_mm
+            if math.hypot(gx - px, gy - py) <= DEDUPE_TOL_MM:
+                if page not in sc.source_pages:
+                    sc.source_pages.append(page)
+                merged = True
+                break
+        if merged:
+            continue
+        sc = StampedColumn(
+            center_mm=(float(gx), float(gy)),
+            bbox_px=(),
+            label=ec.label,
+            shape=ec.shape,
+            dim_x_mm=ec.dim_x_mm,
+            dim_y_mm=ec.dim_y_mm,
+            diameter_mm=ec.diameter_mm,
+            flags=[*ec.flags, FLAG_PROMOTED_FROM_ORPHAN],
+            source_pages=[page],
+        )
+        promoted.append(sc)
+    stamped.extend(promoted)
+
+    n_canonical = len(canonical_columns)
     n_lbl = sum(1 for s in stamped if s.label)
     n_dim = sum(1 for s in stamped if s.dim_x_mm or s.diameter_mm)
-    n_miss    = sum(1 for s in stamped if "label_missing" in s.flags)
-    n_confl   = sum(1 for s in stamped if "label_conflict" in s.flags)
+    n_miss = n_confl = 0
+    for s in stamped[:n_canonical]:
+        if "label_missing"  in s.flags: n_miss  += 1
+        if "label_conflict" in s.flags: n_confl += 1
     logger.info(
-        f"  cross-page mapper: {len(stamped)} canonical columns stamped — "
+        f"  cross-page mapper: {n_canonical} canonical columns stamped — "
         f"{n_lbl} labelled, {n_dim} dim'd, {n_miss} label_missing, "
-        f"{n_confl} label_conflict"
+        f"{n_confl} label_conflict, +{len(promoted)} promoted from orphan annotations"
     )
     return stamped, review
 

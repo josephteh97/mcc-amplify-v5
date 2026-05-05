@@ -35,10 +35,10 @@ from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import format_column_symbol
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import (
-    FLAG_ORPHAN_ANNOTATION,
     extract_enlarged,
 )
 from backend.services.cross_page_mapper import (
+    StampedColumn,
     map_enlarged_to_canonical,
     review_to_dict,
 )
@@ -85,15 +85,15 @@ def _drop_by_id(seq: list[dict], dropped_ids: set[int]) -> list[dict]:
     return [d for d in seq if id(d) not in dropped_ids]
 
 
-# ── Pass-A path-validation tunables ────────────────────────────────────────
+# ── Path-rect tunables (orientation correction) ───────────────────────────
 # Search radius around each canonical column for a supporting vector path.
 # 850 mm covers the snap range (~half a column width plus drift) without
 # spilling into a neighbour bay (8400 mm bay → 4200 mm half-bay).
-_PATH_VALIDATION_SEARCH_MM:    float = 850.0
+_PATH_RECT_SEARCH_MM:    float = 850.0
 # Aspect ratio bounds for "column-shaped" — beam tags / dimension-string
 # boxes are very elongated (often 1:5+), real columns sit within 1:2.5.
-_PATH_VALIDATION_MIN_ASPECT:   float = 0.4
-_PATH_VALIDATION_MAX_ASPECT:   float = 2.5
+_PATH_RECT_MIN_ASPECT:   float = 0.4
+_PATH_RECT_MAX_ASPECT:   float = 2.5
 
 
 def _has_v5_type_mark(col: dict) -> bool:
@@ -101,6 +101,52 @@ def _has_v5_type_mark(col: dict) -> bool:
     ("C2 800x800mm") rather than the bare v4-default form ("800x800mm").
     The space separator distinguishes the two."""
     return " " in ((col.get("Parameters") or {}).get("Symbol") or "")
+
+
+def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
+    """Mutate `col` in place with the (label, shape, dims, flags) carried
+    by the cross-page mapper's StampedColumn. Type names embed the
+    type-mark so two columns with identical dimensions but different
+    annotations (C2 vs H-C2 at 800×800) produce *distinct* Revit types —
+    required because they carry different rebar / material / detailing
+    per type even at the same section. The C# add-in's
+    GetOrDuplicateSizedType reads ColumnItem.TypeMark to construct the
+    matching typeName.
+    """
+    for f in sc.flags:
+        col.setdefault("flags", []).append(f)
+    if not sc.label:
+        return
+    col["type_mark"] = sc.label
+    col.setdefault("Properties", {})
+    col.setdefault("Parameters", {})
+    if sc.shape == "round" and sc.diameter_mm:
+        d = float(sc.diameter_mm)
+        col["shape"]                = "circular"
+        col["width"]                = d
+        col["depth"]                = d
+        col["Properties"]["Width"]  = d
+        col["Properties"]["Depth"]  = d
+        col["Parameters"]["Family"] = "CJY_RC Round Column"
+        col["Parameters"]["Symbol"] = format_column_symbol(
+            "circular", d, d, sc.label,
+        )
+    elif sc.dim_x_mm and sc.dim_y_mm:
+        # square / rectangular / steel all land here — they share the
+        # rectangular concrete-column family geometry, only the type_mark
+        # distinguishes them upstream.
+        w = float(sc.dim_x_mm)
+        d = float(sc.dim_y_mm)
+        col["shape"]                = "rectangular"
+        col["width"]                = w
+        col["depth"]                = d
+        col["Properties"]["Width"]  = w
+        col["Properties"]["Depth"]  = d
+        col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
+        col["Parameters"]["Symbol"] = format_column_symbol(
+            "rectangular", w, d, sc.label,
+        )
+    # else: label only, no dim → leave any pre-existing geometry alone.
 
 
 def _column_shape_rects(
@@ -127,38 +173,8 @@ def _column_shape_rects(
         return []
     return [
         (cx, cy, w, h) for (cx, cy, w, h) in rects_mm
-        if h > 0 and _PATH_VALIDATION_MIN_ASPECT <= (w / h) <= _PATH_VALIDATION_MAX_ASPECT
+        if h > 0 and _PATH_RECT_MIN_ASPECT <= (w / h) <= _PATH_RECT_MAX_ASPECT
     ]
-
-
-def _validate_canonical_via_paths(
-    cols:       list[dict],
-    candidates: list[tuple[float, float, float, float]],
-) -> tuple[list[dict], int]:
-    """Pass-A: drop YOLO false positives at grid intersections that have
-    no column-shape vector path nearby (slab voids, stair openings,
-    schedule cells). Orphan-flagged columns are kept as-is — their
-    recipe position sits at the text anchor, not the column drawing,
-    so a path-distance check would falsely drop real round columns
-    YOLO missed.
-    """
-    if not cols or not candidates:
-        return cols, 0
-
-    kept = []
-    for col in cols:
-        if FLAG_ORPHAN_ANNOTATION in (col.get("flags") or []):
-            kept.append(col)
-            continue
-        x_mm = float(col.get("location", {}).get("x", 0.0))
-        y_mm = float(col.get("location", {}).get("y", 0.0))
-        for cx_mm, cy_mm, _, _ in candidates:
-            if (abs(cx_mm - x_mm) <= _PATH_VALIDATION_SEARCH_MM
-                    and abs(cy_mm - y_mm) <= _PATH_VALIDATION_SEARCH_MM):
-                kept.append(col)
-                break
-
-    return kept, len(cols) - len(kept)
 
 
 def _correct_rectangular_orientation_via_paths(
@@ -193,7 +209,7 @@ def _correct_rectangular_orientation_via_paths(
         best_rect: tuple[float, float] | None = None
         for cx, cy, rw, rh in candidates:
             d = math.hypot(cx - x_mm, cy - y_mm)
-            if d <= _PATH_VALIDATION_SEARCH_MM and d < best_d:
+            if d <= _PATH_RECT_SEARCH_MM and d < best_d:
                 best_d = d
                 best_rect = (rw, rh)
         if best_rect is None:
@@ -969,55 +985,26 @@ class PipelineOrchestrator:
             cx, cy = r.center_mm
             r.center_mm = (cx, total_y_mm - cy)
 
-        # Apply each stamp onto its canonical recipe column. Flags travel
-        # alongside even when a label couldn't be resolved (label_missing
-        # cases still surface their flag in the recipe for the front-end).
+        # The first len(cols) stamped entries correspond 1:1 with cols;
+        # any trailing entries were promoted from unbound orphan
+        # annotations (YOLO missed the column on -00) and become new
+        # recipe columns at the orphan's grid-aligned position.
         for col, sc in zip(cols, stamped):
-            for f in sc.flags:
-                col.setdefault("flags", []).append(f)
-            if not sc.label:
-                continue
-            col["type_mark"] = sc.label
-            col.setdefault("Properties", {})
-            col.setdefault("Parameters", {})
+            _apply_stamp_to_recipe_column(col, sc)
 
-            # Type names embed the type-mark so two columns with identical
-            # dimensions but different annotations (C2 vs H-C2 at 800×800)
-            # produce *distinct* Revit types — required because they carry
-            # different rebar / material / detailing per type even at the
-            # same section. The C# add-in's GetOrDuplicateSizedType reads
-            # ColumnItem.TypeMark to construct the matching typeName.
-            if sc.shape == "round" and sc.diameter_mm:
-                d = float(sc.diameter_mm)
-                col["shape"]                = "circular"
-                col["width"]                = d
-                col["depth"]                = d
-                col["Properties"]["Width"]  = d
-                col["Properties"]["Depth"]  = d
-                col["Parameters"]["Family"] = "CJY_RC Round Column"
-                col["Parameters"]["Symbol"] = format_column_symbol(
-                    "circular", d, d, sc.label,
-                )
-            elif sc.dim_x_mm and sc.dim_y_mm:
-                # square / rectangular / steel all land here — they share
-                # the rectangular concrete-column family geometry, only the
-                # type_mark distinguishes them upstream.
-                w = float(sc.dim_x_mm)
-                d = float(sc.dim_y_mm)
-                col["shape"]                = "rectangular"
-                col["width"]                = w
-                col["depth"]                = d
-                col["Properties"]["Width"]  = w
-                col["Properties"]["Depth"]  = d
-                col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
-                col["Parameters"]["Symbol"] = format_column_symbol(
-                    "rectangular", w, d, sc.label,
-                )
-            # else: label only, no dim → leave the v4-derived geometry alone.
+        for sc in stamped[len(cols):]:
+            cx, cy = sc.center_mm
+            col = {
+                "location": {"x": float(cx), "y": total_y_mm - float(cy)},
+                "Properties": {},
+                "Parameters": {},
+            }
+            _apply_stamp_to_recipe_column(col, sc)
+            cols.append(col)
+        recipe["columns"] = cols
 
-        # Walk -00 vector paths once for both the orientation correction and
-        # the path-validation pass below. Re-walking 100k+ paths twice was the
-        # previous shape and there's no reason for it.
+        # Walk -00 vector paths once to correct rectangular column orientation
+        # via the actual drawn rect's aspect.
         if vector_data is not None and image_data is not None:
             path_rects = _column_shape_rects(vector_data, image_data, overall_grid_info)
 
@@ -1027,14 +1014,6 @@ class PipelineOrchestrator:
                     f"v5 orientation: corrected {n_swapped} rectangular "
                     "column(s) using -00 vector path aspect"
                 )
-
-            cols, n_path_dropped = _validate_canonical_via_paths(cols, path_rects)
-            if n_path_dropped:
-                logger.info(
-                    f"v5 path-validation: dropped {n_path_dropped} canonical "
-                    "column(s) with no column-shape vector path nearby"
-                )
-                recipe["columns"] = cols
 
         # Drop canonical -00 YOLO detections that v5's cross-page mapper
         # did NOT confirm. The discriminator is whether `Parameters.Symbol`
