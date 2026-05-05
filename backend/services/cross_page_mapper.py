@@ -62,83 +62,11 @@ DEDUPE_TOL_MM: float = 500.0
 # so it can't reach a neighbouring grid intersection.
 ORPHAN_TOL_MM: float = 2500.0
 
-# Stamped onto every column promoted from an unbound orphan annotation
-# (Step 5). Distinct from FLAG_ORPHAN_ANNOTATION (which marks the
+# Stamped onto every column promoted from an unbound enlarged labelled
+# column (Step 5). Distinct from FLAG_ORPHAN_ANNOTATION (which marks the
 # enlarged-page synthesis): a promoted column has *no* canonical -00
 # YOLO detection backing it.
 FLAG_PROMOTED_FROM_ORPHAN: str = "promoted_from_orphan"
-
-# Off-grid columns: real columns NOT at a grid intersection (rare —
-# typically a structural exception at a stair/lift core). Their position
-# can't be snapped to grid; we use the enlarged page's pixel-ratio mm
-# value (rounded to a clean 5 mm increment) as the recipe location.
-FLAG_OFFGRID: str = "off_grid"
-
-# Threshold for orphan-anchor → nearest-grid-intersection distance.
-# Orphan callouts typically sit ~500–1500 mm from the column they label
-# (the leader length); anything beyond that means the column itself is
-# truly off-grid, not just text-offset.
-OFFGRID_ORPHAN_DIST_MM: float = 1500.0
-
-
-def _round_to_5mm(x: float) -> float:
-    """Round mm value to the nearest 5 mm increment (e.g., 1142.9 → 1145)."""
-    return round(x / 5.0) * 5.0
-
-
-def _bbox_crosses_grid_line(
-    bbox_px: tuple, grid_info: dict,
-) -> bool:
-    """True if any X- or Y- grid line passes through `bbox_px`. Real
-    columns drawn at grid intersections always have at least one grid
-    line crossing their body; columns with no line crossing are off-grid."""
-    if not bbox_px or len(bbox_px) < 4:
-        return False
-    x0, y0, x1, y1 = bbox_px[:4]
-    for xl in grid_info.get("x_lines_px") or []:
-        if x0 <= xl <= x1:
-            return True
-    for yl in grid_info.get("y_lines_px") or []:
-        if y0 <= yl <= y1:
-            return True
-    return False
-
-
-def _grid_axes_mm(grid_info: dict) -> tuple[list[float], list[float]]:
-    """Cumulative-sum mm positions along each grid axis (x_lines, y_lines)."""
-    xs = list(itertools.accumulate([0.0, *(grid_info.get("x_spacings_mm") or [])]))
-    ys = list(itertools.accumulate([0.0, *(grid_info.get("y_spacings_mm") or [])]))
-    return xs, ys
-
-
-def _nearest_grid_distance_mm(
-    x_mm: float, y_mm: float, grid_info: dict,
-) -> float:
-    """Distance from (x_mm, y_mm) to the nearest grid intersection."""
-    xs, ys = _grid_axes_mm(grid_info)
-    if len(xs) < 2 or len(ys) < 2:
-        return 0.0
-    nx = min(xs, key=lambda v: abs(v - x_mm))
-    ny = min(ys, key=lambda v: abs(v - y_mm))
-    return math.hypot(nx - x_mm, ny - y_mm)
-
-
-def _is_offgrid_enlarged(ec: "LabelledColumn", grid_info: dict) -> bool:
-    """Decide whether an enlarged-page labelled column is off-grid.
-
-    YOLO-bound: the bbox spans the actual column body, so we can ask
-    "does any grid line cross the bbox?" — no crossing ⇒ off-grid.
-
-    Orphan: bbox_px is a 2-px placeholder around the *text anchor*, so
-    the bbox check is meaningless. Fall back to "is the text anchor
-    farther from the nearest grid intersection than a typical leader
-    length?" — yes ⇒ the column it labels is off-grid.
-    """
-    is_orphan = FLAG_ORPHAN_ANNOTATION in ec.flags
-    if not is_orphan:
-        return not _bbox_crosses_grid_line(ec.bbox_px, grid_info)
-    cx, cy = ec.center_mm_local
-    return _nearest_grid_distance_mm(cx, cy, grid_info) > OFFGRID_ORPHAN_DIST_MM
 
 
 # ── Result types ────────────────────────────────────────────────────────────
@@ -181,7 +109,8 @@ def _snap_to_grid_intersection(
 ) -> tuple[float, float]:
     """Snap (x_mm, y_mm) to the nearest grid-line intersection. Returns
     the input unchanged if the grid has no spacings."""
-    xs, ys = _grid_axes_mm(grid_info)
+    xs = list(itertools.accumulate([0.0, *(grid_info.get("x_spacings_mm") or [])]))
+    ys = list(itertools.accumulate([0.0, *(grid_info.get("y_spacings_mm") or [])]))
     if len(xs) < 2 or len(ys) < 2:
         return x_mm, y_mm
     return (
@@ -294,7 +223,6 @@ def map_enlarged_to_canonical(
 
     # ── Step 1-2: translate every enlarged column to overall mm ───────────
     enlarged_global: list[tuple[LabelledColumn, str, tuple[float, float]]] = []
-    page_grid_info: dict[str, dict] = {}
     for er in enlarged_results:
         if er.rejected:
             logger.warning(f"  cross-page mapper: skipping rejected page {er.pdf_name} ({er.rejected})")
@@ -308,7 +236,6 @@ def map_enlarged_to_canonical(
             continue
         dx, dy = offset
         logger.info(f"  page-offset {er.pdf_name}: dx={dx:.0f} mm, dy={dy:.0f} mm")
-        page_grid_info[er.pdf_name] = er.grid_info
         for c in er.columns:
             gx = c.center_mm_local[0] + dx
             gy = c.center_mm_local[1] + dy
@@ -318,11 +245,6 @@ def map_enlarged_to_canonical(
     stamped: list[StampedColumn] = []
     review:  list[ReviewEntry]   = []
     bound_enlarged_ids: set[int] = set()
-    # Per-enlarged translation lookup so the off-grid override below can
-    # recover the precise (gx, gy) without re-scanning enlarged_global.
-    ec_pos: dict[int, tuple[float, float]] = {
-        id(ec): (gx, gy) for ec, _, (gx, gy) in enlarged_global
-    }
 
     for canon in canonical_columns:
         cx, cy = canon["center_mm"]
@@ -366,15 +288,6 @@ def map_enlarged_to_canonical(
         sc.flags.extend(c0.flags)
         sc.source_pages.append(p0)
 
-        # Off-grid override: canonical -00 YOLO got snapped to grid
-        # upstream; use the enlarged page's pixel-ratio mm (5 mm rounded)
-        # instead.
-        src_grid = page_grid_info.get(p0) or {}
-        if _is_offgrid_enlarged(c0, src_grid):
-            gx, gy = ec_pos[id(c0)]
-            sc.center_mm = (_round_to_5mm(gx), _round_to_5mm(gy))
-            sc.flags.append(FLAG_OFFGRID)
-
         # Compare every other hit; stash dissenters.
         dissenters: list[dict] = []
         for d, c, p in hits[1:]:
@@ -395,24 +308,14 @@ def map_enlarged_to_canonical(
         stamped.append(sc)
 
     # ── Step 5: promote unbound enlarged labelled columns ────────────────
-    # Off-grid promotees use the enlarged page's pixel-ratio mm (5 mm
-    # rounded); grid-aligned ones snap to the nearest grid intersection
-    # (the orphan text anchor is offset from the column by a leader
-    # length, so the grid line is the authoritative anchor). Cluster
-    # within DEDUPE_TOL_MM to merge same-column hits from overlapping
-    # quadrants.
+    # Snap to the nearest -00 grid intersection (over-snap baseline).
+    # Cluster within DEDUPE_TOL_MM to merge same-column hits from
+    # overlapping quadrants.
     promoted: list[StampedColumn] = []
     for ec, page, (gx, gy) in enlarged_global:
         if id(ec) in bound_enlarged_ids:
             continue
-        is_orphan = FLAG_ORPHAN_ANNOTATION in ec.flags
-        src_grid = page_grid_info.get(page) or {}
-        offgrid = _is_offgrid_enlarged(ec, src_grid)
-        if offgrid:
-            sx, sy = _round_to_5mm(gx), _round_to_5mm(gy)
-        else:
-            sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
-        # Already promoted as the same column from another quadrant?
+        sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
         merged = False
         for sc in promoted:
             px, py = sc.center_mm
@@ -423,9 +326,6 @@ def map_enlarged_to_canonical(
                 break
         if merged:
             continue
-        flags = [*ec.flags, FLAG_PROMOTED_FROM_ORPHAN]
-        if offgrid:
-            flags.append(FLAG_OFFGRID)
         sc = StampedColumn(
             center_mm=(float(sx), float(sy)),
             bbox_px=(),
@@ -434,7 +334,7 @@ def map_enlarged_to_canonical(
             dim_x_mm=ec.dim_x_mm,
             dim_y_mm=ec.dim_y_mm,
             diameter_mm=ec.diameter_mm,
-            flags=flags,
+            flags=[*ec.flags, FLAG_PROMOTED_FROM_ORPHAN],
             source_pages=[page],
         )
         promoted.append(sc)
@@ -443,7 +343,6 @@ def map_enlarged_to_canonical(
     n_canonical = len(canonical_columns)
     n_lbl = sum(1 for s in stamped if s.label)
     n_dim = sum(1 for s in stamped if s.dim_x_mm or s.diameter_mm)
-    n_offgrid = sum(1 for s in stamped if FLAG_OFFGRID in s.flags)
     n_miss = n_confl = 0
     for s in stamped[:n_canonical]:
         if "label_missing"  in s.flags: n_miss  += 1
@@ -451,8 +350,7 @@ def map_enlarged_to_canonical(
     logger.info(
         f"  cross-page mapper: {n_canonical} canonical columns stamped — "
         f"{n_lbl} labelled, {n_dim} dim'd, {n_miss} label_missing, "
-        f"{n_confl} label_conflict, +{len(promoted)} promoted, "
-        f"{n_offgrid} off-grid (5 mm rounded)"
+        f"{n_confl} label_conflict, +{len(promoted)} promoted"
     )
     return stamped, review
 
