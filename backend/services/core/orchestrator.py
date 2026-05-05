@@ -38,6 +38,7 @@ from backend.services.enlarged_plan_extractor import (
     extract_enlarged,
 )
 from backend.services.cross_page_mapper import (
+    FLAG_OFFGRID,
     FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
     map_enlarged_to_canonical,
@@ -1048,6 +1049,11 @@ class PipelineOrchestrator:
         # recipe columns at the orphan's grid-aligned position.
         for col, sc in zip(cols, stamped):
             _apply_stamp_to_recipe_column(col, sc)
+            # Off-grid: mapper bypassed the grid snap; mirror that in
+            # the recipe location (Y-up flip).
+            if FLAG_OFFGRID in sc.flags:
+                cx, cy = sc.center_mm
+                col["location"] = {"x": float(cx), "y": total_y_mm - float(cy)}
 
         for sc in stamped[len(cols):]:
             cx, cy = sc.center_mm
