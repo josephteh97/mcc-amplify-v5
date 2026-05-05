@@ -74,6 +74,28 @@ ORPHAN_LABEL_SLANT_MIN: float = math.sin(math.radians(15))
 FLAG_ORPHAN_ANNOTATION:    str = "from_orphan_annotation"
 FLAG_ORIENTATION_AMBIGUOUS: str = "orientation_ambiguous"
 FLAG_DIM_CONSENSUS_PREFIX:  str = "dim_from_label_consensus_"
+# One half of a back-to-back column pair: two narrow rects sharing a
+# face on a grid line, each carrying its own consultant annotation but
+# physically one concrete cast. The recipe carries them as two columns
+# (different rebar/grade per side) at off-grid positions ±half-width
+# from the shared grid intersection.
+FLAG_PAIR_HALF:             str = "pair_half"
+
+# Tunables for back-to-back pair detection (in PDF points: 1pt ≈ 70 mm
+# at -02 zoom, ≈ 140 mm on -00). ε_face is the max drafting gap between
+# the shared faces; ε_grid is the max distance from that shared face to
+# the nearest grid line.
+PAIR_FACE_GAP_TOL_PT: float = 1.0
+PAIR_GRID_ALIGN_TOL_PT: float = 2.0
+PAIR_RECT_SIZE_TOL_PT:  float = 1.0     # height + cy match tolerance
+
+# Half-column dim is rect-derived; snap to nearest 50 mm so the C# add-in's
+# fabricated family type lands on standard structural-section granularity.
+MM_SNAP_STEP: float = 50.0
+# Cheap pt-space pre-filter for column-shaped rect paths; later bbox filter
+# culls again. 3..60 pt covers 200..4000 mm at the smallest enlarged scale.
+_RECT_PT_LO: float = 3.0
+_RECT_PT_HI: float = 60.0
 
 _TYPE_RE = re.compile(r"^(H-)?[A-Z]{1,3}\d+[A-Z]?$")
 _RECT_RE = re.compile(r"^(\d{3,4})\s*[xX]\s*(\d{3,4})$")
@@ -287,6 +309,128 @@ def _resolve_orientation(
     return shape, float(ax), float(ay), FLAG_ORIENTATION_AMBIGUOUS
 
 
+# ── Back-to-back pair geometry ──────────────────────────────────────────────
+
+def _extract_path_rects_px(
+    vector_data: dict,
+    image_data:  dict,
+) -> list[tuple[float, float, float, float]]:
+    """Walk paths once per page; return column-sized rect bboxes in
+    image-pixel space (rotation-aware). Pt-space pre-filter trims out
+    sheet borders, hatching, and text glyphs before paying for the
+    rotation conversion."""
+    rotation  = int(vector_data.get("page_rotation", 0))
+    page_rect = vector_data.get("page_rect") or [0.0, 0.0, 3370.0, 2384.0]
+    disp_w_pt = max(page_rect[2] - page_rect[0], 1.0)
+    disp_h_pt = max(page_rect[3] - page_rect[1], 1.0)
+    scale     = float(image_data.get("dpi", 300)) / 72.0
+
+    out: list[tuple[float, float, float, float]] = []
+    for path in vector_data.get("paths", []):
+        rect_obj = path.get("rect")
+        if rect_obj is None:
+            continue
+        try:
+            rx0 = float(getattr(rect_obj, "x0", rect_obj[0]))
+            ry0 = float(getattr(rect_obj, "y0", rect_obj[1]))
+            rx1 = float(getattr(rect_obj, "x1", rect_obj[2]))
+            ry1 = float(getattr(rect_obj, "y1", rect_obj[3]))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            continue
+        w_pt = rx1 - rx0
+        h_pt = ry1 - ry0
+        if not (_RECT_PT_LO <= w_pt <= _RECT_PT_HI and _RECT_PT_LO <= h_pt <= _RECT_PT_HI):
+            continue
+        ax, ay = GridDetector._to_image_coords(
+            [rx0, ry0, rx0, ry0], disp_w_pt, disp_h_pt, scale, rotation,
+        )
+        bx, by = GridDetector._to_image_coords(
+            [rx1, ry1, rx1, ry1], disp_w_pt, disp_h_pt, scale, rotation,
+        )
+        out.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)))
+    return out
+
+
+def _detect_back_to_back_pair(
+    col_meta:        dict,
+    page_rects_px:   list[tuple[float, float, float, float]],
+    grid_info:       dict,
+    pixel_to_world,
+    scale:           float,
+) -> tuple[dict, dict] | None:
+    """Two equal-size rects inside the YOLO bbox sharing a face on a grid
+    line → emit the pair anchored at that grid intersection (each half's
+    inner-face centre snaps to grid). ``None`` if the signature fails."""
+    eps_size = PAIR_RECT_SIZE_TOL_PT * scale
+    eps_face = PAIR_FACE_GAP_TOL_PT * scale
+    eps_grid = PAIR_GRID_ALIGN_TOL_PT * scale
+
+    bx0, by0, bx1, by1 = col_meta["x1"], col_meta["y1"], col_meta["x2"], col_meta["y2"]
+    candidates = [
+        r for r in page_rects_px
+        if r[0] >= bx0 - eps_grid and r[2] <= bx1 + eps_grid
+        and r[1] >= by0 - eps_grid and r[3] <= by1 + eps_grid
+    ]
+    if len(candidates) != 2:
+        return None
+
+    rA, rB = sorted(candidates)
+    if abs((rA[2]-rA[0]) - (rB[2]-rB[0])) > eps_size:
+        return None
+    if abs((rA[3]-rA[1]) - (rB[3]-rB[1])) > eps_size:
+        return None
+
+    cxA, cyA = (rA[0] + rA[2]) / 2.0, (rA[1] + rA[3]) / 2.0
+    cxB, cyB = (rB[0] + rB[2]) / 2.0, (rB[1] + rB[3]) / 2.0
+    # SPLIT = image axis along which centres differ; PERP = the other.
+    if abs(cyA - cyB) <= eps_size:
+        SPLIT, lines = 0, grid_info.get("x_lines_px") or []
+    elif abs(cxA - cxB) <= eps_size:
+        SPLIT, lines = 1, grid_info.get("y_lines_px") or []
+    else:
+        return None
+    if not lines:
+        return None
+    PERP = 1 - SPLIT
+
+    if rA[SPLIT] > rB[SPLIT]:
+        rA, rB = rB, rA
+    if abs(rB[SPLIT] - rA[SPLIT + 2]) > eps_face:
+        return None
+    face_pos = (rA[SPLIT + 2] + rB[SPLIT]) / 2.0
+    grid_line = min(lines, key=lambda v: abs(v - face_pos))
+    if abs(grid_line - face_pos) > eps_grid:
+        return None
+
+    # Convert to mm. pixel_to_world maps image_x→world_x and image_y→world_y
+    # monotonically (grid_info lives in image coords post-rotation), so the
+    # split axis in image space is the same as in world space.
+    perp_centre = ((rA[PERP] + rA[PERP + 2]) + (rB[PERP] + rB[PERP + 2])) / 4.0
+    grid_px = [0.0, 0.0]; grid_px[SPLIT] = grid_line; grid_px[PERP] = perp_centre
+    grid_mm    = pixel_to_world(grid_px[0],   grid_px[1], grid_info)
+    A_centre   = pixel_to_world((rA[0]+rA[2])/2.0, (rA[1]+rA[3])/2.0, grid_info)
+    A_corner   = pixel_to_world(rA[0], rA[1], grid_info)
+    B_corner   = pixel_to_world(rB[2], rB[3], grid_info)
+
+    half_w_mm = abs(grid_mm[SPLIT] - A_centre[SPLIT])
+    perp_mm   = abs(B_corner[PERP] - A_corner[PERP])
+    width_split = round((2 * half_w_mm) / MM_SNAP_STEP) * MM_SNAP_STEP
+    width_perp  = round(perp_mm / MM_SNAP_STEP) * MM_SNAP_STEP
+    half_split  = width_split / 2.0
+
+    half_A = list(grid_mm); half_A[SPLIT] -= half_split
+    half_B = list(grid_mm); half_B[SPLIT] += half_split
+    dims = [width_perp, width_perp]
+    dims[SPLIT] = width_split
+
+    return (
+        {"cx_mm": half_A[0], "cy_mm": half_A[1],
+         "w_mm": dims[0],    "h_mm": dims[1], "bbox_px": rA},
+        {"cx_mm": half_B[0], "cy_mm": half_B[1],
+         "w_mm": dims[0],    "h_mm": dims[1], "bbox_px": rB},
+    )
+
+
 # ── Main entry point ────────────────────────────────────────────────────────
 
 async def extract_enlarged(
@@ -483,11 +627,13 @@ async def extract_enlarged(
         })
 
     candidates: list[tuple[float, int, int]] = []
+    col_in_radius: dict[int, list[int]] = {}
     for ci, m in enumerate(cols_meta):
         for pi, p in enumerate(pairs):
             d = math.hypot(p["anchor_px"] - m["cx"], p["anchor_py"] - m["cy"])
             if d <= m["radius"]:
                 candidates.append((d, ci, pi))
+                col_in_radius.setdefault(ci, []).append(pi)
     candidates.sort()
 
     col_pair: dict[int, int] = {}
@@ -500,9 +646,60 @@ async def extract_enlarged(
         used_pairs.add(pi)
         col_pair[ci] = pi
 
+    # ── Back-to-back pair detection ─────────────────────────────────────
+    # A YOLO column with ≥2 in-radius (type, dim) pairs that agree on
+    # label+dim AND whose bbox encloses two narrow rects sharing a face
+    # on a grid x-line is a horizontal back-to-back pair: emit two half-
+    # columns instead of one merged column. Index ci → tuple of two
+    # half-rect dicts when confirmed.
+    pair_split: dict[int, tuple[dict, dict]] = {}
+    pair_consumed_pis: set[int] = set()
+    page_rects_px = _extract_path_rects_px(vector_data, image_data) if col_in_radius else []
+    pair_scale = float(image_data.get("dpi", 300)) / 72.0
+    for ci, pis in col_in_radius.items():
+        if len(pis) < 2:
+            continue
+        ps = [pairs[pi] for pi in pis]
+        if not all(
+            p["label"] == ps[0]["label"]
+            and p["dim_kind"] == ps[0]["dim_kind"]
+            and p["dim_payload"] == ps[0]["dim_payload"]
+            for p in ps[1:]
+        ):
+            continue
+        halves = _detect_back_to_back_pair(
+            cols_meta[ci], page_rects_px, grid_info,
+            grid_detector.pixel_to_world, pair_scale,
+        )
+        if halves is None:
+            continue
+        pair_split[ci] = halves
+        pair_consumed_pis.update(pis)
+
     out: list[LabelledColumn] = []
     n_dropped_unmatched = 0
+    n_pair_halves = 0
     for ci, m in enumerate(cols_meta):
+        if ci in pair_split:
+            # Emit two half-columns at ±half-width from the shared grid line.
+            halves = pair_split[ci]
+            pi = col_pair.get(ci)
+            label = pairs[pi]["label"] if pi is not None else None
+            for h in halves:
+                col = LabelledColumn(
+                    bbox_px=tuple(float(v) for v in h["bbox_px"]),
+                    center_px=(float((h["bbox_px"][0] + h["bbox_px"][2]) / 2.0),
+                               float((h["bbox_px"][1] + h["bbox_px"][3]) / 2.0)),
+                    center_mm_local=(float(h["cx_mm"]), float(h["cy_mm"])),
+                    label=label,
+                    shape="rectangular",
+                    dim_x_mm=float(h["w_mm"]),
+                    dim_y_mm=float(h["h_mm"]),
+                    flags=[FLAG_PAIR_HALF],
+                )
+                out.append(col)
+                n_pair_halves += 1
+            continue
         pi = col_pair.get(ci)
         if pi is None:
             # Cross-validation: YOLO detection with no annotation in range
@@ -534,6 +731,7 @@ async def extract_enlarged(
             if flag:
                 col.flags.append(flag)
         out.append(col)
+    used_pairs.update(pair_consumed_pis)
 
     # ── Orphan-annotation synthesis ──────────────────────────────────────
     # When a (type, dim) pair on the page has no YOLO column in its
@@ -581,10 +779,12 @@ async def extract_enlarged(
 
     n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
+    n_pairs = len(pair_split)
     logger.info(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
-        f"(dropped {n_dropped_unmatched} unmatched), "
+        f"(dropped {n_dropped_unmatched} unmatched, +{n_pair_halves} from "
+        f"{n_pairs} back-to-back pair(s)), "
         f"+{n_orphan} orphan annotations "
         f"(skipped {n_orphan_skipped_orthogonal} orthogonal), "
         f"{n_dim} dim'd (+{n_propagated} from label consensus), "
