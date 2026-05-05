@@ -825,8 +825,27 @@ def _snap_and_filter_framing(
                 "diagonal", drops, rejected, entry)
             continue
 
-        # Face-trim only on column-anchored ends (half_w/half_d > 0).
+        # Snap to the dominant axis: a sub-degree tilt (dx ≤ tol when the
+        # beam is along Y, or dy ≤ tol along X) is what Revit flags as
+        # "slightly off axis". Collapse the minor axis to the midpoint so
+        # both endpoints share it exactly. Happens when two off-grid
+        # columns at slightly different positions (e.g. C6 at L vs M)
+        # anchor the beam endpoints.
         axis_is_x = abs(dx) >= abs(dy)
+        if axis_is_x and dy != 0:
+            mid_y = (sp["y"] + ep["y"]) / 2.0
+            sp["y"] = ep["y"] = mid_y
+            beam_actions.append(
+                f"framing[{i}] minor-axis collapsed (dy={dy:.0f}mm → 0)"
+            )
+        elif (not axis_is_x) and dx != 0:
+            mid_x = (sp["x"] + ep["x"]) / 2.0
+            sp["x"] = ep["x"] = mid_x
+            beam_actions.append(
+                f"framing[{i}] minor-axis collapsed (dx={dx:.0f}mm → 0)"
+            )
+
+        # Face-trim only on column-anchored ends (half_w/half_d > 0).
         if axis_is_x:
             sp_half, ep_half = sp_anchor[2], ep_anchor[2]
             direction = 1.0 if dx > 0 else -1.0
