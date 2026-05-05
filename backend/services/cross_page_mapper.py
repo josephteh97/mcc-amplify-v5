@@ -22,7 +22,9 @@ Algorithm (PLAN.md §"Cross-page mapping")
    axis. The mm difference of that shared label IS the page's offset.
 2. Translate each labelled enlarged column to -00 grid-mm.
 3. For each canonical -00 column, collect every enlarged column whose
-   translated centre lies within DEDUPE_TOL_MM = 50 of it.
+   translated centre snaps to the *same grid intersection* as the
+   canonical's centre. Bay-precise: drift between -00 and quadrant grid
+   info no longer matters — only which bay corner the column lives in.
 4. 0 hits → flag label_missing.
    1 hit  → stamp (label, shape, dims).
    ≥2 hits agreeing on every populated field → stamp closest (multi-source
@@ -41,26 +43,15 @@ from loguru import logger
 
 from backend.services.enlarged_plan_extractor import (
     EnlargedExtractionResult,
-    FLAG_ORPHAN_ANNOTATION,
     LabelledColumn,
     propagate_label_dims,
 )
 
-# PLAN spec: 50 mm. In practice each page's GridDetector locates the grid
-# bubble pixel positions independently, and the typical disagreement between
-# -00 (rendered at ~34 mm/px) and -01..04 (~17 mm/px) is 100–400 mm at the
-# bay scale of 8400 mm. 500 mm covers the worst observed drift while
-# staying well under half-bay (4200 mm) — a canonical column can never
-# accidentally match a neighbouring bay.
+# Used in the Step 5 cluster check between promoted entries: both sides
+# are snapped to grid intersections so the only distance values possible
+# are 0 (same intersection) or ≥ the smallest grid spacing (different
+# intersections). 500 mm trivially distinguishes the two.
 DEDUPE_TOL_MM: float = 500.0
-
-# Orphan annotations (label-and-dim text pairs without a YOLO column
-# nearby on the enlarged page) sit at the *text* position, not the
-# column position — typically half a column width to one bay outside the
-# column rectangle. Use a much wider tolerance for them so orphans bind
-# to the canonical column they actually describe. Still under half-bay
-# so it can't reach a neighbouring grid intersection.
-ORPHAN_TOL_MM: float = 2500.0
 
 # Stamped onto every column promoted from an unbound enlarged labelled
 # column (Step 5). Distinct from FLAG_ORPHAN_ANNOTATION (which marks the
@@ -157,16 +148,10 @@ def compute_page_offset(
 
 # ── Tuple comparison ────────────────────────────────────────────────────────
 
-def _tuple_of(c: LabelledColumn) -> tuple:
-    """The fields that define a column's identity for conflict comparison.
-    Two columns "agree" iff every populated field matches; an unpopulated
-    field on one side never disagrees with a populated field on the other
-    (it's just less informative)."""
-    return (c.label, c.shape, c.dim_x_mm, c.dim_y_mm, c.diameter_mm)
-
-
-def _tuples_agree(a: LabelledColumn, b: LabelledColumn) -> bool:
-    """True if every field that *both* sides set has the same value."""
+def _tuples_agree(a, b) -> bool:
+    """True if every field that *both* sides set has the same value.
+    Duck-typed: accepts any object exposing label/shape/dim_x_mm/
+    dim_y_mm/diameter_mm (LabelledColumn or StampedColumn)."""
     pairs = [
         (a.label,       b.label),
         (a.shape,       b.shape),
@@ -242,24 +227,26 @@ def map_enlarged_to_canonical(
             enlarged_global.append((c, er.pdf_name, (gx, gy)))
 
     # ── Step 3-4: per-canonical match + stamp + review ────────────────────
+    # Bay-precise match: both sides snap to the nearest grid intersection;
+    # binding fires when they land on the same intersection. Precompute
+    # the enlarged snaps once — reused across every canonical iteration.
+    enlarged_snap: list[tuple[float, float]] = [
+        _snap_to_grid_intersection(gx, gy, overall_grid_info)
+        for _, _, (gx, gy) in enlarged_global
+    ]
     stamped: list[StampedColumn] = []
     review:  list[ReviewEntry]   = []
     bound_enlarged_ids: set[int] = set()
 
     for canon in canonical_columns:
         cx, cy = canon["center_mm"]
-        # Collect every enlarged column within tolerance of the canonical
-        # centre. Orphan annotations (text-only, no YOLO bbox) get a wider
-        # tolerance because the text position is offset from the column —
-        # the YOLO-confirmed columns still use the tight DEDUPE_TOL_MM.
+        canon_snap = _snap_to_grid_intersection(cx, cy, overall_grid_info)
         hits: list[tuple[float, LabelledColumn, str]] = []
-        for ec, page, (gx, gy) in enlarged_global:
-            d = math.hypot(gx - cx, gy - cy)
-            is_orphan = FLAG_ORPHAN_ANNOTATION in ec.flags
-            tol = ORPHAN_TOL_MM if is_orphan else DEDUPE_TOL_MM
-            if d <= tol:
-                hits.append((d, ec, page))
-                bound_enlarged_ids.add(id(ec))
+        for (ec, page, (gx, gy)), esnap in zip(enlarged_global, enlarged_snap):
+            if esnap != canon_snap:
+                continue
+            hits.append((math.hypot(gx - cx, gy - cy), ec, page))
+            bound_enlarged_ids.add(id(ec))
         hits.sort(key=lambda h: h[0])
 
         sc = StampedColumn(
@@ -316,14 +303,20 @@ def map_enlarged_to_canonical(
         if id(ec) in bound_enlarged_ids:
             continue
         sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
+        # Merge into any identical column at this grid intersection —
+        # canonical or earlier-promoted from another quadrant. Position
+        # check first (cheap), full-identity check second.
         merged = False
-        for sc in promoted:
+        for sc in itertools.chain(stamped, promoted):
             px, py = sc.center_mm
-            if math.hypot(sx - px, sy - py) <= DEDUPE_TOL_MM:
-                if page not in sc.source_pages:
-                    sc.source_pages.append(page)
-                merged = True
-                break
+            if math.hypot(sx - px, sy - py) > DEDUPE_TOL_MM:
+                continue
+            if not _tuples_agree(sc, ec):
+                continue
+            if page not in sc.source_pages:
+                sc.source_pages.append(page)
+            merged = True
+            break
         if merged:
             continue
         sc = StampedColumn(
