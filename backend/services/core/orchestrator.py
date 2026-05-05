@@ -248,13 +248,12 @@ def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
     promoted_rect = []
     siblings_by_label: dict[str, list[dict]] = {}
     for col in cols:
-        is_promoted = FLAG_PROMOTED_FROM_ORPHAN in (col.get("flags") or [])
         if col.get("shape") != "rectangular":
             continue
         type_mark = col.get("type_mark")
         if not type_mark:
             continue
-        if is_promoted:
+        if FLAG_PROMOTED_FROM_ORPHAN in (col.get("flags") or []):
             promoted_rect.append(col)
         else:
             siblings_by_label.setdefault(type_mark, []).append(col)

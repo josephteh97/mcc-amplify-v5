@@ -323,9 +323,8 @@ def map_enlarged_to_canonical(
             continue
         if id(ec) in bound_orphan_ids:
             continue
-        # Snap to the nearest -00 grid intersection: the orphan position
-        # sits at the text anchor (offset from the actual column by half
-        # a callout) so the grid line is the authoritative anchor.
+        # Orphan position is the text anchor, offset by half a callout
+        # from the column itself; the grid line is the authoritative anchor.
         sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
         # Already promoted as the same column from another quadrant?
         merged = False

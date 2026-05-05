@@ -63,12 +63,9 @@ TYPE_DIM_PAIR_TOL_PT: float = TYPE_DIM_PAIR_TOL_MM_PAPER / (25.4 / 72.0)  # ≈ 
 COLUMN_RADIUS_MULT: float = 2.0      # text→column search radius = mult × bbox-diag
 AFFINE_RESIDUAL_MAX_PX: float = 1.0  # spec: reject the page if fit > 1 px
 
-# Min off-axis slant for a type-mark to be accepted as an orphan column
-# label. Consultants rotate column callouts ~45° to fit at the column
-# intersection; orthogonal text at the same position is a beam tag, dim
-# string, or schedule cell. PyMuPDF reports writing direction as a unit
-# vector (horizontal=(1,0), vertical=(0,±1)) so min(|dx|, |dy|) is the
-# slant magnitude.
+# Reject orthogonal type-mark text as orphan labels: column callouts
+# are rotated ~45° to fit at the intersection; horizontal/vertical text
+# there is a beam tag, dim string, or schedule cell.
 ORPHAN_LABEL_SLANT_MIN: float = math.sin(math.radians(15))
 
 # Flag-string vocabulary — exported so consumers (cross_page_mapper,
