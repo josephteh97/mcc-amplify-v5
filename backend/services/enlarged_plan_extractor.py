@@ -88,6 +88,13 @@ FLAG_PAIR_HALF:             str = "pair_half"
 PAIR_FACE_GAP_TOL_PT: float = 1.0
 PAIR_GRID_ALIGN_TOL_PT: float = 2.0
 PAIR_RECT_SIZE_TOL_PT:  float = 1.0     # height + cy match tolerance
+# Two unconsumed annotations within this paper-pt distance get a
+# synthetic-bbox pair check (covers a back-to-back where YOLO split into
+# two small bboxes or missed entirely).
+PAIR_ANCHOR_TOL_PT:     float = 80.0
+# Slack around the two anchors when constructing a synthetic search
+# bbox; covers the half-callout offset between text label and column body.
+PAIR_SEARCH_PAD_PX:     float = 100.0
 
 # Half-column dim is rect-derived; snap to nearest 50 mm so the C# add-in's
 # fabricated family type lands on standard structural-section granularity.
@@ -431,6 +438,36 @@ def _detect_back_to_back_pair(
     )
 
 
+def _is_slanted_text(type_dir: tuple[float, float] | None) -> bool:
+    """True if the type-mark text reads at an off-axis angle (column
+    callout convention); orthogonal text on the drawing belongs to beam
+    tags / dim strings / schedule cells."""
+    dx, dy = type_dir or (1.0, 0.0)
+    return min(abs(dx), abs(dy)) >= ORPHAN_LABEL_SLANT_MIN
+
+
+def _emit_pair_halves(
+    out:    list,
+    halves: tuple[dict, dict],
+    label:  str | None,
+) -> int:
+    """Append two LabelledColumns from the rect-pair halves; return 2."""
+    for h in halves:
+        bbox = h["bbox_px"]
+        out.append(LabelledColumn(
+            bbox_px=tuple(float(v) for v in bbox),
+            center_px=(float((bbox[0] + bbox[2]) / 2.0),
+                       float((bbox[1] + bbox[3]) / 2.0)),
+            center_mm_local=(float(h["cx_mm"]), float(h["cy_mm"])),
+            label=label,
+            shape="rectangular",
+            dim_x_mm=float(h["w_mm"]),
+            dim_y_mm=float(h["h_mm"]),
+            flags=[FLAG_PAIR_HALF],
+        ))
+    return 2
+
+
 # ── Main entry point ────────────────────────────────────────────────────────
 
 async def extract_enlarged(
@@ -681,24 +718,9 @@ async def extract_enlarged(
     n_pair_halves = 0
     for ci, m in enumerate(cols_meta):
         if ci in pair_split:
-            # Emit two half-columns at ±half-width from the shared grid line.
-            halves = pair_split[ci]
             pi = col_pair.get(ci)
             label = pairs[pi]["label"] if pi is not None else None
-            for h in halves:
-                col = LabelledColumn(
-                    bbox_px=tuple(float(v) for v in h["bbox_px"]),
-                    center_px=(float((h["bbox_px"][0] + h["bbox_px"][2]) / 2.0),
-                               float((h["bbox_px"][1] + h["bbox_px"][3]) / 2.0)),
-                    center_mm_local=(float(h["cx_mm"]), float(h["cy_mm"])),
-                    label=label,
-                    shape="rectangular",
-                    dim_x_mm=float(h["w_mm"]),
-                    dim_y_mm=float(h["h_mm"]),
-                    flags=[FLAG_PAIR_HALF],
-                )
-                out.append(col)
-                n_pair_halves += 1
+            n_pair_halves += _emit_pair_halves(out, pair_split[ci], label)
             continue
         pi = col_pair.get(ci)
         if pi is None:
@@ -733,6 +755,56 @@ async def extract_enlarged(
         out.append(col)
     used_pairs.update(pair_consumed_pis)
 
+    # ── Orphan back-to-back pair detection ──────────────────────────────
+    # When YOLO splits a back-to-back pair into two small bboxes (one
+    # per half) — or misses entirely — neither bbox carries both
+    # annotations, so the YOLO-side detector above never fires. Sweep
+    # the unconsumed pairs for two same-(label,dim) siblings within
+    # column-pair distance and re-run the rect-pair verification on a
+    # synthetic search bbox around the two text anchors.
+    n_orphan_pairs = 0
+    if not page_rects_px:
+        page_rects_px = _extract_path_rects_px(vector_data, image_data)
+    pair_anchor_tol_px = PAIR_ANCHOR_TOL_PT * pair_scale
+    for pi, p_i in enumerate(pairs):
+        if pi in used_pairs or p_i["dim_kind"] is None:
+            continue
+        if not _is_slanted_text(p_i.get("type_dir")):
+            continue
+        for pj in range(pi + 1, len(pairs)):
+            if pj in used_pairs:
+                continue
+            p_j = pairs[pj]
+            if (p_j["dim_kind"] is None
+                    or p_j["label"] != p_i["label"]
+                    or p_j["dim_kind"] != p_i["dim_kind"]
+                    or p_j["dim_payload"] != p_i["dim_payload"]):
+                continue
+            if not _is_slanted_text(p_j.get("type_dir")):
+                continue
+            if math.hypot(
+                p_i["anchor_px"] - p_j["anchor_px"],
+                p_i["anchor_py"] - p_j["anchor_py"],
+            ) > pair_anchor_tol_px:
+                continue
+            synthetic_meta = {
+                "x1": min(p_i["anchor_px"], p_j["anchor_px"]) - PAIR_SEARCH_PAD_PX,
+                "x2": max(p_i["anchor_px"], p_j["anchor_px"]) + PAIR_SEARCH_PAD_PX,
+                "y1": min(p_i["anchor_py"], p_j["anchor_py"]) - PAIR_SEARCH_PAD_PX,
+                "y2": max(p_i["anchor_py"], p_j["anchor_py"]) + PAIR_SEARCH_PAD_PX,
+            }
+            halves = _detect_back_to_back_pair(
+                synthetic_meta, page_rects_px, grid_info,
+                grid_detector.pixel_to_world, pair_scale,
+            )
+            if halves is None:
+                continue
+            n_pair_halves += _emit_pair_halves(out, halves, p_i["label"])
+            used_pairs.add(pi)
+            used_pairs.add(pj)
+            n_orphan_pairs += 1
+            break
+
     # ── Orphan-annotation synthesis ──────────────────────────────────────
     # When a (type, dim) pair on the page has no YOLO column in its
     # 2× bbox-diagonal radius, YOLO has missed a real column — typically
@@ -748,12 +820,7 @@ async def extract_enlarged(
     for pi, p in enumerate(pairs):
         if pi in used_pairs or p["dim_kind"] is None:
             continue
-        # Only slanted type-mark text is a column label — horizontal /
-        # vertical text at this position is a beam tag, dim string, or
-        # schedule cell. Reject orthogonal pairs to avoid synthesising
-        # phantom columns at non-column annotations.
-        dx, dy = p.get("type_dir") or (1.0, 0.0)
-        if min(abs(dx), abs(dy)) < ORPHAN_LABEL_SLANT_MIN:
+        if not _is_slanted_text(p.get("type_dir")):
             n_orphan_skipped_orthogonal += 1
             continue
         ax_px, ay_px = p["anchor_px"], p["anchor_py"]
@@ -779,7 +846,7 @@ async def extract_enlarged(
 
     n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
-    n_pairs = len(pair_split)
+    n_pairs = len(pair_split) + n_orphan_pairs
     logger.info(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
