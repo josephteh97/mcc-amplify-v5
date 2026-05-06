@@ -446,20 +446,37 @@ def _is_slanted_text(type_dir: tuple[float, float] | None) -> bool:
     return min(abs(dx), abs(dy)) >= ORPHAN_LABEL_SLANT_MIN
 
 
+def _assign_labels_to_halves(
+    halves: tuple[dict, dict],
+    p_i:    dict,
+    p_j:    dict,
+) -> tuple[str | None, str | None]:
+    """Pair each text anchor to its closer rect-half by image-pixel
+    distance; return labels in halves order."""
+    bA, bB = halves[0]["bbox_px"], halves[1]["bbox_px"]
+    di_A = math.hypot(p_i["anchor_px"] - (bA[0] + bA[2]) / 2.0,
+                      p_i["anchor_py"] - (bA[1] + bA[3]) / 2.0)
+    di_B = math.hypot(p_i["anchor_px"] - (bB[0] + bB[2]) / 2.0,
+                      p_i["anchor_py"] - (bB[1] + bB[3]) / 2.0)
+    if di_A <= di_B:
+        return (p_i["label"], p_j["label"])
+    return (p_j["label"], p_i["label"])
+
+
 def _emit_pair_halves(
     out:    list,
     halves: tuple[dict, dict],
-    label:  str | None,
+    labels: tuple[str | None, str | None],
 ) -> int:
     """Append two LabelledColumns from the rect-pair halves; return 2."""
-    for h in halves:
+    for h, lbl in zip(halves, labels):
         bbox = h["bbox_px"]
         out.append(LabelledColumn(
             bbox_px=tuple(float(v) for v in bbox),
             center_px=(float((bbox[0] + bbox[2]) / 2.0),
                        float((bbox[1] + bbox[3]) / 2.0)),
             center_mm_local=(float(h["cx_mm"]), float(h["cy_mm"])),
-            label=label,
+            label=lbl,
             shape="rectangular",
             dim_x_mm=float(h["w_mm"]),
             dim_y_mm=float(h["h_mm"]),
@@ -720,7 +737,7 @@ async def extract_enlarged(
         if ci in pair_split:
             pi = col_pair.get(ci)
             label = pairs[pi]["label"] if pi is not None else None
-            n_pair_halves += _emit_pair_halves(out, pair_split[ci], label)
+            n_pair_halves += _emit_pair_halves(out, pair_split[ci], (label, label))
             continue
         pi = col_pair.get(ci)
         if pi is None:
@@ -775,8 +792,10 @@ async def extract_enlarged(
             if pj in used_pairs:
                 continue
             p_j = pairs[pj]
+            # Same physical size required (dim_kind + dim_payload); labels
+            # may differ — e.g. a C1 sharing a face with an H-C1 of the
+            # same 800×600 footprint is still a valid back-to-back pair.
             if (p_j["dim_kind"] is None
-                    or p_j["label"] != p_i["label"]
                     or p_j["dim_kind"] != p_i["dim_kind"]
                     or p_j["dim_payload"] != p_i["dim_payload"]):
                 continue
@@ -799,7 +818,8 @@ async def extract_enlarged(
             )
             if halves is None:
                 continue
-            n_pair_halves += _emit_pair_halves(out, halves, p_i["label"])
+            labels = _assign_labels_to_halves(halves, p_i, p_j)
+            n_pair_halves += _emit_pair_halves(out, halves, labels)
             used_pairs.add(pi)
             used_pairs.add(pj)
             n_orphan_pairs += 1
