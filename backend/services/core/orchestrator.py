@@ -38,6 +38,7 @@ from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
+    compute_page_offset,
     map_enlarged_to_canonical,
     review_to_dict,
 )
@@ -292,6 +293,36 @@ def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
         # already carry the consultant's annotation order and stay put.
         n += 1
     return n
+
+
+def _drop_columns_without_annotation(
+    cols:               list[dict],
+    anchors_overall_mm: list[tuple[float, float]],
+    bay_mm:             float,
+) -> int:
+    """Drop columns whose nearest slanted column-callout annotation is more
+    than one grid bay away. A real column always carries an annotation
+    nearby on the consultant's drawing — anything farther is a phantom
+    (YOLO false positive, mis-paired annotation, or cross-page snap drift).
+    Returns the count of dropped entries; mutates `cols` in place.
+    """
+    if not anchors_overall_mm or not cols:
+        return 0
+    bay_sq = bay_mm * bay_mm
+    n_dropped = 0
+    kept: list[dict] = []
+    for col in cols:
+        loc = col.get("location") or {}
+        cx, cy = float(loc.get("x", 0.0)), float(loc.get("y", 0.0))
+        if any(
+            (ax - cx) ** 2 + (ay - cy) ** 2 <= bay_sq
+            for ax, ay in anchors_overall_mm
+        ):
+            kept.append(col)
+            continue
+        n_dropped += 1
+    cols[:] = kept
+    return n_dropped
 
 
 class PipelineOrchestrator:
@@ -1104,6 +1135,35 @@ class PipelineOrchestrator:
                 "v4 attributions)"
             )
             recipe["columns"] = kept
+
+        # Annotation-presence filter: every real column carries a slanted
+        # column-callout annotation within one grid bay on the consultant's
+        # drawing. Columns whose nearest such annotation is farther are
+        # phantoms — YOLO false positives, snap-drifted orphans, or
+        # cross-page mis-attributions — and get dropped here.
+        anchors_overall_mm: list[tuple[float, float]] = []
+        for er in enlarged_results:
+            if er.rejected or not er.slanted_anchors_mm:
+                continue
+            offset = compute_page_offset(overall_grid_info, er.grid_info)
+            if offset is None:
+                continue
+            dx, dy = offset
+            anchors_overall_mm.extend(
+                (ax + dx, ay + dy) for ax, ay in er.slanted_anchors_mm
+            )
+        x_sp = overall_grid_info.get("x_spacings_mm") or []
+        y_sp = overall_grid_info.get("y_spacings_mm") or []
+        bay_mm = min(min(x_sp), min(y_sp)) if (x_sp and y_sp) else 8400.0
+        n_no_annot = _drop_columns_without_annotation(
+            recipe["columns"], anchors_overall_mm, bay_mm,
+        )
+        if n_no_annot:
+            logger.info(
+                f"v5 annotation filter: dropped {n_no_annot} column(s) "
+                f"with no slanted annotation within {bay_mm:.0f} mm "
+                f"(consultant intent: every real column has a nearby callout)"
+            )
 
         return [review_to_dict(r) for r in review]
 
