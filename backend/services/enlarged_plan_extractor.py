@@ -482,6 +482,22 @@ async def extract_enlarged(
     # convention is one type-code per real column on every quadrant). The
     # unmatched detection is dropped from the output rather than carried
     # forward as an unlabelled column.
+    # Cap the per-column matching radius at one grid bay. Real columns sit
+    # ON grid intersections; an annotation that sits a full bay away from a
+    # YOLO bbox is labelling a different column, not this one. Without the
+    # cap, a real C1 annotation drifts to a YOLO false-positive at the next
+    # intersection and stamps a phantom column there.
+    bay_gaps = [
+        b - a
+        for lines in (
+            sorted(grid_info.get("x_lines_px") or []),
+            sorted(grid_info.get("y_lines_px") or []),
+        )
+        for a, b in zip(lines, lines[1:])
+        if b > a
+    ]
+    bay_px = min(bay_gaps) if bay_gaps else float("inf")
+
     cols_meta: list[dict] = []
     for det in col_dets:
         x1, y1, x2, y2 = det["bbox"]
@@ -492,14 +508,24 @@ async def extract_enlarged(
         cols_meta.append({
             "x1": x1, "y1": y1, "x2": x2, "y2": y2,
             "cx": cx, "cy": cy, "bw": bw, "bh": bh,
-            "radius": COLUMN_RADIUS_MULT * diag,
+            "radius": min(COLUMN_RADIUS_MULT * diag, bay_px),
             "cx_mm": cx_mm, "cy_mm": cy_mm,
         })
+
+    # Only slanted (off-axis) text is a column callout; orthogonal text is
+    # beam tags / dim strings / schedule cells and never labels a column.
+    # Filtering here means a YOLO false-positive can't be rescued by a
+    # nearby orthogonal beam tag and stamped as a phantom column.
+    eligible_pis = [
+        pi for pi, p in enumerate(pairs)
+        if _is_slanted_text(p.get("type_dir"))
+    ]
 
     candidates: list[tuple[float, int, int]] = []
     col_in_radius: dict[int, list[int]] = {}
     for ci, m in enumerate(cols_meta):
-        for pi, p in enumerate(pairs):
+        for pi in eligible_pis:
+            p = pairs[pi]
             d = math.hypot(p["anchor_px"] - m["cx"], p["anchor_py"] - m["cy"])
             if d <= m["radius"]:
                 candidates.append((d, ci, pi))
