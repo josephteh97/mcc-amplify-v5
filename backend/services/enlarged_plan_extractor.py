@@ -121,7 +121,9 @@ class EnlargedExtractionResult:
     # Slanted column-callout anchor positions in enlarged-local mm
     # (image-down convention, same as pixel_to_world output). Translate
     # via compute_page_offset and y-flip via total_y_mm to match
-    # recipe column locations (Revit-Y-up).
+    # recipe column locations (Revit-Y-up). Slant invariant is enforced
+    # upstream at the `types` filter — every pair feeding this list
+    # already came from a slanted type-mark.
     slanted_anchors_mm: list[tuple[float, float]] = field(default_factory=list)
 
 
@@ -622,6 +624,7 @@ async def extract_enlarged(
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
     # Every pair already came from a slanted type-mark (filtered at the
     # `types` list above), so the anchor list is the full pair set.
+    
     slanted_anchors_mm = [
         grid_detector.pixel_to_world(p["anchor_px"], p["anchor_py"], grid_info)
         for p in pairs
