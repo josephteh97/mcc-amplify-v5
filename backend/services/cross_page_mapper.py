@@ -43,7 +43,6 @@ from loguru import logger
 
 from backend.services.enlarged_plan_extractor import (
     EnlargedExtractionResult,
-    FLAG_PAIR_HALF,
     LabelledColumn,
     propagate_label_dims,
 )
@@ -151,24 +150,6 @@ def compute_page_offset(
     return dx, dy
 
 
-def _pair_half_stamp(ec, page: str, gx: float, gy: float):
-    """Build a StampedColumn for a pair-half, carrying its off-grid (gx, gy)
-    centre and the consultant-annotation order through verbatim."""
-    return StampedColumn(
-        center_mm=(float(gx), float(gy)),
-        bbox_px=tuple(ec.bbox_px or ()),
-        label=ec.label,
-        shape=ec.shape,
-        dim_x_mm=ec.dim_x_mm,
-        dim_y_mm=ec.dim_y_mm,
-        diameter_mm=ec.diameter_mm,
-        annot_dim_x_mm=ec.annot_dim_x_mm,
-        annot_dim_y_mm=ec.annot_dim_y_mm,
-        flags=[*ec.flags],
-        source_pages=[page],
-    )
-
-
 # ── Tuple comparison ────────────────────────────────────────────────────────
 
 def _tuples_agree(a, b) -> bool:
@@ -260,7 +241,6 @@ def map_enlarged_to_canonical(
     stamped: list[StampedColumn] = []
     review:  list[ReviewEntry]   = []
     bound_enlarged_ids: set[int] = set()
-    pair_buffer: list[StampedColumn] = []
 
     # Y-flip helper — overall_grid_info's spacings sum to the page height;
     # the mapper works in image-down convention. Translation between the
@@ -291,25 +271,6 @@ def map_enlarged_to_canonical(
                 primary=None,
                 others=[],
             ))
-            continue
-
-        # Pair-half short-circuit: ≥ 2 same-page agreeing FLAG_PAIR_HALF
-        # hits → back-to-back pair. Mark canonical label_missing (drops at
-        # v5-prefix filter); the two halves go into pair_buffer.
-        halves_by_page: dict[str, list] = {}
-        for h in hits:
-            if FLAG_PAIR_HALF in h[1].flags:
-                halves_by_page.setdefault(h[2], []).append(h)
-        pair_hits = next(
-            (hs for hs in halves_by_page.values()
-             if len(hs) >= 2 and _tuples_agree(hs[0][1], hs[1][1])),
-            None,
-        )
-        if pair_hits is not None:
-            for _, ec, page, gx, gy in pair_hits[:2]:
-                pair_buffer.append(_pair_half_stamp(ec, page, gx, gy))
-            sc.flags.append("label_missing")
-            stamped.append(sc)
             continue
 
         # Primary = closest hit; stamp its fields.
@@ -351,14 +312,6 @@ def map_enlarged_to_canonical(
     for ec, page, (gx, gy) in enlarged_global:
         if id(ec) in bound_enlarged_ids:
             continue
-        # Pair halves carry an off-grid centre by construction
-        # (grid_x, grid_y ± half_split). Both the grid snap and the
-        # tuple-agree dedupe would collapse the two halves onto one
-        # point — bypass them and route the half through pair_buffer
-        # so it lands at its real offset.
-        if FLAG_PAIR_HALF in ec.flags:
-            pair_buffer.append(_pair_half_stamp(ec, page, gx, gy))
-            continue
         sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
         # Merge into any identical column at this grid intersection —
         # canonical or earlier-promoted from another quadrant. Position
@@ -391,7 +344,6 @@ def map_enlarged_to_canonical(
         )
         promoted.append(sc)
     stamped.extend(promoted)
-    stamped.extend(pair_buffer)
 
     n_canonical = len(canonical_columns)
     n_lbl = sum(1 for s in stamped if s.label)
@@ -403,8 +355,7 @@ def map_enlarged_to_canonical(
     logger.info(
         f"  cross-page mapper: {n_canonical} canonical columns stamped — "
         f"{n_lbl} labelled, {n_dim} dim'd, {n_miss} label_missing, "
-        f"{n_confl} label_conflict, +{len(promoted)} promoted, "
-        f"+{len(pair_buffer)} pair-halves"
+        f"{n_confl} label_conflict, +{len(promoted)} promoted"
     )
     return stamped, review
 

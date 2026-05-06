@@ -34,10 +34,7 @@ from loguru import logger
 from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import format_column_symbol
 from backend.services.yolo_runner import load_yolo
-from backend.services.enlarged_plan_extractor import (
-    FLAG_PAIR_HALF,
-    extract_enlarged,
-)
+from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
@@ -215,11 +212,6 @@ def _correct_rectangular_orientation_via_paths(
     n_swapped = 0
     for col in cols:
         if not _has_v5_type_mark(col) or col.get("shape") == "circular":
-            continue
-        # Pair-halves carry a rect-derived dim already; the path-rect
-        # search at this position finds the combined footprint, not the
-        # half — would mis-orient the dim if we let it run.
-        if FLAG_PAIR_HALF in (col.get("flags") or []):
             continue
         w_mm = float(col.get("width") or 0.0)
         d_mm = float(col.get("depth") or 0.0)
