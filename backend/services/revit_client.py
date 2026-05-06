@@ -29,6 +29,10 @@ from pathlib import Path
 from typing import TypedDict
 from loguru import logger
 
+from backend.services.intelligence.family_inventory_validator import (
+    detect_decorative_param_types,
+)
+
 
 class WarningDetail(TypedDict):
     """A Revit warning plus the element IDs it references (v2 schema)."""
@@ -244,6 +248,30 @@ class RevitClient:
                                 "Revit family manifest cached at {}: {} column type(s) available.",
                                 fam_path, col_count,
                             )
+                            # Surface family types whose stored b/h parameters
+                            # disagree with the dimensions encoded in the type
+                            # name. Such types are decorative — the C# add-in's
+                            # name-match reuse path returns them without re-
+                            # asserting b/h, so the placed body silently
+                            # follows the family's hard-coded extrusion (not
+                            # the recipe). Repair these types in the .rfa
+                            # (delete or rename) so future placements get a
+                            # clean Duplicate path.
+                            bad = detect_decorative_param_types(inventory=families)
+                            if bad:
+                                logger.warning(
+                                    "Decorative-parameter Revit type(s) detected — "
+                                    "{} type(s) where the name's dims disagree with stored b/h. "
+                                    "These must be repaired in the .rfa: the C# add-in's "
+                                    "reuse path will silently return wrong geometry on a name match.",
+                                    len(bad),
+                                )
+                                for entry in bad[:10]:
+                                    logger.warning(
+                                        "  · {family}::{type_name} — name {name_dims} vs "
+                                        "params {param_dims}",
+                                        **entry,
+                                    )
                     except Exception as fex:
                         logger.debug(f"Family manifest parse failed: {fex}")
 
