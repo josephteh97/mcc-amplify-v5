@@ -130,9 +130,10 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
         col["Properties"]["Width"]  = d
         col["Properties"]["Depth"]  = d
         col["Parameters"]["Family"] = "CJY_RC Round Column"
-        col["Parameters"]["Symbol"] = format_column_symbol(
+        col["type_name"] = format_column_symbol(
             "circular", d, d, sc.label,
         )
+        col["Parameters"]["Symbol"] = col["type_name"]
     elif sc.dim_x_mm and sc.dim_y_mm:
         # square / rectangular / steel all land here — they share the
         # rectangular concrete-column family geometry, only the type_mark
@@ -145,9 +146,15 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
         col["Properties"]["Width"]  = w
         col["Properties"]["Depth"]  = d
         col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
-        col["Parameters"]["Symbol"] = format_column_symbol(
-            "rectangular", w, d, sc.label,
+        # Revit type-name uses the consultant's annotation order
+        # (e.g. "H-C9 1150x800mm" verbatim) when available; otherwise
+        # falls back to physical width × depth.
+        ax = sc.annot_dim_x_mm if sc.annot_dim_x_mm is not None else w
+        ay = sc.annot_dim_y_mm if sc.annot_dim_y_mm is not None else d
+        col["type_name"] = format_column_symbol(
+            "rectangular", float(ax), float(ay), sc.label,
         )
+        col["Parameters"]["Symbol"] = col["type_name"]
     # else: label only, no dim → leave any pre-existing geometry alone.
 
 
@@ -241,9 +248,9 @@ def _correct_rectangular_orientation_via_paths(
         col.setdefault("Properties", {})
         col["Properties"]["Width"] = new_w
         col["Properties"]["Depth"] = new_d
-        col["Parameters"]["Symbol"] = format_column_symbol(
-            "rectangular", new_w, new_d, col.get("type_mark"),
-        )
+        # Don't rewrite Symbol/type_name here — those carry the
+        # consultant's annotation-order name and must not be coerced
+        # back to physical width × depth after the orientation swap.
         n_swapped += 1
     return n_swapped
 
@@ -289,9 +296,8 @@ def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
         col["depth"] = new_d
         col["Properties"]["Width"] = new_w
         col["Properties"]["Depth"] = new_d
-        col["Parameters"]["Symbol"] = format_column_symbol(
-            "rectangular", new_w, new_d, type_mark,
-        )
+        # See _correct_rectangular_orientation_via_paths: type_name/Symbol
+        # already carry the consultant's annotation order and stay put.
         n += 1
     return n
 

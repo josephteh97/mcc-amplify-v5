@@ -131,6 +131,12 @@ class LabelledColumn:
     dim_x_mm:        float | None = None
     dim_y_mm:        float | None = None
     diameter_mm:     float | None = None
+    # Annotation dims in the consultant's typed order — preserved across
+    # orientation correction so the Revit type name can be built from the
+    # original text (e.g. "H-C9 1150x800mm") even when geometric width/
+    # depth get swapped to match the physical drawing.
+    annot_dim_x_mm:  float | None = None
+    annot_dim_y_mm:  float | None = None
     flags:           list[str] = field(default_factory=list)
 
 
@@ -462,11 +468,17 @@ def _assign_labels_to_halves(
 
 
 def _emit_pair_halves(
-    out:    list,
-    halves: tuple[dict, dict],
-    labels: tuple[str | None, str | None],
+    out:     list,
+    halves:  tuple[dict, dict],
+    labels:  tuple[str | None, str | None],
+    annots:  tuple[float, float] | None = None,
 ) -> int:
-    """Append two LabelledColumns from the rect-pair halves; return 2."""
+    """Append two LabelledColumns from the rect-pair halves; return 2.
+
+    `annots` is the pair's shared annotation dim payload (ax, ay) in
+    consultant order — passed through to each half so the Revit type
+    name preserves the original text order."""
+    ax, ay = annots if annots is not None else (None, None)
     for h, lbl in zip(halves, labels):
         bbox = h["bbox_px"]
         out.append(LabelledColumn(
@@ -478,9 +490,20 @@ def _emit_pair_halves(
             shape="rectangular",
             dim_x_mm=float(h["w_mm"]),
             dim_y_mm=float(h["h_mm"]),
+            annot_dim_x_mm=ax,
+            annot_dim_y_mm=ay,
             flags=[FLAG_PAIR_HALF],
         ))
     return 2
+
+
+def _rect_payload_to_annots(
+    payload: dict | None,
+) -> tuple[float, float] | None:
+    """Extract a rect-annotation's (x, y) dims as the consultant typed them."""
+    if not payload or "x" not in payload or "y" not in payload:
+        return None
+    return float(payload["x"]), float(payload["y"])
 
 
 # ── Main entry point ────────────────────────────────────────────────────────
@@ -737,7 +760,8 @@ async def extract_enlarged(
         if ci in pair_split:
             halves, ps = pair_split[ci]
             labels = _assign_labels_to_halves(halves, ps)
-            n_pair_halves += _emit_pair_halves(out, halves, labels)
+            annots = _rect_payload_to_annots(ps[0]["dim_payload"])
+            n_pair_halves += _emit_pair_halves(out, halves, labels, annots)
             continue
         pi = col_pair.get(ci)
         if pi is None:
@@ -758,15 +782,16 @@ async def extract_enlarged(
             col.shape       = "round"
             col.diameter_mm = float(p["dim_payload"]["d"])
         elif p["dim_kind"] == "rect":
+            ax = float(p["dim_payload"]["x"])
+            ay = float(p["dim_payload"]["y"])
             shape, dx, dy, flag = _resolve_orientation(
-                p["label"],
-                float(p["dim_payload"]["x"]),
-                float(p["dim_payload"]["y"]),
-                m["bw"], m["bh"],
+                p["label"], ax, ay, m["bw"], m["bh"],
             )
-            col.shape    = shape
-            col.dim_x_mm = dx
-            col.dim_y_mm = dy
+            col.shape          = shape
+            col.dim_x_mm       = dx
+            col.dim_y_mm       = dy
+            col.annot_dim_x_mm = ax
+            col.annot_dim_y_mm = ay
             if flag:
                 col.flags.append(flag)
         out.append(col)
@@ -819,7 +844,8 @@ async def extract_enlarged(
             if halves is None:
                 continue
             labels = _assign_labels_to_halves(halves, [p_i, p_j])
-            n_pair_halves += _emit_pair_halves(out, halves, labels)
+            annots = _rect_payload_to_annots(p_i["dim_payload"])
+            n_pair_halves += _emit_pair_halves(out, halves, labels, annots)
             used_pairs.add(pi)
             used_pairs.add(pj)
             n_orphan_pairs += 1
@@ -858,9 +884,11 @@ async def extract_enlarged(
             col.diameter_mm = float(p["dim_payload"]["d"])
         else:
             dx, dy = float(p["dim_payload"]["x"]), float(p["dim_payload"]["y"])
-            col.shape    = "square" if dx == dy else "rectangular"
-            col.dim_x_mm = dx
-            col.dim_y_mm = dy
+            col.shape          = "square" if dx == dy else "rectangular"
+            col.dim_x_mm       = dx
+            col.dim_y_mm       = dy
+            col.annot_dim_x_mm = dx
+            col.annot_dim_y_mm = dy
         out.append(col)
         n_orphan += 1
 

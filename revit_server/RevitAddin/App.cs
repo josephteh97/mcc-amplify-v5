@@ -2632,7 +2632,7 @@ namespace RevitModelBuilderAddin
                 // two columns can share dimensions yet need different
                 // rebar / material / detailing per type.
                 FamilySymbol symbol = GetOrDuplicateSizedType(
-                    doc, baseSymbol, w, d, col.TypeMark, useRound);
+                    doc, baseSymbol, w, d, col.TypeMark, useRound, col.TypeName);
                 if (symbol == null)
                 {
                     Log($"Column {col.Id}: type creation failed — falling back to base symbol " +
@@ -3046,7 +3046,8 @@ namespace RevitModelBuilderAddin
         /// </summary>
         private FamilySymbol GetOrDuplicateSizedType(
             Document doc, FamilySymbol baseSymbol, double wMm, double dMm,
-            string typeMark = null, bool isRound = false)
+            string typeMark = null, bool isRound = false,
+            string typeNameOverride = null)
         {
             // Round to nearest 50 mm to consolidate noisy v4-default sections.
             // Skip the rounding when typeMark is set: v5 stamps exact dims
@@ -3060,10 +3061,17 @@ namespace RevitModelBuilderAddin
             // When TypeMark is non-empty, prefix it so two columns with the
             // same section but different structural labels (C2 vs H-C2) get
             // distinct Revit types.
+            // typeNameOverride wins when non-empty: lets Python carry the
+            // consultant's annotation order through verbatim ("H-C9 1150x800mm")
+            // even when physical width/depth are swapped to match the drawing.
             string sizeName = isRound ? $"Φ{(int)w}" : $"{(int)w}x{(int)d}mm";
-            string typeName = string.IsNullOrEmpty(typeMark)
-                ? sizeName
-                : $"{typeMark} {sizeName}";
+            string typeName;
+            if (!string.IsNullOrEmpty(typeNameOverride))
+                typeName = typeNameOverride;
+            else if (string.IsNullOrEmpty(typeMark))
+                typeName = sizeName;
+            else
+                typeName = $"{typeMark} {sizeName}";
 
             // Re-use existing type if available.
             var found = new FilteredElementCollector(doc)
@@ -3537,6 +3545,11 @@ namespace RevitModelBuilderAddin
         [JsonProperty("top_level")]  public string    TopLevel  { get; set; } = "Level 1";
         [JsonProperty("shape")]      public string    Shape     { get; set; } = "";
         [JsonProperty("type_mark")]  public string    TypeMark  { get; set; } = "";
+        // Optional override: when non-empty, the Revit type name is set
+        // verbatim from this string (e.g. "H-C9 1150x800mm" preserving
+        // the consultant's annotation order) instead of being computed
+        // from Width × Depth. b/h parameters still come from Width/Depth.
+        [JsonProperty("type_name")]  public string    TypeName  { get; set; } = "";
     }
 
     public class WallItem

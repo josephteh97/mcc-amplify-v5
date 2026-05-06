@@ -635,6 +635,10 @@ class GeometryGenerator:
             column_params.append({
                 "id":          col.get("id"),
                 "type_mark":   col.get("type_mark"),
+                # Consultant-annotation-ordered Revit type name (e.g.
+                # "H-C9 1150x800mm"); the C# add-in uses it verbatim
+                # when present. Falls back to width × depth otherwise.
+                "type_name":   col.get("type_name") or symbol_name,
                 "Parameters": {
                     "Family":   family_name,
                     "Symbol":   symbol_name,

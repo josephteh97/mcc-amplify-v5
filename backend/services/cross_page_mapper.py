@@ -72,6 +72,10 @@ class StampedColumn:
     dim_x_mm:     float | None = None
     dim_y_mm:     float | None = None
     diameter_mm:  float | None = None
+    # Annotation dims in consultant's typed order (e.g. 1150, 800 for
+    # "H-C9 1150x800") — preserved for the Revit type-name override.
+    annot_dim_x_mm: float | None = None
+    annot_dim_y_mm: float | None = None
     flags:        list[str] = field(default_factory=list)
     source_pages: list[str] = field(default_factory=list)
 
@@ -293,6 +297,8 @@ def map_enlarged_to_canonical(
                     dim_x_mm=ec.dim_x_mm,
                     dim_y_mm=ec.dim_y_mm,
                     diameter_mm=ec.diameter_mm,
+                    annot_dim_x_mm=ec.annot_dim_x_mm,
+                    annot_dim_y_mm=ec.annot_dim_y_mm,
                     flags=[*ec.flags],
                     source_pages=[page],
                 ))
@@ -302,11 +308,13 @@ def map_enlarged_to_canonical(
 
         # Primary = closest hit; stamp its fields.
         d0, c0, p0, _, _ = hits[0]
-        sc.label        = c0.label
-        sc.shape        = c0.shape
-        sc.dim_x_mm     = c0.dim_x_mm
-        sc.dim_y_mm     = c0.dim_y_mm
-        sc.diameter_mm  = c0.diameter_mm
+        sc.label          = c0.label
+        sc.shape          = c0.shape
+        sc.dim_x_mm       = c0.dim_x_mm
+        sc.dim_y_mm       = c0.dim_y_mm
+        sc.diameter_mm    = c0.diameter_mm
+        sc.annot_dim_x_mm = c0.annot_dim_x_mm
+        sc.annot_dim_y_mm = c0.annot_dim_y_mm
         sc.flags.extend(c0.flags)
         sc.source_pages.append(p0)
 
@@ -362,6 +370,8 @@ def map_enlarged_to_canonical(
             dim_x_mm=ec.dim_x_mm,
             dim_y_mm=ec.dim_y_mm,
             diameter_mm=ec.diameter_mm,
+            annot_dim_x_mm=ec.annot_dim_x_mm,
+            annot_dim_y_mm=ec.annot_dim_y_mm,
             flags=[*ec.flags, FLAG_PROMOTED_FROM_ORPHAN],
             source_pages=[page],
         )
