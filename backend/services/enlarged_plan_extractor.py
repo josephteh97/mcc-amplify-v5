@@ -118,6 +118,11 @@ class EnlargedExtractionResult:
     affine_residual_px: float
     rejected:           str | None = None
     pdf_name:           str = ""
+    # Slanted column-callout anchor positions in enlarged-local mm
+    # (image-down convention, same as pixel_to_world output). Translate
+    # via compute_page_offset and y-flip via total_y_mm to match
+    # recipe column locations (Revit-Y-up).
+    slanted_anchors_mm: list[tuple[float, float]] = field(default_factory=list)
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -621,6 +626,11 @@ async def extract_enlarged(
 
     n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
+    slanted_anchors_mm = [
+        grid_detector.pixel_to_world(p["anchor_px"], p["anchor_py"], grid_info)
+        for p in pairs
+        if _is_slanted_text(p.get("type_dir"))
+    ]
     logger.info(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
@@ -635,4 +645,5 @@ async def extract_enlarged(
         columns=out, grid_info=grid_info,
         affine_residual_px=residual, rejected=None,
         pdf_name=pdf_path.name,
+        slanted_anchors_mm=slanted_anchors_mm,
     )

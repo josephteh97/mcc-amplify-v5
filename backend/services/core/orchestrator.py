@@ -38,6 +38,7 @@ from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
+    compute_page_offset,
     map_enlarged_to_canonical,
     review_to_dict,
 )
@@ -292,6 +293,51 @@ def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
         # already carry the consultant's annotation order and stay put.
         n += 1
     return n
+
+
+def _annotation_filter_pass(
+    cols:               list[dict],
+    anchors_overall_mm: list[tuple[float, float]],
+    bay_mm:             float,
+    *,
+    dry_run:            bool,
+) -> int:
+    """Drop (or log, when dry_run) columns whose nearest slanted column-
+    callout annotation is more than `bay_mm` away. Anchors must already
+    be in the SAME coord system as `col["location"]` (Revit-Y-up).
+
+    Returns the count that would be / were dropped. Mutates `cols` only
+    when dry_run=False.
+    """
+    if not anchors_overall_mm or not cols:
+        return 0
+    bay_sq = bay_mm * bay_mm
+    n_far = 0
+    kept: list[dict] = []
+    for col in cols:
+        loc = col.get("location") or {}
+        cx, cy = float(loc.get("x", 0.0)), float(loc.get("y", 0.0))
+        # Find the nearest anchor (full scan; report distance for logging).
+        nearest_d2 = min(
+            (ax - cx) ** 2 + (ay - cy) ** 2
+            for ax, ay in anchors_overall_mm
+        )
+        nearest_mm = math.sqrt(nearest_d2)
+        if nearest_d2 > bay_sq:
+            n_far += 1
+            tag = "DROP" if not dry_run else "WOULD-DROP"
+            logger.info(
+                "  v5 annot-filter [{}] col @ ({:.0f}, {:.0f}) mark={} "
+                "flags={} → nearest annotation {:.0f} mm > bay {:.0f} mm",
+                tag, cx, cy, col.get("type_mark"),
+                col.get("flags"), nearest_mm, bay_mm,
+            )
+            if dry_run:
+                kept.append(col)
+            continue
+        kept.append(col)
+    cols[:] = kept
+    return n_far
 
 
 class PipelineOrchestrator:
@@ -1104,6 +1150,42 @@ class PipelineOrchestrator:
                 "v4 attributions)"
             )
             recipe["columns"] = kept
+
+        # ── Annotation-presence filter (DRY RUN — logs only) ─────────────
+        # Premise: every real column carries a slanted column-callout
+        # annotation within one grid bay on the consultant's drawing.
+        # Anchors are accumulated from each enlarged page in image-down
+        # mm; recipe locations are Revit-Y-up. Y-flip the anchors via
+        # `total_y_mm` so the two compare in the same coord system.
+        anchors_overall_mm: list[tuple[float, float]] = []
+        for er in enlarged_results:
+            if er.rejected or not er.slanted_anchors_mm:
+                continue
+            offset = compute_page_offset(overall_grid_info, er.grid_info)
+            if offset is None:
+                continue
+            dx, dy = offset
+            anchors_overall_mm.extend(
+                (ax + dx, total_y_mm - (ay + dy))
+                for ax, ay in er.slanted_anchors_mm
+            )
+        x_sp = overall_grid_info.get("x_spacings_mm") or []
+        y_sp = overall_grid_info.get("y_spacings_mm") or []
+        bay_mm = min(min(x_sp), min(y_sp)) if (x_sp and y_sp) else 8400.0
+        logger.info(
+            f"v5 annotation filter (DRY RUN): {len(anchors_overall_mm)} "
+            f"slanted anchors across {len(enlarged_results)} enlarged pages, "
+            f"bay_mm={bay_mm:.0f}, total_y_mm={total_y_mm:.0f}"
+        )
+        n_far = _annotation_filter_pass(
+            recipe["columns"], anchors_overall_mm, bay_mm, dry_run=True,
+        )
+        if n_far:
+            logger.info(
+                f"v5 annotation filter (DRY RUN): {n_far} column(s) WOULD "
+                f"be dropped at bay_mm={bay_mm:.0f} threshold "
+                f"(no actual drop yet — review per-column WOULD-DROP lines)"
+            )
 
         return [review_to_dict(r) for r in review]
 
