@@ -400,7 +400,15 @@ async def extract_enlarged(
             "dir": (float(dx), float(dy)),
         })
 
-    types = [t for t in texts if t["kind"] == "type"]
+    # Slant is the primary discriminator between column callouts (rotated
+    # to fit alongside the column body) and beam tags / dim strings /
+    # schedule cells (orthogonal). This catches any beam-tag prefix the
+    # `_BEAM_MARK_PREFIX` regex misses — "H-RCB5", "S-GB1", project-
+    # specific names, etc. — without hard-coding their forms.
+    types = [
+        t for t in texts
+        if t["kind"] == "type" and _is_slanted_text(t["dir"])
+    ]
     dims  = [t for t in texts if t["kind"] in ("rect", "dia")]
 
     # ── Pair (type, dim) tuples within 50 paper-mm (PDF-pt space) ───────────

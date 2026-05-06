@@ -35,6 +35,12 @@ _RE_CIRC = re.compile(
 _RE_MARK = re.compile(r'\b([A-Z]{1,3}\d{1,3})\b')
 
 # Beam / slab / lintel prefixes that must NOT be accepted as column marks.
+# This is a defensive secondary filter only — the primary discriminator
+# is text *slant* (column callouts are rotated, beam tags are
+# orthogonal). See `_is_slanted_text` and the `types` filter in
+# `enlarged_plan_extractor.extract_enlarged`. Hard-coding prefixes is
+# fragile across consultants ("H-RCB5", "S-GB1", project-specific
+# variants), so the regex is kept narrow by intent.
 _BEAM_MARK_PREFIX = re.compile(r'^(RCB|GB|SB|TB|FB|RB|SL|LB|L|B)\d', re.IGNORECASE)
 
 
