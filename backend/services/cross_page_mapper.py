@@ -151,6 +151,24 @@ def compute_page_offset(
     return dx, dy
 
 
+def _pair_half_stamp(ec, page: str, gx: float, gy: float):
+    """Build a StampedColumn for a pair-half, carrying its off-grid (gx, gy)
+    centre and the consultant-annotation order through verbatim."""
+    return StampedColumn(
+        center_mm=(float(gx), float(gy)),
+        bbox_px=tuple(ec.bbox_px or ()),
+        label=ec.label,
+        shape=ec.shape,
+        dim_x_mm=ec.dim_x_mm,
+        dim_y_mm=ec.dim_y_mm,
+        diameter_mm=ec.diameter_mm,
+        annot_dim_x_mm=ec.annot_dim_x_mm,
+        annot_dim_y_mm=ec.annot_dim_y_mm,
+        flags=[*ec.flags],
+        source_pages=[page],
+    )
+
+
 # ── Tuple comparison ────────────────────────────────────────────────────────
 
 def _tuples_agree(a, b) -> bool:
@@ -289,19 +307,7 @@ def map_enlarged_to_canonical(
         )
         if pair_hits is not None:
             for _, ec, page, gx, gy in pair_hits[:2]:
-                pair_buffer.append(StampedColumn(
-                    center_mm=(float(gx), float(gy)),
-                    bbox_px=tuple(ec.bbox_px or ()),
-                    label=ec.label,
-                    shape=ec.shape,
-                    dim_x_mm=ec.dim_x_mm,
-                    dim_y_mm=ec.dim_y_mm,
-                    diameter_mm=ec.diameter_mm,
-                    annot_dim_x_mm=ec.annot_dim_x_mm,
-                    annot_dim_y_mm=ec.annot_dim_y_mm,
-                    flags=[*ec.flags],
-                    source_pages=[page],
-                ))
+                pair_buffer.append(_pair_half_stamp(ec, page, gx, gy))
             sc.flags.append("label_missing")
             stamped.append(sc)
             continue
@@ -344,6 +350,14 @@ def map_enlarged_to_canonical(
     promoted: list[StampedColumn] = []
     for ec, page, (gx, gy) in enlarged_global:
         if id(ec) in bound_enlarged_ids:
+            continue
+        # Pair halves carry an off-grid centre by construction
+        # (grid_x, grid_y ± half_split). Both the grid snap and the
+        # tuple-agree dedupe would collapse the two halves onto one
+        # point — bypass them and route the half through pair_buffer
+        # so it lands at its real offset.
+        if FLAG_PAIR_HALF in ec.flags:
+            pair_buffer.append(_pair_half_stamp(ec, page, gx, gy))
             continue
         sx, sy = _snap_to_grid_intersection(gx, gy, overall_grid_info)
         # Merge into any identical column at this grid intersection —
