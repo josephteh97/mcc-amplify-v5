@@ -295,47 +295,53 @@ def _match_promoted_orientation_to_siblings(cols: list[dict]) -> int:
     return n
 
 
+def _nearest_anchor_mm(
+    col:     dict,
+    anchors: list[tuple[float, float]],
+) -> float | None:
+    """Distance (mm) from a recipe column to the closest annotation anchor,
+    or None when there are no anchors. Anchors must be in the same coord
+    system as `col["location"]` (Revit-Y-up).
+    """
+    loc = col.get("location") or {}
+    cx, cy = float(loc.get("x", 0.0)), float(loc.get("y", 0.0))
+    return min(
+        (math.hypot(ax - cx, ay - cy) for ax, ay in anchors),
+        default=None,
+    )
+
+
 def _annotation_filter_pass(
-    cols:               list[dict],
-    anchors_overall_mm: list[tuple[float, float]],
-    bay_mm:             float,
+    cols:        list[dict],
+    nearest_mm:  list[float | None],
+    bay_mm:      float,
     *,
-    dry_run:            bool,
+    dry_run:     bool,
 ) -> int:
     """Drop (or log, when dry_run) columns whose nearest slanted column-
-    callout annotation is more than `bay_mm` away. Anchors must already
-    be in the SAME coord system as `col["location"]` (Revit-Y-up).
-
-    Returns the count that would be / were dropped. Mutates `cols` only
-    when dry_run=False.
+    callout annotation is more than `bay_mm` away. `nearest_mm[i]` is the
+    precomputed distance for `cols[i]`. Returns the count that would be /
+    were dropped. Mutates `cols` only when dry_run=False.
     """
-    if not anchors_overall_mm or not cols:
+    if not cols or len(nearest_mm) != len(cols):
         return 0
-    bay_sq = bay_mm * bay_mm
     n_far = 0
     kept: list[dict] = []
-    for col in cols:
-        loc = col.get("location") or {}
-        cx, cy = float(loc.get("x", 0.0)), float(loc.get("y", 0.0))
-        # Find the nearest anchor (full scan; report distance for logging).
-        nearest_d2 = min(
-            (ax - cx) ** 2 + (ay - cy) ** 2
-            for ax, ay in anchors_overall_mm
-        )
-        nearest_mm = math.sqrt(nearest_d2)
-        if nearest_d2 > bay_sq:
-            n_far += 1
-            tag = "DROP" if not dry_run else "WOULD-DROP"
-            logger.info(
-                "  v5 annot-filter [{}] col @ ({:.0f}, {:.0f}) mark={} "
-                "flags={} → nearest annotation {:.0f} mm > bay {:.0f} mm",
-                tag, cx, cy, col.get("type_mark"),
-                col.get("flags"), nearest_mm, bay_mm,
-            )
-            if dry_run:
-                kept.append(col)
+    for col, dist in zip(cols, nearest_mm):
+        if dist is None or dist <= bay_mm:
+            kept.append(col)
             continue
-        kept.append(col)
+        n_far += 1
+        tag = "WOULD-DROP" if dry_run else "DROP"
+        loc = col.get("location") or {}
+        logger.info(
+            "  v5 annot-filter [{}] col @ ({:.0f}, {:.0f}) mark={} "
+            "flags={} → nearest annotation {:.0f} mm > bay {:.0f} mm",
+            tag, float(loc.get("x", 0.0)), float(loc.get("y", 0.0)),
+            col.get("type_mark"), col.get("flags"), dist, bay_mm,
+        )
+        if dry_run:
+            kept.append(col)
     cols[:] = kept
     return n_far
 
@@ -1177,8 +1183,13 @@ class PipelineOrchestrator:
             f"slanted anchors across {len(enlarged_results)} enlarged pages, "
             f"bay_mm={bay_mm:.0f}, total_y_mm={total_y_mm:.0f}"
         )
+        # Precompute once; reused by the filter pass and the debug dump.
+        nearest_mm = [
+            _nearest_anchor_mm(c, anchors_overall_mm)
+            for c in recipe.get("columns", [])
+        ]
         n_far = _annotation_filter_pass(
-            recipe["columns"], anchors_overall_mm, bay_mm, dry_run=True,
+            recipe["columns"], nearest_mm, bay_mm, dry_run=True,
         )
         if n_far:
             logger.info(
@@ -1186,6 +1197,29 @@ class PipelineOrchestrator:
                 f"be dropped at bay_mm={bay_mm:.0f} threshold "
                 f"(no actual drop yet — review per-column WOULD-DROP lines)"
             )
+        # Dump anchors + per-column nearest-distance for visual overlay.
+        # Coords are in the same Revit-Y-up frame as recipe locations, so
+        # plotting anchors and recipe columns on one canvas verifies the
+        # filter's spatial correctness before flipping dry_run off.
+        annot_debug_path = Path(f"data/models/rvt/{job_id}_annot_filter.json")
+        annot_debug_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(annot_debug_path, "w") as f:
+            json.dump({
+                "bay_mm":     bay_mm,
+                "total_y_mm": total_y_mm,
+                "n_anchors":  len(anchors_overall_mm),
+                "anchors":    [{"x": x, "y": y} for x, y in anchors_overall_mm],
+                "columns":    [
+                    {
+                        "location":   c.get("location"),
+                        "type_mark":  c.get("type_mark"),
+                        "flags":      c.get("flags"),
+                        "nearest_mm": d,
+                    }
+                    for c, d in zip(recipe.get("columns", []), nearest_mm)
+                ],
+            }, f, indent=2, default=str)
+        logger.info(f"v5 annotation filter debug → {annot_debug_path}")
 
         return [review_to_dict(r) for r in review]
 
