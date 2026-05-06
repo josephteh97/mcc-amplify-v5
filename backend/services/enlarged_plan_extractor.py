@@ -448,19 +448,17 @@ def _is_slanted_text(type_dir: tuple[float, float] | None) -> bool:
 
 def _assign_labels_to_halves(
     halves: tuple[dict, dict],
-    p_i:    dict,
-    p_j:    dict,
+    anchors: list[dict],
 ) -> tuple[str | None, str | None]:
-    """Pair each text anchor to its closer rect-half by image-pixel
-    distance; return labels in halves order."""
-    bA, bB = halves[0]["bbox_px"], halves[1]["bbox_px"]
-    di_A = math.hypot(p_i["anchor_px"] - (bA[0] + bA[2]) / 2.0,
-                      p_i["anchor_py"] - (bA[1] + bA[3]) / 2.0)
-    di_B = math.hypot(p_i["anchor_px"] - (bB[0] + bB[2]) / 2.0,
-                      p_i["anchor_py"] - (bB[1] + bB[3]) / 2.0)
-    if di_A <= di_B:
-        return (p_i["label"], p_j["label"])
-    return (p_j["label"], p_i["label"])
+    """For each half, pick the label of the anchor closest to its rect
+    centre. Same-size pairs may carry different labels (e.g. C1 sharing
+    a face with H-C1) — labels are not required to agree."""
+    def _nearest(bbox):
+        mx, my = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+        return min(anchors, key=lambda a: math.hypot(
+            a["anchor_px"] - mx, a["anchor_py"] - my,
+        ))["label"]
+    return (_nearest(halves[0]["bbox_px"]), _nearest(halves[1]["bbox_px"]))
 
 
 def _emit_pair_halves(
@@ -702,11 +700,11 @@ async def extract_enlarged(
 
     # ── Back-to-back pair detection ─────────────────────────────────────
     # A YOLO column with ≥2 in-radius (type, dim) pairs that agree on
-    # label+dim AND whose bbox encloses two narrow rects sharing a face
-    # on a grid x-line is a horizontal back-to-back pair: emit two half-
-    # columns instead of one merged column. Index ci → tuple of two
-    # half-rect dicts when confirmed.
-    pair_split: dict[int, tuple[dict, dict]] = {}
+    # dim AND whose bbox encloses two equal-size rects sharing a face on
+    # a grid line is a back-to-back pair: emit two half-columns instead
+    # of one merged column. Stores (halves, anchors) so per-half labels
+    # can be resolved later (heterogeneous labels are allowed).
+    pair_split: dict[int, tuple[tuple[dict, dict], list[dict]]] = {}
     pair_consumed_pis: set[int] = set()
     page_rects_px = _extract_path_rects_px(vector_data, image_data) if col_in_radius else []
     pair_scale = float(image_data.get("dpi", 300)) / 72.0
@@ -714,9 +712,11 @@ async def extract_enlarged(
         if len(pis) < 2:
             continue
         ps = [pairs[pi] for pi in pis]
+        # Same physical size required (dim_kind + dim_payload); labels
+        # may differ — heterogeneous-label pairs (C1 next to H-C1, same
+        # 800×600) are valid and labels are resolved per-half later.
         if not all(
-            p["label"] == ps[0]["label"]
-            and p["dim_kind"] == ps[0]["dim_kind"]
+            p["dim_kind"] == ps[0]["dim_kind"]
             and p["dim_payload"] == ps[0]["dim_payload"]
             for p in ps[1:]
         ):
@@ -727,7 +727,7 @@ async def extract_enlarged(
         )
         if halves is None:
             continue
-        pair_split[ci] = halves
+        pair_split[ci] = (halves, ps)
         pair_consumed_pis.update(pis)
 
     out: list[LabelledColumn] = []
@@ -735,9 +735,9 @@ async def extract_enlarged(
     n_pair_halves = 0
     for ci, m in enumerate(cols_meta):
         if ci in pair_split:
-            pi = col_pair.get(ci)
-            label = pairs[pi]["label"] if pi is not None else None
-            n_pair_halves += _emit_pair_halves(out, pair_split[ci], (label, label))
+            halves, ps = pair_split[ci]
+            labels = _assign_labels_to_halves(halves, ps)
+            n_pair_halves += _emit_pair_halves(out, halves, labels)
             continue
         pi = col_pair.get(ci)
         if pi is None:
@@ -818,7 +818,7 @@ async def extract_enlarged(
             )
             if halves is None:
                 continue
-            labels = _assign_labels_to_halves(halves, p_i, p_j)
+            labels = _assign_labels_to_halves(halves, [p_i, p_j])
             n_pair_halves += _emit_pair_halves(out, halves, labels)
             used_pairs.add(pi)
             used_pairs.add(pj)
