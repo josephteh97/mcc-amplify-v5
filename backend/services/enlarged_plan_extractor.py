@@ -525,20 +525,10 @@ async def extract_enlarged(
             "cx_mm": cx_mm, "cy_mm": cy_mm,
         })
 
-    # Only slanted (off-axis) text is a column callout; orthogonal text is
-    # beam tags / dim strings / schedule cells and never labels a column.
-    # Filtering here means a YOLO false-positive can't be rescued by a
-    # nearby orthogonal beam tag and stamped as a phantom column.
-    eligible_pis = [
-        pi for pi, p in enumerate(pairs)
-        if _is_slanted_text(p.get("type_dir"))
-    ]
-
     candidates: list[tuple[float, int, int]] = []
     col_in_radius: dict[int, list[int]] = {}
     for ci, m in enumerate(cols_meta):
-        for pi in eligible_pis:
-            p = pairs[pi]
+        for pi, p in enumerate(pairs):
             d = math.hypot(p["anchor_px"] - m["cx"], p["anchor_py"] - m["cy"])
             if d <= m["radius"]:
                 candidates.append((d, ci, pi))
@@ -602,12 +592,8 @@ async def extract_enlarged(
     # of YOLO's miss. Only pairs WITH a dim are emitted — type-code-only
     # text would create phantom columns at every "C2" label.
     n_orphan = 0
-    n_orphan_skipped_orthogonal = 0
     for pi, p in enumerate(pairs):
         if pi in used_pairs or p["dim_kind"] is None:
-            continue
-        if not _is_slanted_text(p.get("type_dir")):
-            n_orphan_skipped_orthogonal += 1
             continue
         ax_px, ay_px = p["anchor_px"], p["anchor_py"]
         cx_mm, cy_mm = grid_detector.pixel_to_world(ax_px, ay_px, grid_info)
@@ -634,17 +620,17 @@ async def extract_enlarged(
 
     n_propagated = propagate_label_dims(out, scope="page")
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
+    # Every pair already came from a slanted type-mark (filtered at the
+    # `types` list above), so the anchor list is the full pair set.
     slanted_anchors_mm = [
         grid_detector.pixel_to_world(p["anchor_px"], p["anchor_py"], grid_info)
         for p in pairs
-        if _is_slanted_text(p.get("type_dir"))
     ]
     logger.info(
         f"  {pdf_path.name}: "
         f"{len(col_dets)} YOLO cols → {len(out) - n_orphan} labelled "
         f"(dropped {n_dropped_unmatched} unmatched), "
-        f"+{n_orphan} orphan annotations "
-        f"(skipped {n_orphan_skipped_orthogonal} orthogonal), "
+        f"+{n_orphan} orphan annotations, "
         f"{n_dim} dim'd (+{n_propagated} from label consensus), "
         f"{len(types)} type-codes, {len(dims)} dim-codes "
         f"(grid residual {residual:.2f} px)"
