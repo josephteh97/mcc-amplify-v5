@@ -624,7 +624,6 @@ async def extract_enlarged(
     n_dim = sum(1 for c in out if c.dim_x_mm or c.diameter_mm)
     # Every pair already came from a slanted type-mark (filtered at the
     # `types` list above), so the anchor list is the full pair set.
-    
     slanted_anchors_mm = [
         grid_detector.pixel_to_world(p["anchor_px"], p["anchor_py"], grid_info)
         for p in pairs
