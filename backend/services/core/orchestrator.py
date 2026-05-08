@@ -687,10 +687,38 @@ class PipelineOrchestrator:
                 (code, *self.geometry_gen.pt_to_world(x, y, grid_info, dpi))
                 for (code, x, y) in vector_data.get("zone_labels", [])
             ]
+            # On/off-grid column policy step 3: precompute every PDF vector
+            # path's centroid in absolute Revit-Y-up mm. geometry_generator
+            # flags YOLO column bboxes that contain none of these (model
+            # hallucinations). Grid lines are rendered into the glTF, so
+            # human reviewers can locate flagged columns visually without
+            # needing this internal frame to be grid-relative.
+            from backend.services.intelligence.recipe_sanitizer import _make_pt_to_mm
+            pt_to_mm = _make_pt_to_mm(grid_info, vector_data, image_data)
+            path_centroids_mm: List[Tuple[float, float]] = []
+            for path in vector_data.get("paths", []):
+                rect = path.get("rect")
+                if rect is None:
+                    continue
+                try:
+                    rx0 = float(rect.x0 if hasattr(rect, "x0") else rect[0])
+                    ry0 = float(rect.y0 if hasattr(rect, "y0") else rect[1])
+                    rx1 = float(rect.x1 if hasattr(rect, "x1") else rect[2])
+                    ry1 = float(rect.y1 if hasattr(rect, "y1") else rect[3])
+                except (TypeError, ValueError, AttributeError, IndexError):
+                    continue
+                if rx1 <= rx0 or ry1 <= ry0:
+                    continue
+                ax_mm, ay_mm = pt_to_mm(rx0, ry0)
+                bx_mm, by_mm = pt_to_mm(rx1, ry1)
+                path_centroids_mm.append(((ax_mm + bx_mm) / 2,
+                                          (ay_mm + by_mm) / 2))
+
             recipe = await self.geometry_gen.build(
                 enriched_data, grid_info,
                 zone_labels_mm=zone_labels_mm,
                 slab_legend=vector_data.get("slab_legend") or {},
+                path_centroids_mm=path_centroids_mm,
             )
 
             # ── Stage 6.5: BIM Translator Enrichment ─────────────────────────

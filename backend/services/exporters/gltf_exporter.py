@@ -16,6 +16,14 @@ import trimesh
 from pathlib import Path
 from loguru import logger
 
+from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED
+
+# RGBA face colours.
+_COLUMN_OK_RGBA          = (150, 150, 150, 255)
+_COLUMN_REVIEW_RGBA      = (220,  60,  60, 255)   # paired with FLAG_REVIEW_REQUIRED
+_GRID_LINE_RGBA          = (120, 140, 200, 200)   # muted blue
+_GRID_LINE_THICKNESS_MM  = 50.0
+
 
 class GltfExporter:
 
@@ -43,7 +51,13 @@ class GltfExporter:
         for idx, col in enumerate(geometry_data.get("columns", [])):
             m = self._column_mesh(col, level_elev)
             if m is not None:
-                m.visual.face_colors = [150, 150, 150, 255]
+                # Flagged columns render red so the human inspector can
+                # spot-check them in the viewer.
+                m.visual.face_colors = (
+                    _COLUMN_REVIEW_RGBA
+                    if FLAG_REVIEW_REQUIRED in (col.get("flags") or [])
+                    else _COLUMN_OK_RGBA
+                )
                 scene.add_geometry(m, geom_name=f"column_{idx}")
 
         for idx, door in enumerate(geometry_data.get("doors", [])):
@@ -70,6 +84,23 @@ class GltfExporter:
                 m.visual.face_colors = [90, 75, 60, 255]    # dark concrete brown
                 scene.add_geometry(m, geom_name=f"beam_{idx}")
 
+        # Render structural grid lines at z=0 so reviewers can place flagged
+        # columns relative to grid (no need to cross-reference the PDF).
+        for idx, grid in enumerate(geometry_data.get("grids", [])):
+            try:
+                m = self._axis_box_mesh(
+                    grid["start"], grid["end"],
+                    cross_w=_GRID_LINE_THICKNESS_MM,
+                    cross_h=_GRID_LINE_THICKNESS_MM,
+                    z_center=0.0,
+                )
+            except Exception as exc:
+                logger.debug(f"Grid line mesh skipped: {exc}")
+                m = None
+            if m is not None:
+                m.visual.face_colors = _GRID_LINE_RGBA
+                scene.add_geometry(m, geom_name=f"grid_{grid.get('name') or idx}")
+
         if len(scene.geometry) == 0:
             logger.warning("No geometry produced — adding placeholder floor plane")
             plane = trimesh.creation.box(extents=[1000, 1000, 1])
@@ -87,7 +118,8 @@ class GltfExporter:
             f"columns:{len(geometry_data.get('columns', []))} "
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
-            f"slabs:{len(geometry_data.get('slabs', []))}"
+            f"slabs:{len(geometry_data.get('slabs', []))} "
+            f"grids:{len(geometry_data.get('grids', []))}"
         )
         return output_path
 
