@@ -2,6 +2,7 @@ import React, { Suspense, useRef, useCallback, useEffect } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
 import { OrbitControls, Stage, useGLTF, Environment } from '@react-three/drei';
 import * as THREE from 'three';
+import { ELEMENT_NAME_RE } from '../constants/meshNames';
 
 // Error boundary to catch Three.js / Canvas crashes
 class ViewerErrorBoundary extends React.Component {
@@ -42,9 +43,6 @@ class ViewerErrorBoundary extends React.Component {
   }
 }
 
-// Matches mesh names produced by the glTF exporter: "wall_0", "column_2", etc.
-const ELEMENT_NAME_RE = /^(wall|column|door|window|floor|ceiling)_(\d+)$/;
-
 /**
  * Walk from the clicked Three.js object upward through ancestors to find
  * the first node whose name matches an element type+index pattern.
@@ -58,9 +56,9 @@ function resolveElementMesh(object) {
   return null;
 }
 
-const SelectableModel = ({ url, onElementSelect, selectedMesh }) => {
+const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName, focusNonce }) => {
   const { scene } = useGLTF(url);
-  const { camera } = useThree();
+  const { camera, controls } = useThree();
   const prevRef = useRef(null);
 
   // Zoom-to-fit: frame the entire model after it loads
@@ -146,10 +144,31 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh }) => {
     }
   }, [selectedMesh]);
 
+  // Centre the camera on a mesh by name (used by the review-queue list).
+  // Depends on `focusNonce` so a repeat click on the same column re-fires
+  // the effect; `focusElementName` alone wouldn't, since the value is
+  // unchanged.
+  useEffect(() => {
+    if (!focusElementName || !scene) return;
+    const target = scene.getObjectByName(focusElementName);
+    if (!target) return;
+    const center = new THREE.Box3().setFromObject(target).getCenter(new THREE.Vector3());
+    if (controls?.target) {
+      // Keep the camera's offset from the prior target so the user's
+      // current viewing angle is preserved; just slide the focus point.
+      const offset = camera.position.clone().sub(controls.target);
+      controls.target.copy(center);
+      camera.position.copy(center).add(offset);
+      controls.update?.();
+    } else {
+      camera.lookAt(center);
+    }
+  }, [focusNonce, focusElementName, scene, camera, controls]);
+
   return <primitive object={scene} onClick={handleClick} />;
 };
 
-const Viewer = ({ modelUrl, onElementSelect, selectedMesh }) => {
+const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, focusNonce }) => {
   if (!modelUrl) {
     return (
       <div className="w-full h-full bg-slate-900 flex items-center justify-center">
@@ -172,6 +191,8 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh }) => {
                 url={modelUrl}
                 onElementSelect={onElementSelect}
                 selectedMesh={selectedMesh}
+                focusElementName={focusElementName}
+                focusNonce={focusNonce}
               />
             </Stage>
           </Suspense>

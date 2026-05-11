@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { FLAG_REVIEW_REQUIRED, hasFlag } from '../constants/flags';
+import { columnMeshName } from '../constants/meshNames';
 
 /**
  * useModelSession — consolidates the job / model / human-in-the-loop /
@@ -91,10 +92,29 @@ export function useModelSession() {
   }, [recipe]);
 
   // Columns the on/off-grid policy flagged for human review.
-  const flaggedColumnCount = useMemo(
-    () => (recipe?.columns || []).filter(c => hasFlag(c, FLAG_REVIEW_REQUIRED)).length,
-    [recipe],
-  );
+  // Each entry carries enough to render the list AND to focus the camera
+  // on the corresponding mesh in the glTF (the mesh name is `column_${index}`).
+  const flaggedColumns = useMemo(() => {
+    if (!recipe?.columns) return [];
+    return recipe.columns.reduce((acc, c, index) => {
+      if (hasFlag(c, FLAG_REVIEW_REQUIRED)) {
+        acc.push({
+          index,
+          id:          c.id,
+          type_mark:   c.type_mark,
+          grid_offset: c.grid_offset,
+        });
+      }
+      return acc;
+    }, []);
+  }, [recipe]);
+
+  // Drives Viewer's camera-focus effect. Use `focusFlagged(index)`
+  // rather than setting these directly so the EditPanel opens in the
+  // same gesture. `focusNonce` re-fires the viewer effect when the same
+  // column is clicked again.
+  const [focusElementName, setFocusElementName] = useState(null);
+  const [focusNonce, setFocusNonce] = useState(0);
 
   // ── Actions ───────────────────────────────────────────────────────────────
 
@@ -142,6 +162,14 @@ export function useModelSession() {
       .then(setElementDefaults)
       .catch(() => setElementDefaults({}));
   }, [recipe]);
+
+  // Open a flagged column in the EditPanel AND ask the viewer to centre
+  // its camera on the corresponding mesh.
+  const focusFlagged = useCallback((index) => {
+    handleElementSelect('column', index);
+    setFocusElementName(columnMeshName(index));
+    setFocusNonce(n => n + 1);
+  }, [handleElementSelect]);
 
   const handlePatch = useCallback(async (changes, del = false) => {
     if (!selectedElement || !jobId) return;
@@ -267,7 +295,7 @@ export function useModelSession() {
 
     // Human-in-the-loop
     recipe, selectedElement, isPatching, isRebuilding, elementDefaults,
-    lowConfidenceItems, flaggedColumnCount,
+    lowConfidenceItems, flaggedColumns, focusElementName, focusNonce,
 
     // Confidence gate
     revitGate,
@@ -286,6 +314,7 @@ export function useModelSession() {
     handleProcessingComplete,
     handleReset,
     handleElementSelect,
+    focusFlagged,
     handlePatch,
     requestRebuild,
     confirmRebuild,
