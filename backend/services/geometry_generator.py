@@ -508,9 +508,8 @@ class GeometryGenerator:
         self, columns_2d: List[Dict], grid_info: Dict,
     ) -> Set[Optional[str]]:
         """Ids of YOLO bboxes outside the outermost-grid-line pixel
-        rectangle (padded by `_MAT_PAD_PCT`). Caller flags these for
-        human review — sheet borders, schedule rows, and title-block
-        glyphs all surface here."""
+        rectangle (padded by `_MAT_PAD_PCT`). Caller drops these — sheet
+        borders, schedule rows, and title-block glyphs are not columns."""
         x_lines_px = grid_info.get("x_lines_px") or []
         y_lines_px = grid_info.get("y_lines_px") or []
         if not x_lines_px or not y_lines_px:
@@ -522,7 +521,7 @@ class GeometryGenerator:
         mat_x0, mat_x1 = x0 - px, x1 + px
         mat_y0, mat_y1 = y0 - py, y1 + py
 
-        flagged = set()
+        dropped = set()
         for col in columns_2d:
             bbox = col.get("bbox")
             if not bbox or len(bbox) < 4:
@@ -530,13 +529,13 @@ class GeometryGenerator:
             bx0, by0, bx1, by1 = bbox[0], bbox[1], bbox[2], bbox[3]
             if not (mat_x0 <= bx0 and bx1 <= mat_x1
                     and mat_y0 <= by0 and by1 <= mat_y1):
-                flagged.add(col.get("id"))
-        if flagged:
+                dropped.add(col.get("id"))
+        if dropped:
             logger.info(
-                f"Column flag (off-mat, +{_MAT_PAD_PCT*100:.1f}% pad): "
-                f"{len(flagged)} flagged for review"
+                f"Column drop (off-mat, +{_MAT_PAD_PCT*100:.1f}% pad): "
+                f"{len(dropped)} dropped"
             )
-        return flagged
+        return dropped
 
     def _no_vector_column_ids(
         self,
@@ -545,9 +544,9 @@ class GeometryGenerator:
         path_centroids_mm: List[Tuple[float, float]],
     ) -> Set[Optional[str]]:
         """Ids of YOLO bboxes that contain no PDF vector path centroid.
-        CAD-exported columns always have some vector geometry; a bbox
-        enclosing zero paths is a model hallucination."""
-        flagged = set()
+        Caller drops these — CAD-exported columns always have some vector
+        geometry; a bbox enclosing zero paths is a YOLO hallucination."""
+        dropped = set()
         for col in columns_2d:
             bbox = col.get("bbox")
             if not bbox or len(bbox) < 4:
@@ -558,13 +557,13 @@ class GeometryGenerator:
             yy0, yy1 = min(ay, by), max(ay, by)
             if not any(yx0 <= cx <= yx1 and yy0 <= cy <= yy1
                        for cx, cy in path_centroids_mm):
-                flagged.add(col.get("id"))
-        if flagged:
+                dropped.add(col.get("id"))
+        if dropped:
             logger.info(
-                f"Column flag (no-vector hallucination): "
-                f"{len(flagged)} flagged for review"
+                f"Column drop (no-vector hallucination): "
+                f"{len(dropped)} dropped"
             )
-        return flagged
+        return dropped
 
     def _snap_or_flag_off_grid(
         self,
@@ -674,14 +673,15 @@ class GeometryGenerator:
         path_centroids_mm: Optional[List[Tuple[float, float]]] = None,
     ) -> List[Dict]:
         """Generate parameters for Revit Column creation at grid intersections."""
-        # ── On/off-grid column policy steps 2 & 3 — flag for review ────────
-        # We FLAG (not drop) so a human can key in the right dimension and
-        # regenerate the RVT. Columns picked up here include sheet-border
-        # false positives (off-mat) and YOLO hallucinations (no-vector).
-        review_off_mat   = self._off_mat_column_ids(columns_2d, grid_info)
-        review_no_vector = self._no_vector_column_ids(
-            columns_2d, grid_info, path_centroids_mm,
-        ) if path_centroids_mm else set()
+        # ── On/off-grid column policy steps 2 & 3 — drop ───────────────────
+        # Off-mat YOLO bboxes are sheet-border / schedule-row / title-block
+        # false positives; no-vector bboxes are YOLO hallucinations with no
+        # PDF geometry vouching for them. Neither merits human review.
+        drop_ids = self._off_mat_column_ids(columns_2d, grid_info) | (
+            self._no_vector_column_ids(columns_2d, grid_info, path_centroids_mm)
+            if path_centroids_mm else set()
+        )
+        columns_2d = [c for c in columns_2d if c.get("id") not in drop_ids]
 
         column_params = []
         # Compute grid line positions once — shared by every off-grid check
@@ -804,9 +804,7 @@ class GeometryGenerator:
                 "level":       "Level 0",
                 "top_level":   "Level 1",
             }
-            if (is_off_grid
-                    or col_id in review_off_mat
-                    or col_id in review_no_vector):
+            if is_off_grid:
                 entry.setdefault("flags", []).append(FLAG_REVIEW_REQUIRED)
             column_params.append(entry)
 
