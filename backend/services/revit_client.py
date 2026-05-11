@@ -49,6 +49,24 @@ def _rvt_stem(pdf_filename: str, job_id: str) -> str:
     return job_id
 
 
+_RVT_DIR = Path("data/models/rvt")
+_RVT_VERSION_RE = re.compile(r"_v(\d+)\.rvt$")
+
+
+def _next_rvt_path(stem: str) -> str:
+    """Return `data/models/rvt/{stem}_v{N}.rvt` where N is one higher than
+    the largest existing version on disk for this stem (1 if none exist).
+    Each rebuild therefore writes a fresh file rather than overwriting the
+    previous human-corrected RVT, so reviewers can A/B their corrections."""
+    _RVT_DIR.mkdir(parents=True, exist_ok=True)
+    versions = [
+        int(m.group(1))
+        for p in _RVT_DIR.glob(f"{stem}_v*.rvt")
+        if (m := _RVT_VERSION_RE.search(p.name))
+    ]
+    return str(_RVT_DIR / f"{stem}_v{max(versions) + 1 if versions else 1}.rvt")
+
+
 def _parse_warning_header(headers) -> list[WarningDetail]:
     """
     Decode the X-Revit-Warnings header into a list of WarningDetail.
@@ -207,8 +225,7 @@ class RevitClient:
                         "Check that the Add-in is loaded inside Revit 2023."
                     )
 
-                rvt_path = f"data/models/rvt/{_rvt_stem(pdf_filename, job_id)}.rvt"
-                Path(rvt_path).parent.mkdir(parents=True, exist_ok=True)
+                rvt_path = _next_rvt_path(_rvt_stem(pdf_filename, job_id))
                 with open(rvt_path, "wb") as f:
                     f.write(content)
 
@@ -334,8 +351,7 @@ class RevitClient:
         except Exception:
             pass
 
-        rvt_path = f"data/models/rvt/{_rvt_stem(pdf_filename, job_id)}.rvt"
-        Path(rvt_path).parent.mkdir(parents=True, exist_ok=True)
+        rvt_path = _next_rvt_path(_rvt_stem(pdf_filename, job_id))
 
         with open(rvt_src_path, "rb") as fin, open(rvt_path, "wb") as fout:
             fout.write(fin.read())
@@ -487,8 +503,7 @@ class RevitClient:
                 f"Session export returned {len(content)} bytes that don't look like .rvt"
             )
 
-        rvt_path = f"data/models/rvt/{job_id}.rvt"
-        Path(rvt_path).parent.mkdir(parents=True, exist_ok=True)
+        rvt_path = _next_rvt_path(job_id)
         with open(rvt_path, "wb") as f:
             f.write(content)
 

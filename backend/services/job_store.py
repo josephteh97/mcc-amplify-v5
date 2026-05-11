@@ -97,8 +97,12 @@ class JobStore:
             ).fetchone()
             return row is not None
 
-    def setdefault_nested(self, job_id: str, key: str, subkey: str, value) -> None:
-        """Set data[key][subkey] = value, creating intermediate dicts if needed."""
+    def set_nested_value(
+        self, job_id: str, k1: str, k2: str, k3: str, value
+    ) -> None:
+        """Set data[k1][k2][k3] = value, creating intermediate dicts as
+        needed. Use this for leaf-level updates (e.g. result.files.rvt =
+        path) so siblings under k2 are preserved."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT data FROM jobs WHERE job_id = ?", (job_id,)
@@ -106,9 +110,7 @@ class JobStore:
             if row is None:
                 return
             existing = json.loads(row[0])
-            existing.setdefault(key, {}).setdefault(subkey, {})
-            if isinstance(existing[key], dict):
-                existing[key][subkey] = value
+            existing.setdefault(k1, {}).setdefault(k2, {})[k3] = value
             conn.execute(
                 "UPDATE jobs SET data = ?, accessed_at = ? WHERE job_id = ?",
                 (json.dumps(existing, default=str), time.time(), job_id),

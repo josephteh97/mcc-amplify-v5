@@ -87,12 +87,18 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh }) => {
 
   const applyHighlight = (mesh) => {
     if (!mesh?.material) return;
+    // GLTFLoader dedupes identical materials, so every grey column may
+    // share one material reference — mutating it in place would bleed
+    // the highlight across all of them. Clone the material the first
+    // time we touch this mesh so subsequent edits are local.
+    if (!mesh.userData._materialCloned) {
+      mesh.material = mesh.material.clone();
+      mesh.userData._materialCloned = true;
+    }
     const mat = mesh.material;
-    // Save original state for later restoration
     mesh.userData._origColor    = mat.color?.clone?.() ?? null;
     mesh.userData._origEmissive = mat.emissive?.clone?.() ?? null;
     mesh.userData._origEI       = mat.emissiveIntensity ?? 0;
-    // Apply orange highlight
     if (mat.emissive !== undefined) {
       mat.emissive.set(0xffaa00);
       mat.emissiveIntensity = 0.7;

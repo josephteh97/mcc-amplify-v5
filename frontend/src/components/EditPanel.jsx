@@ -33,6 +33,27 @@ const FIELD_DEFS = {
   ],
 };
 
+// One labelled signed-mm input for the "Position vs. grid" section.
+const OffsetInput = ({ axis, lineName, value, onChange }) => {
+  const axisLabel = axis === 'V' ? 'V-line' : 'H-line';
+  const signHint  = axis === 'V' ? '+E / −W' : '+N / −S';
+  return (
+    <div>
+      <label className="block text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-1">
+        Offset from {axisLabel}{' '}
+        <span className="text-red-300 font-mono">{lineName}</span> (mm, {signHint})
+      </label>
+      <input
+        type="number"
+        value={value ?? ''}
+        onChange={e => onChange(e.target.value)}
+        step="1"
+        className="w-full bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+      />
+    </div>
+  );
+};
+
 const TYPE_LABELS = {
   wall:    'Wall',
   column:  'Column',
@@ -55,6 +76,7 @@ const EditPanel = ({
   onSendToRevit,
 }) => {
   const [fields, setFields] = useState({});
+  const [gridOffset, setGridOffset] = useState(null);
 
   // Reset local form state whenever a different element is selected
   useEffect(() => {
@@ -64,10 +86,15 @@ const EditPanel = ({
       initial[key] = element[key] ?? '';
     });
     setFields(initial);
+    setGridOffset(element.grid_offset ? { ...element.grid_offset } : null);
   }, [element, elementType, elementIndex]);
 
   const handleChange = (key, value) => {
     setFields(prev => ({ ...prev, [key]: value }));
+  };
+
+  const handleOffsetChange = (key, value) => {
+    setGridOffset(prev => ({ ...prev, [key]: value }));
   };
 
   const handleApply = () => {
@@ -83,6 +110,18 @@ const EditPanel = ({
         if (raw !== undefined && raw !== '') changes[key] = raw;
       }
     });
+    if (gridOffset) {
+      const xOff = parseFloat(gridOffset.x_offset_mm);
+      const yOff = parseFloat(gridOffset.y_offset_mm);
+      if (!isNaN(xOff) && !isNaN(yOff)) {
+        changes.grid_offset = {
+          x_line:      gridOffset.x_line,
+          x_offset_mm: xOff,
+          y_line:      gridOffset.y_line,
+          y_offset_mm: yOff,
+        };
+      }
+    }
     onApply(changes);
   };
 
@@ -194,6 +233,29 @@ const EditPanel = ({
           </div>
         ))}
       </div>
+
+      {/* Grid-relative position — shown for off-grid columns flagged for
+          review. Reviewer types signed offsets (mm) from the auto-picked
+          nearest V/H grid lines; backend converts back to absolute mm. */}
+      {gridOffset && (
+        <div className="mx-4 mb-3 p-3 bg-red-950/30 border border-red-800/40 rounded-lg space-y-3">
+          <div className="text-[10px] font-semibold text-red-300 uppercase tracking-widest">
+            Position vs. grid
+          </div>
+          <OffsetInput
+            axis="V"
+            lineName={gridOffset.x_line}
+            value={gridOffset.x_offset_mm}
+            onChange={v => handleOffsetChange('x_offset_mm', v)}
+          />
+          <OffsetInput
+            axis="H"
+            lineName={gridOffset.y_line}
+            value={gridOffset.y_offset_mm}
+            onChange={v => handleOffsetChange('y_offset_mm', v)}
+          />
+        </div>
+      )}
 
       {/* Action buttons */}
       <div className="px-4 pb-4 space-y-2 border-t border-slate-800 pt-3">

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { FLAG_REVIEW_REQUIRED, hasFlag } from '../constants/flags';
 
 /**
  * useModelSession — consolidates the job / model / human-in-the-loop /
@@ -88,6 +89,12 @@ export function useModelSession() {
     });
     return items.sort((a, b) => a.confidence - b.confidence);
   }, [recipe]);
+
+  // Columns the on/off-grid policy flagged for human review.
+  const flaggedColumnCount = useMemo(
+    () => (recipe?.columns || []).filter(c => hasFlag(c, FLAG_REVIEW_REQUIRED)).length,
+    [recipe],
+  );
 
   // ── Actions ───────────────────────────────────────────────────────────────
 
@@ -196,7 +203,9 @@ export function useModelSession() {
           clearInterval(rebuildPollRef.current);
           rebuildPollRef.current = null;
           setIsRebuilding(false);
-          if (st.result?.files?.rvt) setRvtUrl(`/api/download/rvt/${jobId}`);
+          // Cache-bust: same /api/download/rvt/{id} URL would otherwise
+          // serve the cached pre-rebuild file from the browser.
+          if (st.result?.files?.rvt) setRvtUrl(`/api/download/rvt/${jobId}?t=${Date.now()}`);
           if (st.result?.rvt_status) {
             setModelStats(prev => ({ ...(prev || {}), rvt_status: st.result.rvt_status }));
           }
@@ -258,7 +267,7 @@ export function useModelSession() {
 
     // Human-in-the-loop
     recipe, selectedElement, isPatching, isRebuilding, elementDefaults,
-    lowConfidenceItems,
+    lowConfidenceItems, flaggedColumnCount,
 
     // Confidence gate
     revitGate,

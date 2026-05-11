@@ -218,6 +218,28 @@ const Layout = () => {
             </div>
           )}
 
+          {/* Hidden while EditPanel is open — both anchor top-right/center
+              and would otherwise overlap on narrow viewports. */}
+          {s.modelReady && s.flaggedColumnCount > 0 && !s.selectedElement && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10">
+              <div className="flex items-center gap-3 bg-red-950/80 backdrop-blur-sm border border-red-700/60 rounded-xl px-4 py-2 shadow-lg">
+                <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse" />
+                <span className="text-xs text-red-100">
+                  <span className="font-semibold">{s.flaggedColumnCount}</span>{' '}
+                  off-grid column{s.flaggedColumnCount > 1 ? 's' : ''} need review —
+                  click each red column to set dimensions
+                </span>
+                <button
+                  onClick={s.requestRebuild}
+                  disabled={s.isRebuilding}
+                  className="ml-1 bg-red-600 hover:bg-red-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-semibold px-3 py-1 rounded-md transition"
+                >
+                  {s.isRebuilding ? '⟳ Sending…' : 'Send to Revit'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Controls hint */}
           <div className="absolute bottom-3 left-3 z-10">
             <div className="bg-slate-900/70 backdrop-blur-sm border border-slate-800 text-slate-400 rounded-lg px-3 py-2 text-[10px] space-y-0.5">

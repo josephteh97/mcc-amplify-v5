@@ -97,6 +97,23 @@ def _nearest(v: float, candidates: List[float]) -> float:
     return float(min(candidates, key=lambda c: abs(c - v)))
 
 
+def _nearest_index(v: float, candidates: List[float]) -> int:
+    """Return the index of the element of *candidates* closest to *v*."""
+    return min(range(len(candidates)), key=lambda i: abs(candidates[i] - v))
+
+
+def _x_label(idx: int, labels: List[str]) -> str:
+    """V-line label by index — numeric ("1", "2", …) when the labels list
+    is missing or short."""
+    return labels[idx] if idx < len(labels) else str(idx + 1)
+
+
+def _y_label(idx: int, labels: List[str]) -> str:
+    """H-line label by index — alphabetic ("A", "B", …) when the labels
+    list is missing or short."""
+    return labels[idx] if idx < len(labels) else chr(65 + idx)
+
+
 def _point_in_polygon(x: float, y: float, polygon: List[Dict]) -> bool:
     """Ray-casting PIP. *polygon* is [{"x": mm, "y": mm}, ...]."""
     n = len(polygon)
@@ -419,26 +436,29 @@ class GeometryGenerator:
                 "Check that dimension annotations exist between grid lines."
             )
 
-        # Vertical grid lines — run full height (Y direction)
+        # Vertical grid lines — run full height (Y direction).
+        # `axis: "V"` is an explicit hint for downstream consumers (e.g.
+        # `_apply_grid_offset` in the PATCH handler) so they don't have to
+        # geometrically infer V vs H from start/end coords.
         for i, _ in enumerate(x_lines):
             x_mm  = sum(x_sp[:i])
-            label = x_labels[i] if i < len(x_labels) else str(i + 1)
             grids.append({
-                "name":  label,
+                "name":  _x_label(i, x_labels),
+                "axis":  "V",
                 "start": {"x": x_mm, "y": -10000,        "z": 0.0},
                 "end":   {"x": x_mm, "y": total_y_mm + 10000, "z": 0.0},
             })
 
-        # Horizontal grid lines — run full width (X direction)
+        # Horizontal grid lines — run full width (X direction).
         # y_lines_px[0] is the topmost line in the image (smallest pixel Y).
-        # Image Y increases downward; Revit Y increases upward.  The topmost
-        # architectural line must therefore receive the LARGEST Revit Y, so the
-        # accumulation order is always flipped regardless of page rotation.
+        # Image Y increases downward; Revit Y increases upward — the topmost
+        # architectural line must therefore receive the LARGEST Revit Y, so
+        # the accumulation order is always flipped regardless of page rotation.
         for i, _ in enumerate(y_lines):
             y_mm = total_y_mm - sum(y_sp[:i])
-            label = y_labels[i] if i < len(y_labels) else chr(65 + i)
             grids.append({
-                "name":  label,
+                "name":  _y_label(i, y_labels),
+                "axis":  "H",
                 "start": {"x": -10000,     "y": y_mm, "z": 0.0},
                 "end":   {"x": total_x_mm, "y": y_mm, "z": 0.0},
             })
@@ -802,6 +822,19 @@ class GeometryGenerator:
             }
             if is_off_grid:
                 entry.setdefault("flags", []).append(FLAG_REVIEW_REQUIRED)
+                # Payload the EditPanel reads so the reviewer can dimension
+                # the column's position by typing signed offsets from the
+                # nearest V/H grid line, rather than guessing absolute mm.
+                x_idx = _nearest_index(cx_mm, x_grid_mm)
+                y_idx = _nearest_index(cy_mm, y_grid_mm)
+                x_labels = grid_info.get("x_labels") or []
+                y_labels = grid_info.get("y_labels") or []
+                entry["grid_offset"] = {
+                    "x_line":      _x_label(x_idx, x_labels),
+                    "x_offset_mm": round(cx_mm - x_grid_mm[x_idx], 1),
+                    "y_line":      _y_label(y_idx, y_labels),
+                    "y_offset_mm": round(cy_mm - y_grid_mm[y_idx], 1),
+                }
             column_params.append(entry)
 
         return column_params

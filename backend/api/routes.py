@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from api.websocket import manager as ws_manager
 from services.core.orchestrator import PipelineOrchestrator
+from services.geometry_generator import FLAG_REVIEW_REQUIRED
 from services.corrections_logger import CorrectionsLogger
 from services.job_store import JobStore
 from services.revit_client import RevitClient
@@ -198,7 +199,15 @@ async def download_rvt(job_id: str):
     rvt_path = job.get("result", {}).get("files", {}).get("rvt")
     if not rvt_path or not Path(rvt_path).exists():
         raise HTTPException(404, "RVT file not available — Revit server may have been unreachable")
-    return FileResponse(rvt_path, media_type="application/octet-stream", filename=Path(rvt_path).name)
+    # no-store: each rebuild bumps the on-disk filename to _v{N}.rvt, but
+    # the download URL stays /api/download/rvt/{job_id}; tell the browser
+    # not to cache the response body or rebuilt RVTs may serve stale.
+    return FileResponse(
+        rvt_path,
+        media_type="application/octet-stream",
+        filename=Path(rvt_path).name,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/download/gltf/{job_id}")
@@ -277,7 +286,7 @@ _BLOCKED_FIELDS        = {"id", "level", "top_level", "host_wall_id",
 # FIELD_DEFS. Changing this list is a breaking change for the edit UI.
 _PATCH_FIELD_SCHEMA: dict[str, set[str]] = {
     "walls":    {"thickness", "height", "material", "is_structural"},
-    "columns":  {"width", "depth", "height", "shape", "material"},
+    "columns":  {"width", "depth", "height", "shape", "material", "grid_offset"},
     "doors":    {"width", "height", "type_name"},
     "windows":  {"width", "height", "type_name"},
     "floors":   {"thickness"},
@@ -302,6 +311,35 @@ class RecipePatch(BaseModel):
     element_index: int   # 0-based index into the element array
     changes:       dict  # fields to update, e.g. {"thickness": 300}
     delete:        bool = False
+
+
+def _apply_grid_offset(elem: dict, grids: list[dict]) -> None:
+    """Translate an off-grid column's `grid_offset` payload into an
+    absolute `location` / `Parameters.Location`. Filters grids by their
+    `axis` flag ("V" / "H") set by `_build_grid_commands` — robust to any
+    future non-axis-aligned grid types. Sign convention: +x_offset = East
+    (Revit +X), +y_offset = North (Revit +Y, project-north up).
+    Silently no-ops if either named line isn't in the recipe.
+    """
+    go = elem.get("grid_offset") or {}
+    x_name, y_name = go.get("x_line"), go.get("y_line")
+    if not (x_name and y_name):
+        return
+    x_line_mm = y_line_mm = None
+    for g in grids:
+        if g.get("axis") == "V" and g.get("name") == x_name:
+            x_line_mm = float(g["start"]["x"])
+        if g.get("axis") == "H" and g.get("name") == y_name:
+            y_line_mm = float(g["start"]["y"])
+        if x_line_mm is not None and y_line_mm is not None:
+            break
+    if x_line_mm is None or y_line_mm is None:
+        return
+    new_x = x_line_mm + float(go.get("x_offset_mm", 0.0))
+    new_y = y_line_mm + float(go.get("y_offset_mm", 0.0))
+    z = (elem.get("location") or {}).get("z", 0.0)
+    elem["location"] = {"x": new_x, "y": new_y, "z": z}
+    elem.setdefault("Parameters", {})["Location"] = {"X": new_x, "Y": new_y, "Z": z}
 
 
 @router.patch("/model/{job_id}/recipe")
@@ -351,8 +389,21 @@ async def patch_recipe(job_id: str, patch: RecipePatch):
     if patch.delete:
         elems.pop(patch.element_index)
     else:
+        elem = elems[patch.element_index]
         for k, v in patch.changes.items():
-            elems[patch.element_index][k] = v
+            elem[k] = v
+        # A user-initiated PATCH on a flagged column means a human has
+        # reviewed it — clear the flag so the rebuilt glTF renders the
+        # column grey and the frontend banner count decrements.
+        if patch.element_type == "columns" and elem.get("flags"):
+            elem["flags"] = [f for f in elem["flags"] if f != FLAG_REVIEW_REQUIRED]
+            if not elem["flags"]:
+                del elem["flags"]
+        # Off-grid position edits — derive absolute Location from the
+        # signed offset off the named V/H grid line, since `location`
+        # itself is in _BLOCKED_FIELDS (the user can't PATCH it directly).
+        if patch.element_type == "columns" and "grid_offset" in patch.changes:
+            _apply_grid_offset(elem, recipe.get("grids", []))
 
     recipe[patch.element_type] = elems
     with open(tx, "w") as f:
@@ -413,7 +464,7 @@ async def _run_rebuild_task(job_id: str):
             "progress": 100,
             "message":  "Revit rebuild complete",
         })
-        job_store.setdefault_nested(job_id, "result", "files", {"rvt": rvt_path})
+        job_store.set_nested_value(job_id, "result", "files", "rvt", rvt_path)
         await ws_manager.send_progress(job_id, {
             "type":     "completed",
             "job_id":   job_id,
@@ -477,7 +528,7 @@ async def _run_agent_build_task(job_id: str, transaction_path: str):
                 "progress": 100,
                 "message":  f"Agent built {result['placed_count']} elements in {result['turns']} turns.",
             })
-            job_store.setdefault_nested(job_id, "result", "files", {"rvt": result["rvt_path"]})
+            job_store.set_nested_value(job_id, "result", "files", "rvt", result["rvt_path"])
             await ws_manager.send_progress(job_id, {
                 "type":     "completed",
                 "job_id":   job_id,
