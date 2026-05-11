@@ -712,16 +712,12 @@ class GeometryGenerator:
                 cx_mm, cy_mm = self._snap_to_nearest_grid(cx_mm, cy_mm, grid_info)
                 is_off_grid = False
 
-            # Off-grid + no annotation match = almost certainly a YOLO false
-            # positive (no real PDF text label vouches for the column).
-            # Strictly drop — humans can't review what isn't there.
-            col_id = col.get("id")
-            if is_off_grid and not col.get("type_mark"):
-                logger.info(
-                    f"Column {col_id}: off-grid AND no annotation match "
-                    f"→ dropped (silent YOLO false positive)"
-                )
-                continue
+            # NB: off-grid YOLO columns are not dropped here even when
+            # `type_mark` is missing — the orchestrator's v5 stamp pass
+            # runs the cross-page mapper, which may attach an
+            # enlarged-quadrant label. The final "flagged + no label
+            # anywhere → drop" decision is enforced in orchestrator
+            # _v5_stamp_columns alongside the v5-type-mark filter.
 
             # Prefer annotation-extractor key ("column_shape") over LLM key ("shape") so
             # precise PDF text reads aren't overridden by vaguer visual classification.

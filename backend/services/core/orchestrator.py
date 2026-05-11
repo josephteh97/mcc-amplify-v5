@@ -32,7 +32,7 @@ from typing import Callable, Optional
 from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
-from backend.services.geometry_generator import format_column_symbol
+from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED, format_column_symbol
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.cross_page_mapper import (
@@ -1175,7 +1175,15 @@ class PipelineOrchestrator:
         # prefix is either a YOLO false positive on -00 (logo, dimension
         # bubble, schedule cell) or a v4-column_annotator mis-attribution
         # — neither describes a real Revit column.
-        kept = [c for c in cols if _has_v5_type_mark(c)]
+        #
+        # Exception: an off-grid column survives without a v5 stamp if any
+        # annotation (v4 or v5) attached a `type_mark` — a real PDF label
+        # vouches for it. No label anywhere → YOLO false positive, dropped.
+        kept = [
+            c for c in cols
+            if _has_v5_type_mark(c)
+            or (FLAG_REVIEW_REQUIRED in (c.get("flags") or []) and c.get("type_mark"))
+        ]
         dropped = len(cols) - len(kept)
         if dropped:
             logger.info(
@@ -1332,7 +1340,10 @@ class PipelineOrchestrator:
             h  = abs(y2 - y1)
 
             base = {
-                "id":         len(output.get(el_type + "s", [])),
+                # Preserve YOLO's per-detection id so BIMTranslatorEnricher
+                # can match recipe columns to detections after geometry_gen
+                # drops some rows.
+                "id":         det.get("id"),
                 "confidence": det.get("confidence", 0.0),
                 "center":     [cx, cy],
                 "bbox":       bbox,

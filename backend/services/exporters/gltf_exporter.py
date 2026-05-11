@@ -48,16 +48,16 @@ class GltfExporter:
                 m.visual.face_colors = [200, 200, 200, 255]
                 scene.add_geometry(m, geom_name=f"wall_{idx}")
 
+        n_review = 0
         for idx, col in enumerate(geometry_data.get("columns", [])):
             m = self._column_mesh(col, level_elev)
             if m is not None:
                 # Flagged columns render red so the human inspector can
                 # spot-check them in the viewer.
-                m.visual.face_colors = (
-                    _COLUMN_REVIEW_RGBA
-                    if FLAG_REVIEW_REQUIRED in (col.get("flags") or [])
-                    else _COLUMN_OK_RGBA
-                )
+                is_review = FLAG_REVIEW_REQUIRED in (col.get("flags") or [])
+                if is_review:
+                    n_review += 1
+                m.visual.face_colors = _COLUMN_REVIEW_RGBA if is_review else _COLUMN_OK_RGBA
                 scene.add_geometry(m, geom_name=f"column_{idx}")
 
         for idx, door in enumerate(geometry_data.get("doors", [])):
@@ -116,6 +116,7 @@ class GltfExporter:
         logger.info(
             f"glTF export complete — "
             f"columns:{len(geometry_data.get('columns', []))} "
+            f"(flagged-for-review:{n_review}) "
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
             f"slabs:{len(geometry_data.get('slabs', []))} "
