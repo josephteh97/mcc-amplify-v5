@@ -35,6 +35,7 @@ from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED, format_column_symbol
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
+from backend.services.construction_joint_detector import detect_construction_joints
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
     StampedColumn,
@@ -1114,6 +1115,21 @@ class PipelineOrchestrator:
         yolo = self.column_agent.model
         enlarged_results = await asyncio.gather(*[
             extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
+        ])
+
+        # Construction-joint detection rides on the same enlarged renders +
+        # vector data already extracted above — no second render pass. Output
+        # is an orchestrator-scoped artifact; downstream consumers (column-pair
+        # policy) will read it from the job checkpoint.
+        joints_00 = await detect_construction_joints(enlarged_results, overall_grid_info)
+        self._save_job_checkpoint(job_id, "joints_00.json", [
+            {
+                "label_text":   j.label_text,
+                "polyline_mm":  j.polyline_mm,
+                "total_mm":     j.total_mm,
+                "source_pages": j.source_pages,
+            }
+            for j in joints_00
         ])
 
         stamped, review = map_enlarged_to_canonical(

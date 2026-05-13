@@ -286,7 +286,7 @@ _BLOCKED_FIELDS        = {"id", "level", "top_level", "host_wall_id",
 # FIELD_DEFS. Changing this list is a breaking change for the edit UI.
 _PATCH_FIELD_SCHEMA: dict[str, set[str]] = {
     "walls":    {"thickness", "height", "material", "is_structural"},
-    "columns":  {"width", "depth", "height", "shape", "material", "grid_offset"},
+    "columns":  {"width", "depth", "height", "shape", "material", "grid_offset", "pair_split"},
     "doors":    {"width", "height", "type_name"},
     "windows":  {"width", "height", "type_name"},
     "floors":   {"thickness"},
@@ -313,6 +313,52 @@ class RecipePatch(BaseModel):
     delete:        bool = False
 
 
+def _find_grid_line_mm(grids: list[dict], axis: str, name: str) -> float | None:
+    """Look up the mm position of the named V- or H-line in `recipe["grids"]`.
+    Returns None when the line isn't present. Used by both grid_offset and
+    pair_split apply helpers."""
+    coord = "x" if axis == "V" else "y"
+    for g in grids:
+        if g.get("axis") == axis and g.get("name") == name:
+            return float(g["start"][coord])
+    return None
+
+
+def _apply_pair_split(elem: dict, grids: list[dict]) -> None:
+    """Recompute the column's Location from its `pair_split` payload.
+
+    A full pair straddles a single grid line; each column's offset from
+    that line is `(gap_mm/2 + width/2)` along the pair axis, sign decided
+    by the column's `side` ("neg" = west/south, "pos" = east/north). The
+    perpendicular coord stays at the value geometry_generator initially
+    placed on the shared H/V line — the gap edit only moves the columns
+    along the pair axis.
+    """
+    ps = elem.get("pair_split") or {}
+    axis  = ps.get("axis")
+    side  = ps.get("side")
+    label = ps.get("shared_line")
+    gap   = float(ps.get("gap_mm", 0.0))
+    width = float(elem.get("width") or 0.0)
+    if not (axis and side and label) or width <= 0:
+        return
+
+    line_mm = _find_grid_line_mm(grids, "V" if axis == "x" else "H", label)
+    if line_mm is None:
+        return
+
+    sign = -1.0 if side == "neg" else 1.0
+    offset = gap / 2.0 + width / 2.0
+    loc = elem.get("location") or {}
+    z = loc.get("z", 0.0)
+    if axis == "x":
+        new_x, new_y = line_mm + sign * offset, loc.get("y", 0.0)
+    else:
+        new_x, new_y = loc.get("x", 0.0), line_mm + sign * offset
+    elem["location"] = {"x": new_x, "y": new_y, "z": z}
+    elem.setdefault("Parameters", {})["Location"] = {"X": new_x, "Y": new_y, "Z": z}
+
+
 def _apply_grid_offset(elem: dict, grids: list[dict]) -> None:
     """Translate an off-grid column's `grid_offset` payload into an
     absolute `location` / `Parameters.Location`. Filters grids by their
@@ -325,14 +371,8 @@ def _apply_grid_offset(elem: dict, grids: list[dict]) -> None:
     x_name, y_name = go.get("x_line"), go.get("y_line")
     if not (x_name and y_name):
         return
-    x_line_mm = y_line_mm = None
-    for g in grids:
-        if g.get("axis") == "V" and g.get("name") == x_name:
-            x_line_mm = float(g["start"]["x"])
-        if g.get("axis") == "H" and g.get("name") == y_name:
-            y_line_mm = float(g["start"]["y"])
-        if x_line_mm is not None and y_line_mm is not None:
-            break
+    x_line_mm = _find_grid_line_mm(grids, "V", x_name)
+    y_line_mm = _find_grid_line_mm(grids, "H", y_name)
     if x_line_mm is None or y_line_mm is None:
         return
     new_x = x_line_mm + float(go.get("x_offset_mm", 0.0))
@@ -404,6 +444,8 @@ async def patch_recipe(job_id: str, patch: RecipePatch):
         # itself is in _BLOCKED_FIELDS (the user can't PATCH it directly).
         if patch.element_type == "columns" and "grid_offset" in patch.changes:
             _apply_grid_offset(elem, recipe.get("grids", []))
+        if patch.element_type == "columns" and "pair_split" in patch.changes:
+            _apply_pair_split(elem, recipe.get("grids", []))
 
     recipe[patch.element_type] = elems
     with open(tx, "w") as f:

@@ -50,6 +50,23 @@ def _is_beam_label(txt: str) -> bool:
     return bool(m and _BEAM_MARK_PREFIX.match(m.group(1)))
 
 
+def _resolve_dims(txt: str, mark: str, schedule: dict) -> tuple[float, float, bool] | None:
+    """Return `(width_mm, depth_mm, is_circular)` parsed from *txt* (inline
+    `W×D` or `Ø`-prefixed diameter) or, failing that, looked up by *mark*
+    in the global schedule. None when no dim source resolves.
+    """
+    rect_m = _RE_RECT.search(txt)
+    if rect_m:
+        return float(rect_m.group(1)), float(rect_m.group(2)), False
+    circ_m = _RE_CIRC.search(txt)
+    if circ_m:
+        diam = float(circ_m.group(1) or circ_m.group(2))
+        return diam, diam, True
+    if mark in schedule:
+        return schedule[mark]
+    return None
+
+
 def _scan_schedule_texts(texts, schedule: dict) -> None:
     """Parse type-mark + dimension pairs from *texts* into *schedule* dict."""
     for txt in texts:
@@ -306,6 +323,67 @@ def annotate_columns(
         f"(total {total})"
     )
 
+    # ── Pair detection pass ───────────────────────────────────────────────
+    # When a YOLO bbox encloses *two* distinct column type-marks the
+    # consultant has drawn two abutting columns on the same grid line; the
+    # YOLO model treats them as one blob. We tag the bbox with
+    # `pair_annotations` so geometry_generator can split it into two
+    # recipe entries straddling the shared grid line.
+    n_pairs = _attach_pair_annotations(columns, text_px, schedule)
+    if n_pairs:
+        logger.info(f"Column pair detection: {n_pairs} bbox(es) tagged as full pair")
+
     result = dict(detections)
     result["columns"] = columns
     return result
+
+
+def _attach_pair_annotations(columns: list, text_px: list, schedule: dict) -> int:
+    """For each column bbox find every (mark, x, y, w, d, is_circ) text whose
+    centre is strictly inside the bbox, deduped by mark. If >=2 distinct
+    marks survive, sort them along the bbox's long axis and attach
+    `pair_annotations` (two entries) + `pair_axis` ("x" or "y") to the
+    column. Returns the count of paired bboxes."""
+    n_pairs = 0
+    for col in columns:
+        bbox = col.get("bbox") or []
+        if len(bbox) < 4:
+            continue
+        bx0, by0, bx1, by1 = bbox[0], bbox[1], bbox[2], bbox[3]
+
+        inside: dict[str, tuple[float, float, float, float, bool]] = {}
+        for tx, ty, txt in text_px:
+            if not (bx0 <= tx <= bx1 and by0 <= ty <= by1):
+                continue
+            mark_m = _RE_MARK.search(txt)
+            if not mark_m:
+                continue
+            mark = mark_m.group(1)
+            if _BEAM_MARK_PREFIX.match(mark) or mark in inside:
+                continue
+            dims = _resolve_dims(txt, mark, schedule)
+            if dims is None:
+                continue
+            w, d, is_circ = dims
+            inside[mark] = (tx, ty, w, d, is_circ)
+
+        if len(inside) < 2:
+            continue
+
+        long_axis_is_x = (bx1 - bx0) >= (by1 - by0)
+        sorted_marks = sorted(
+            inside.items(),
+            key=lambda kv: kv[1][0] if long_axis_is_x else kv[1][1],
+        )[:2]
+        col["pair_axis"] = "x" if long_axis_is_x else "y"
+        col["pair_annotations"] = [
+            {
+                "type_mark":   mark,
+                "width_mm":    payload[2],
+                "depth_mm":    payload[3],
+                "is_circular": payload[4],
+            }
+            for mark, payload in sorted_marks
+        ]
+        n_pairs += 1
+    return n_pairs

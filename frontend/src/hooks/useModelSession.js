@@ -103,6 +103,7 @@ export function useModelSession() {
           id:          c.id,
           type_mark:   c.type_mark,
           grid_offset: c.grid_offset,
+          pair_split:  c.pair_split,
         });
       }
       return acc;

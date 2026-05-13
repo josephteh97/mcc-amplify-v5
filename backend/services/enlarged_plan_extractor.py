@@ -125,6 +125,11 @@ class EnlargedExtractionResult:
     # upstream at the `types` filter — every pair feeding this list
     # already came from a slanted type-mark.
     slanted_anchors_mm: list[tuple[float, float]] = field(default_factory=list)
+    # Render + raw vector data shared with downstream cross-page services
+    # (construction_joint_detector). Keeping them on the result avoids a
+    # second PyMuPDF render pass — at 300 DPI an enlarged plan is ~600 MB.
+    rendered_image:     "np.ndarray | None" = None
+    vector_data:        dict | None = None
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -343,6 +348,7 @@ async def extract_enlarged(
             columns=[], grid_info=grid_info,
             affine_residual_px=float("inf"),
             rejected=msg, pdf_name=pdf_path.name,
+            rendered_image=image_data.get("image"), vector_data=vector_data,
         )
 
     residual = _affine_residual_px(grid_info)
@@ -353,6 +359,7 @@ async def extract_enlarged(
             columns=[], grid_info=grid_info,
             affine_residual_px=residual,
             rejected=msg, pdf_name=pdf_path.name,
+            rendered_image=image_data.get("image"), vector_data=vector_data,
         )
 
     # ── YOLO column detect ──────────────────────────────────────────────────
@@ -642,4 +649,5 @@ async def extract_enlarged(
         affine_residual_px=residual, rejected=None,
         pdf_name=pdf_path.name,
         slanted_anchors_mm=slanted_anchors_mm,
+        rendered_image=image_data.get("image"), vector_data=vector_data,
     )

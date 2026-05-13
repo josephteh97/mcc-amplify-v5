@@ -77,6 +77,7 @@ const EditPanel = ({
 }) => {
   const [fields, setFields] = useState({});
   const [gridOffset, setGridOffset] = useState(null);
+  const [pairSplit, setPairSplit] = useState(null);
 
   // Reset local form state whenever a different element is selected
   useEffect(() => {
@@ -87,6 +88,7 @@ const EditPanel = ({
     });
     setFields(initial);
     setGridOffset(element.grid_offset ? { ...element.grid_offset } : null);
+    setPairSplit(element.pair_split ? { ...element.pair_split } : null);
   }, [element, elementType, elementIndex]);
 
   const handleChange = (key, value) => {
@@ -95,6 +97,10 @@ const EditPanel = ({
 
   const handleOffsetChange = (key, value) => {
     setGridOffset(prev => ({ ...prev, [key]: value }));
+  };
+
+  const handlePairGapChange = (value) => {
+    setPairSplit(prev => ({ ...prev, gap_mm: value }));
   };
 
   const handleApply = () => {
@@ -120,6 +126,12 @@ const EditPanel = ({
           y_line:      gridOffset.y_line,
           y_offset_mm: yOff,
         };
+      }
+    }
+    if (pairSplit) {
+      const gap = parseFloat(pairSplit.gap_mm);
+      if (!isNaN(gap) && gap >= 0) {
+        changes.pair_split = { ...pairSplit, gap_mm: gap };
       }
     }
     onApply(changes);
@@ -254,6 +266,31 @@ const EditPanel = ({
             value={gridOffset.y_offset_mm}
             onChange={v => handleOffsetChange('y_offset_mm', v)}
           />
+        </div>
+      )}
+
+      {/* Pair-split gap — full pair on a shared V/H grid line. The user
+          types the total gap (mm); backend splits it equally on each
+          side of the line and rewrites Location on PATCH. */}
+      {pairSplit && (
+        <div className="mx-4 mb-3 p-3 bg-red-950/30 border border-red-800/40 rounded-lg space-y-2">
+          <div className="text-[10px] font-semibold text-red-300 uppercase tracking-widest">
+            Column pair · shared {pairSplit.axis === 'x' ? 'V-line' : 'H-line'}{' '}
+            <span className="font-mono">{pairSplit.shared_line ?? '?'}</span>
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-1">
+              Gap (mm) — split equally across the grid line
+            </label>
+            <input
+              type="number"
+              value={pairSplit.gap_mm ?? ''}
+              onChange={e => handlePairGapChange(e.target.value)}
+              step="1"
+              min="0"
+              className="w-full bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
         </div>
       )}
 

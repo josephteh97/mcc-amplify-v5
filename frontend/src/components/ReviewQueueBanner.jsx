@@ -7,6 +7,12 @@ import { useState } from 'react';
 
 const Row = ({ col, onFocus }) => {
   const go = col.grid_offset;
+  const ps = col.pair_split;
+  const hint = ps
+    ? `pair · ${ps.axis === 'x' ? 'V' : 'H'}${ps.shared_line ?? '?'}`
+    : go
+      ? `near V${go.x_line} · H-${go.y_line}`
+      : null;
   return (
     <li>
       <button
@@ -21,9 +27,9 @@ const Row = ({ col, onFocus }) => {
             {col.type_mark}
           </span>
         )}
-        {go && (
+        {hint && (
           <span className="ml-auto text-red-300/70 font-mono">
-            near V{go.x_line} · H-{go.y_line}
+            {hint}
           </span>
         )}
       </button>
