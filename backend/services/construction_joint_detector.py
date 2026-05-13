@@ -26,11 +26,26 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 from loguru import logger
+
+# pytesseract gates OCR fallback. Import is best-effort so the module still
+# loads on systems without tesseract installed — the fallback just no-ops.
+try:
+    import pytesseract
+    _PYTESSERACT_OK: bool = True
+except ImportError:
+    pytesseract = None  # type: ignore[assignment]
+    _PYTESSERACT_OK = False
+
+# Sparse-text page-segmentation mode (no full-page layout analysis) + English
+# only (skips OSD / multi-language fallback). On a 14k×10k raster this is
+# ~3-5× faster than the default invocation for the same recall on joint labels.
+_OCR_CONFIG: str = "--psm 11 -l eng"
 
 from backend.services.cross_page_mapper import compute_page_offset
 from backend.services.enlarged_plan_extractor import EnlargedExtractionResult
@@ -152,6 +167,99 @@ def _find_joint_labels(
                 r_pt * pdf_to_imgpx_x, b_pt * pdf_to_imgpx_y,
             ),
         })
+    if not out:
+        # Diagnostic — when the vector-text path matches nothing, dump
+        # near-miss samples at DEBUG for triage. No WARNING here: the OCR
+        # fallback may still rescue the page; the caller logs WARNING only
+        # if BOTH paths return zero.
+        keywords = ("joint", "construction", "expansion", "contraction",
+                    "demarcation", " jt", "jt.")
+        line_hits = [
+            l for l in (" ".join(s["text"] for s in line["spans"])
+                        for line in lines)
+            if any(k in l.lower() for k in keywords)
+        ]
+        span_hits = [
+            (s.get("text") or "").strip() for s in spans
+            if any(k in (s.get("text") or "").lower() for k in keywords)
+        ]
+        logger.debug(
+            f"_find_joint_labels (vector): 0 matches "
+            f"(spans={len(spans)}, lines={len(lines)}, "
+            f"line-keyword-hits={len(line_hits)}, "
+            f"per-span-keyword-hits={len(span_hits)}); "
+            f"line-samples={line_hits[:10]}; span-samples={span_hits[:20]}"
+        )
+    return out
+
+
+def _find_joint_labels_ocr(
+    image:          np.ndarray,
+    pdf_to_imgpx_x: float,
+    pdf_to_imgpx_y: float,
+) -> list[dict]:
+    """OCR-based fallback for joint label detection. Real consultant drawings
+    embed the joint text inside PDF Form XObjects, so PyMuPDF's `get_text()`
+    returns nothing for them. Tesseract on the rendered raster recovers the
+    labels at the cost of one image pass per page.
+
+    Returns the same label-dict shape as `_find_joint_labels`: each entry has
+    `text`, `bbox_pt` (PDF points), `bbox_px` (image pixels).
+    """
+    if not _PYTESSERACT_OK:
+        logger.warning(
+            "_find_joint_labels_ocr: pytesseract not installed — install "
+            "the python wrapper (pip install pytesseract) and the tesseract "
+            "binary (apt install tesseract-ocr / brew install tesseract / "
+            "equivalent) to enable joint-label OCR fallback"
+        )
+        return []
+    gray = (cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3
+            else image.astype(np.uint8))
+    data = pytesseract.image_to_data(
+        gray, config=_OCR_CONFIG, output_type=pytesseract.Output.DICT,
+    )
+
+    # Group OCR words by (block, paragraph, line) so multi-word labels like
+    # "EXPANSION JOINT" reassemble; tesseract's own line clustering handles
+    # the small y-offsets and font kerning that defeat the vector-text
+    # y-band approach.
+    lines_by_key: dict[tuple[int, int, int], list[dict]] = defaultdict(list)
+    for i, txt in enumerate(data["text"]):
+        if not txt.strip():
+            continue
+        k = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        lines_by_key[k].append({
+            "text":   txt,
+            "left":   int(data["left"][i]),
+            "top":    int(data["top"][i]),
+            "right":  int(data["left"][i]) + int(data["width"][i]),
+            "bottom": int(data["top"][i])  + int(data["height"][i]),
+        })
+
+    out: list[dict] = []
+    for words in lines_by_key.values():
+        joined = " ".join(w["text"] for w in words)
+        m = JOINT_NAME_RE.search(joined)
+        if not m:
+            continue
+        # Use the line's full bbox in pixels; convert to PDF points via the
+        # inverse of the render scale used by the caller.
+        l_px = min(w["left"]   for w in words)
+        t_px = min(w["top"]    for w in words)
+        r_px = max(w["right"]  for w in words)
+        b_px = max(w["bottom"] for w in words)
+        out.append({
+            "text":    m.group(0),
+            "bbox_pt": (
+                l_px / pdf_to_imgpx_x, t_px / pdf_to_imgpx_y,
+                r_px / pdf_to_imgpx_x, b_px / pdf_to_imgpx_y,
+            ),
+            "bbox_px": (float(l_px), float(t_px), float(r_px), float(b_px)),
+        })
+    logger.info(
+        f"_find_joint_labels_ocr: {len(out)} label(s) via tesseract"
+    )
     return out
 
 
@@ -630,6 +738,15 @@ def _detect_sync(
     sources: list[dict] = []
     for name, page in pages.items():
         labels = _find_joint_labels(page.vector_data, page.sx, page.sy)
+        source = "vector"
+        if not labels:
+            labels = _find_joint_labels_ocr(page.image, page.sx, page.sy)
+            source = "ocr"
+        if not labels:
+            logger.warning(
+                f"  {name}: no joint labels via vector text OR OCR — "
+                f"page contributes no joints"
+            )
         for label in labels:
             tip = _trace_arrow_tip_for_label(page.image, label, page.sx, page.sy)
             if tip is None:
@@ -643,7 +760,7 @@ def _detect_sync(
                 "src_polyline": polyline,
             })
         logger.debug(
-            f"  {name}: {len(labels)} joint label(s) found via vector text"
+            f"  {name}: {len(labels)} joint label(s) via {source}"
         )
 
     # ── Cross-page extension at each polyline endpoint ────────────────────

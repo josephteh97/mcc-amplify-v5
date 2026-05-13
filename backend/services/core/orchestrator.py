@@ -34,10 +34,18 @@ from typing import Callable, Optional
 from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
-from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED, format_column_symbol
+from backend.services.geometry_generator import (
+    FLAG_REVIEW_REQUIRED,
+    RECT_COLUMN_FAMILY,
+    format_column_symbol,
+    mark_review,
+)
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
-from backend.services.column_pair_policy import detect_column_pair_layouts
+from backend.services.column_pair_policy import (
+    ColumnPairLayouts,
+    detect_column_pair_layouts,
+)
 from backend.services.construction_joint_detector import detect_construction_joints
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
@@ -82,6 +90,126 @@ from backend.services.revit_warning_handler import handle_warnings as handle_rev
 
 # ── Observer (fire-and-forget event bus for chat agent) ──────────────────────
 from backend.chat_agent.pipeline_observer import observer
+
+
+def _to_revit_y(y_image_down: float, total_y_mm: float) -> float:
+    """-00 image-Y-down → Revit-Y-up. Both `pixel_to_world` and the
+    column_pair_policy output use image-down; recipe locations are Y-up."""
+    return total_y_mm - y_image_down
+
+
+def _apply_column_pair_layouts_to_recipe(
+    cols:        list[dict],
+    layouts:     ColumnPairLayouts,
+    total_y_mm:  float,
+    find_tol_mm: float = 2000.0,
+) -> None:
+    """Mutate the recipe column list to reflect the column-pair policy:
+    each `ColumnPair` becomes 2 columns straddling the grid intersection,
+    each on-grid one-half snaps its column to the face-on-grid rect centre,
+    each off-grid one-half marks its column for human review. All three
+    apply FLAG_REVIEW_REQUIRED for downstream operator confirmation.
+
+    Recipe `location` is Revit-Y-up; `rect_mm` and `*_mm` from the policy
+    are image-Y-down (matches `pixel_to_world`) — `_to_revit_y` flips it.
+    """
+    def _find_nearest(x_mm_id: float, y_mm_id: float):
+        y_recipe = _to_revit_y(y_mm_id, total_y_mm)
+        best_idx = None
+        best_d   = find_tol_mm
+        for i, c in enumerate(cols):
+            loc = c.get("location") or {}
+            cx, cy = loc.get("x", 0.0), loc.get("y", 0.0)
+            d = math.hypot(cx - x_mm_id, cy - y_recipe)
+            if d < best_d:
+                best_d = d
+                best_idx = i
+        return best_idx
+
+    def _stamp_rect_dims(col: dict, dims_xy, label):
+        wx, wy = dims_xy
+        if wx is None or wy is None:
+            return
+        w, d = float(wx), float(wy)
+        col["shape"]                = "rectangular"
+        col["width"]                = w
+        col["depth"]                = d
+        col.setdefault("Properties", {})
+        col["Properties"]["Width"]  = w
+        col["Properties"]["Depth"]  = d
+        col.setdefault("Parameters", {})
+        col["Parameters"]["Family"] = RECT_COLUMN_FAMILY
+        if label:
+            col["type_mark"]          = label
+            col["type_name"]          = format_column_symbol(
+                "rectangular", w, d, label,
+            )
+            col["Parameters"]["Symbol"] = col["type_name"]
+
+    n_pair = 0
+    for pair in layouts.pairs:
+        gx, gy = pair.grid_intersection_mm
+        idx = _find_nearest(gx, gy)
+        ax, ay = pair.half_a_mm
+        bx, by = pair.half_b_mm
+        if idx is None:
+            new_a: dict = {
+                "location":   {"x": ax, "y": _to_revit_y(ay, total_y_mm)},
+                "Properties": {},
+                "Parameters": {},
+            }
+            _stamp_rect_dims(new_a, pair.dims_a, pair.label_a)
+            mark_review(new_a)
+            cols.append(new_a)
+        else:
+            canonical = cols[idx]
+            logger.debug(
+                f"column_pair_policy apply: pair @ {pair.grid_label} replaces "
+                f"canonical type_name={canonical.get('type_name')!r} "
+                f"width={canonical.get('width')} depth={canonical.get('depth')}"
+            )
+            canonical["location"] = {"x": ax, "y": _to_revit_y(ay, total_y_mm)}
+            _stamp_rect_dims(canonical, pair.dims_a, pair.label_a)
+            mark_review(canonical)
+        new_b: dict = {
+            "location":   {"x": bx, "y": _to_revit_y(by, total_y_mm)},
+            "Properties": {},
+            "Parameters": {},
+        }
+        _stamp_rect_dims(new_b, pair.dims_b, pair.label_b)
+        mark_review(new_b)
+        cols.append(new_b)
+        n_pair += 1
+
+    n_on = 0
+    for h in layouts.on_grid_halves:
+        rx0, ry0, rx1, ry1 = h.rect_mm
+        cx = (rx0 + rx1) / 2
+        cy = (ry0 + ry1) / 2
+        idx = _find_nearest(cx, cy)
+        if idx is None:
+            continue
+        canonical = cols[idx]
+        canonical["location"] = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
+        mark_review(canonical)
+        n_on += 1
+
+    n_off = 0
+    for h in layouts.off_grid_halves:
+        rx0, ry0, rx1, ry1 = h.rect_mm
+        cx = (rx0 + rx1) / 2
+        cy = (ry0 + ry1) / 2
+        idx = _find_nearest(cx, cy)
+        if idx is None:
+            continue
+        mark_review(cols[idx])
+        n_off += 1
+
+    logger.info(
+        f"column_pair_policy applied: {n_pair} pair(s) "
+        f"(+{n_pair} new column(s)), {n_on} on-grid snapped, "
+        f"{n_off} off-grid flagged for review"
+    )
 
 
 def _dataclass_to_jsonable(obj):
@@ -164,7 +292,7 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
         col["depth"]                = d
         col["Properties"]["Width"]  = w
         col["Properties"]["Depth"]  = d
-        col["Parameters"]["Family"] = "CJY_Concrete-Rectangular-Column"
+        col["Parameters"]["Family"] = RECT_COLUMN_FAMILY
         # Revit type-name uses the consultant's annotation order
         # (e.g. "H-C9 1150x800mm" verbatim) when available; otherwise
         # falls back to physical width × depth.
@@ -1146,6 +1274,22 @@ class PipelineOrchestrator:
             job_id, "joints_00.json",
             [_dataclass_to_jsonable(j) for j in joints_00],
         )
+        # Surface joints in the recipe so the glTF exporter can render them
+        # as red lines on the floor plane. `polyline_mm` uses the same
+        # `{"x", "y"}` dict shape as `grids[].start/end` so the exporter can
+        # reuse `_axis_box_mesh` without an adapter. Y-flipped image-down
+        # → Revit-Y-up to match the rest of the recipe's location convention.
+        recipe["construction_joints"] = [
+            {
+                "label_text":  j.label_text,
+                "polyline_mm": [
+                    {"x": float(x), "y": _to_revit_y(y, total_y_mm)}
+                    for x, y in j.polyline_mm
+                ],
+                "total_mm":    j.total_mm,
+            }
+            for j in joints_00
+        ]
 
         column_pair_layouts = await detect_column_pair_layouts(
             enlarged_results, joints_00, overall_grid_info,
@@ -1182,6 +1326,14 @@ class PipelineOrchestrator:
             _apply_stamp_to_recipe_column(col, sc)
             cols.append(col)
         recipe["columns"] = cols
+
+        # Apply the column-pair policy to the stamped recipe: replace each
+        # back-to-back pair's single canonical with two columns straddling
+        # the grid intersection (20 mm gap), snap on-grid one-halves' faces
+        # to the perpendicular grid line, flag the off-grid one-halves.
+        _apply_column_pair_layouts_to_recipe(
+            cols, column_pair_layouts, total_y_mm,
+        )
 
         # Walk -00 vector paths once to correct rectangular column orientation
         # via the actual drawn rect's aspect.

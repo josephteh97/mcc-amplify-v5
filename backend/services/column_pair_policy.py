@@ -9,13 +9,14 @@ Pipeline
   centres + bboxes to -00 mm via `compute_page_offset`.
 - Drop anything outside the ±JOINT_CORRIDOR_HALF_WIDTH_MM band around every
   joint segment via a Separating-Axis Theorem AABB-vs-OBB test.
-- Split survivors by FLAG_PAIR_HALF: pair-halves feed pair matching; the rest
-  ("one halves") get the on-grid / off-grid threshold.
-- On-grid one-half (d_CS < D_CS_THRESHOLD_MM): snap the face closest to the
-  nearest grid intersection so it sits HALF_DEFAULT_GAP_MM short of the
-  perpendicular grid line. Orphan columns estimate their body from the joint
-  foot + perpendicular offset + annotated dims; real YOLO bboxes use the
-  annotated centroid (the raw bbox can include callout markup).
+- Match same-joint same-page same-dim candidates within PAIR_TWIN_MAX_MM into
+  full back-to-back pairs (geometric, independent of any extractor flag).
+  Whatever doesn't get paired falls through to the one-half threshold.
+- On-grid one-half (column's nearest face within ON_GRID_FACE_THRESHOLD_MM
+  of the perpendicular grid line): snap the face so it sits
+  HALF_DEFAULT_GAP_MM short of the line. Orphan columns estimate their body
+  from the joint foot + perpendicular offset + annotated dims; real YOLO
+  bboxes use the annotated centroid (the raw bbox can include callout markup).
 - Off-grid one-half: keep the rect at its default position and record the
   signed delta to the nearest V/H grid line for human key-in.
 - Full pair: pair-half candidates are matched greedily by minimum centroid
@@ -68,9 +69,11 @@ PAIR_DEFAULT_GAP_MM: float = 20.0
 # the grid intersection by this amount). Review-confirmed.
 HALF_DEFAULT_GAP_MM: float = 10.0
 
-# Pair-half twin gating: two FLAG_PAIR_HALF columns whose centroids are
-# closer than this on the same page are considered a back-to-back pair
-# candidate. ~one-column-width budget.
+# Pair-half twin gating: two same-joint candidates with identical dims whose
+# centroids are closer than this are matched as a back-to-back pair.
+# ~one-column-width budget — wide enough for a typical 800-wide pair with a
+# 20 mm drafting gap, narrow enough that two columns in separate bays never
+# pair up.
 PAIR_TWIN_MAX_MM: float = 2500.0
 
 # Joint corridor half-width (±this distance either side of each joint segment
@@ -78,11 +81,9 @@ PAIR_TWIN_MAX_MM: float = 2500.0
 # columns without grabbing the next-bay neighbour.
 JOINT_CORRIDOR_HALF_WIDTH_MM: float = 4000.0
 
-# On-grid threshold: the half-extent of the rect side facing the nearest grid
-# intersection must be below this for the column to be considered on-grid.
-# At 250 mm a typical 800×800 column body whose centroid drifts 400 mm off
-# the line still snaps on-grid; bigger drifts go off-grid for human review.
-D_CS_THRESHOLD_MM: float = 250.0
+# On-grid threshold: the column's face nearest the perpendicular grid line
+# must sit within this distance of the line.
+ON_GRID_FACE_THRESHOLD_MM: float = 250.0
 
 
 # ── Public output ─────────────────────────────────────────────────────────
@@ -154,7 +155,9 @@ class ColumnPairLayouts:
 
 # Internal — a candidate column that survived the joint-corridor test, with
 # its attachment metadata bound. Replaces the open-ended dict that previously
-# threaded through 6 helpers.
+# threaded through 6 helpers. `is_pair_half` is intentionally absent: the
+# flag-based matcher consumes FLAG_PAIR_HALF candidates BEFORE `_OnJoint` is
+# built, so any survivor reaching this stage is by construction unflagged.
 @dataclass
 class _OnJoint:
     page:          str
@@ -162,7 +165,6 @@ class _OnJoint:
     cx_mm_00:      float
     cy_mm_00:      float
     bbox_mm_00:    tuple[float, float, float, float]
-    is_pair_half:  bool
     joint_idx:     int
     joint_seg_idx: int
     joint_foot_mm: tuple[float, float]
@@ -175,9 +177,10 @@ class _GridIntersectionTest:
     """Geometry result of comparing a rect to its nearest grid intersection.
 
     - `d_CI_mm`: centroid → intersection distance.
-    - `d_CS_mm`: half-extent of the rect side facing the intersection
-      (hw if dominant displacement is along X, hh if along Y); the on-grid
-      decision tests this against `D_CS_THRESHOLD_MM`.
+    - `d_face_to_line_mm`: distance from the column's nearest face to the
+      perpendicular grid line at the intersection. Zero when the line passes
+      through the column body. The on-grid decision tests this against
+      `ON_GRID_FACE_THRESHOLD_MM`.
     - `side_axis`: which perpendicular grid line gets the snap.
     """
     centre_mm:          tuple[float, float]
@@ -185,7 +188,7 @@ class _GridIntersectionTest:
     intersection_idx:   tuple[int, int]
     intersection_label: tuple[str, str]
     d_CI_mm:            float
-    d_CS_mm:            float
+    d_face_to_line_mm:  float
     side_axis:          GridAxis
 
 
@@ -336,10 +339,16 @@ def _centroid_to_grid_intersection(
     iy = _nearest_index(cy, axes.y_mm)
     Ix, Iy = axes.x_mm[ix], axes.y_mm[iy]
     dx, dy = Ix - cx, Iy - cy
+    # The perpendicular grid line is the V line at Ix (if X is the dominant
+    # displacement axis) or the H line at Iy. Face-to-line distance is the
+    # signed gap between the column's nearest face and that line; clamped
+    # at zero so a straddling column reads as "touching the line".
     if abs(dx) >= abs(dy):
-        d_CS = hw; side_axis = GridAxis.V
+        side_axis = GridAxis.V
+        d_face_to_line = max(0.0, abs(dx) - hw)
     else:
-        d_CS = hh; side_axis = GridAxis.H
+        side_axis = GridAxis.H
+        d_face_to_line = max(0.0, abs(dy) - hh)
     return _GridIntersectionTest(
         centre_mm=(cx, cy),
         intersection_mm=(Ix, Iy),
@@ -347,7 +356,7 @@ def _centroid_to_grid_intersection(
         intersection_label=(_grid_label(axes.x_labels, ix),
                             _grid_label(axes.y_labels, iy)),
         d_CI_mm=math.hypot(dx, dy),
-        d_CS_mm=d_CS,
+        d_face_to_line_mm=d_face_to_line,
         side_axis=side_axis,
     )
 
@@ -401,7 +410,7 @@ class _PreJointCandidate:
     cx_mm_00:     float
     cy_mm_00:     float
     bbox_mm_00:   tuple[float, float, float, float]
-    is_pair_half: bool
+    is_pair_half: bool   # extractor-confirmed back-to-back via vector rects
 
 
 def _build_candidates(
@@ -443,7 +452,7 @@ def _classify_one_half(
             else _column_body_bbox_mm(c))
     test = _centroid_to_grid_intersection(rect, axes)
     dims_mm = (c.col.dim_x_mm, c.col.dim_y_mm)
-    if test.d_CS_mm < D_CS_THRESHOLD_MM:
+    if test.d_face_to_line_mm < ON_GRID_FACE_THRESHOLD_MM:
         v_label, h_label = test.intersection_label
         snap_label = v_label if test.side_axis is GridAxis.V else h_label
         return OneHalfOnGrid(
@@ -463,53 +472,135 @@ def _classify_one_half(
     )
 
 
-def _match_pairs(
-    pair_half_cands: list[_OnJoint],
-    axes:            GridAxes,
-) -> list[ColumnPair]:
-    """Greedy global minimum-distance match among same-page same-joint pair-
-    halves within PAIR_TWIN_MAX_MM, snapped to the nearest grid intersection
-    with the default gap straddling the joint normal."""
+def _matching_dims(a: LabelledColumn, b: LabelledColumn) -> bool:
+    """Two on-joint candidates form a full pair iff they have identical
+    physical size — the consultant's back-to-back pairs are "always equally
+    spaced" with identical halves. Compares rect dims AND diameter so a
+    rectangular column won't pair with a round one of the same footprint."""
+    return (a.dim_x_mm == b.dim_x_mm
+            and a.dim_y_mm == b.dim_y_mm
+            and a.diameter_mm == b.diameter_mm)
+
+
+def _half_width_along(col: LabelledColumn, nx: float, ny: float) -> float:
+    """Half the column body's slab-width along the unit vector (nx, ny).
+    AABB-onto-axis projection — valid for any direction; for axis-aligned
+    normals it reduces to plain hw or hh. Round columns are direction-
+    invariant, so we return the radius."""
+    if col.diameter_mm:
+        return col.diameter_mm / 2.0
+    hw, hh = _column_half_extents(col)
+    return abs(nx) * hw + abs(ny) * hh
+
+
+def _build_pair(
+    a: "_PreJointCandidate | _OnJoint",
+    b: "_PreJointCandidate | _OnJoint",
+    axes: GridAxes, joint_label: str = "",
+) -> ColumnPair:
+    """Snap the midpoint of two pair-halves to the nearest grid intersection
+    and place each half on its own side of the joint line so the **faces**
+    of the two halves sit PAIR_DEFAULT_GAP_MM apart (not their centres). The
+    joint-normal direction is taken from the line connecting the two source
+    centroids — the same axis the extractor's back-to-back detection split
+    them on."""
+    cx = (a.cx_mm_00 + b.cx_mm_00) / 2
+    cy = (a.cy_mm_00 + b.cy_mm_00) / 2
+    ix = _nearest_index(cx, axes.x_mm)
+    iy = _nearest_index(cy, axes.y_mm)
+    snap_x, snap_y = axes.x_mm[ix], axes.y_mm[iy]
+    dxn = b.cx_mm_00 - a.cx_mm_00
+    dyn = b.cy_mm_00 - a.cy_mm_00
+    norm = math.hypot(dxn, dyn) or 1.0
+    nx, ny = dxn / norm, dyn / norm
+    # Each centre sits half its body-width-along-normal AWAY from the joint
+    # line, plus half the gap, so the faces are PAIR_DEFAULT_GAP_MM apart.
+    half_gap = PAIR_DEFAULT_GAP_MM / 2.0
+    off_a = _half_width_along(a.col, nx, ny) + half_gap
+    off_b = _half_width_along(b.col, nx, ny) + half_gap
+    return ColumnPair(
+        page=a.page, joint_label=joint_label,
+        label_a=a.col.label, label_b=b.col.label,
+        dims_a=(a.col.dim_x_mm, a.col.dim_y_mm),
+        dims_b=(b.col.dim_x_mm, b.col.dim_y_mm),
+        grid_intersection_mm=(snap_x, snap_y),
+        grid_label=(_grid_label(axes.x_labels, ix),
+                    _grid_label(axes.y_labels, iy)),
+        half_a_mm=(snap_x - nx * off_a, snap_y - ny * off_a),
+        half_b_mm=(snap_x + nx * off_b, snap_y + ny * off_b),
+    )
+
+
+def _greedy_twin_match(
+    items,           # list of _PreJointCandidate | _OnJoint
+    pair_predicate,  # callable (a, b) -> bool: eligible to consider pairing
+    pair_builder,    # callable (a, b) -> ColumnPair
+) -> tuple[list[ColumnPair], set[int]]:
+    """Greedy global minimum-distance pair matching. Edges where the
+    predicate holds and distance ≤ PAIR_TWIN_MAX_MM are sorted shortest
+    first; each is committed if neither endpoint is already matched.
+    Returns the built pairs plus the set of matched indices in `items`."""
     twin_edges: list[tuple[float, int, int]] = []
-    for i, j in itertools.combinations(range(len(pair_half_cands)), 2):
-        a, b = pair_half_cands[i], pair_half_cands[j]
-        # Cross-page or cross-joint matches don't represent a real
-        # back-to-back cast — joints are far apart so this is mostly a
-        # correctness hedge against a degenerate PAIR_TWIN_MAX_MM tuning.
-        if a.page != b.page or a.joint_idx != b.joint_idx:
+    for i, j in itertools.combinations(range(len(items)), 2):
+        a, b = items[i], items[j]
+        if not pair_predicate(a, b):
             continue
         d = math.hypot(a.cx_mm_00 - b.cx_mm_00, a.cy_mm_00 - b.cy_mm_00)
         if d <= PAIR_TWIN_MAX_MM:
             twin_edges.append((d, i, j))
     twin_edges.sort()
-
     matched: set[int] = set()
-    out: list[ColumnPair] = []
-    half_off = PAIR_DEFAULT_GAP_MM / 2.0
+    pairs: list[ColumnPair] = []
     for _, i, j in twin_edges:
         if i in matched or j in matched:
             continue
         matched.add(i); matched.add(j)
-        a, b = pair_half_cands[i], pair_half_cands[j]
-        cx = (a.cx_mm_00 + b.cx_mm_00) / 2
-        cy = (a.cy_mm_00 + b.cy_mm_00) / 2
-        ix = _nearest_index(cx, axes.x_mm)
-        iy = _nearest_index(cy, axes.y_mm)
-        snap_x, snap_y = axes.x_mm[ix], axes.y_mm[iy]
-        tx, ty = a.tangent
-        nx, ny = -ty, tx
-        out.append(ColumnPair(
-            page=a.page, joint_label=a.joint_label,
-            label_a=a.col.label, label_b=b.col.label,
-            dims_a=(a.col.dim_x_mm, a.col.dim_y_mm),
-            dims_b=(b.col.dim_x_mm, b.col.dim_y_mm),
-            grid_intersection_mm=(snap_x, snap_y),
-            grid_label=(_grid_label(axes.x_labels, ix),
-                        _grid_label(axes.y_labels, iy)),
-            half_a_mm=(snap_x - nx * half_off, snap_y - ny * half_off),
-            half_b_mm=(snap_x + nx * half_off, snap_y + ny * half_off),
-        ))
-    return out
+        pairs.append(pair_builder(items[i], items[j]))
+    return pairs, matched
+
+
+def _match_flagged_pairs(
+    candidates: list[_PreJointCandidate],
+    axes:       GridAxes,
+) -> tuple[list[ColumnPair], set[int]]:
+    """Pair up FLAG_PAIR_HALF candidates by same-page proximity + identical
+    dims, no joint required. The extractor's vector-rect detection already
+    confirmed the back-to-back signature; we just snap them to the nearest
+    grid intersection. Returns the pairs plus the index set of matched
+    candidates (in `candidates`) so the caller can route the rest through
+    joint-based classification."""
+    flagged_idx = [i for i, c in enumerate(candidates) if c.is_pair_half]
+    flagged     = [candidates[i] for i in flagged_idx]
+    pairs, local_matched = _greedy_twin_match(
+        flagged,
+        pair_predicate=lambda a, b: a.page == b.page and _matching_dims(a.col, b.col),
+        pair_builder=lambda a, b: _build_pair(a, b, axes),
+    )
+    matched_orig = {flagged_idx[i] for i in local_matched}
+    return pairs, matched_orig
+
+
+def _match_joint_pairs(
+    on_joint: list[_OnJoint],
+    axes:     GridAxes,
+) -> tuple[list[ColumnPair], list[_OnJoint]]:
+    """Geometric pair matching among on-joint candidates: same page + same
+    joint + matching dims, within PAIR_TWIN_MAX_MM. Used for candidates the
+    extractor didn't tag FLAG_PAIR_HALF. Returns matched pairs plus
+    unmatched on-joint candidates (the caller routes those to the one-half
+    classifier)."""
+    pairs, matched = _greedy_twin_match(
+        on_joint,
+        pair_predicate=lambda a, b: (
+            a.page == b.page and a.joint_idx == b.joint_idx
+            and _matching_dims(a.col, b.col)
+        ),
+        # Carry the joint label through — `_OnJoint` and `_PreJointCandidate`
+        # share the fields `_build_pair` reads, so duck typing works here.
+        pair_builder=lambda a, b: _build_pair(a, b, axes, joint_label=a.joint_label),
+    )
+    unmatched = [c for i, c in enumerate(on_joint) if i not in matched]
+    return pairs, unmatched
 
 
 def _run_sync(
@@ -517,10 +608,6 @@ def _run_sync(
     joints_00:         list[dict],
     overall_grid_info: dict,
 ) -> ColumnPairLayouts:
-    if not joints_00:
-        logger.info("column_pair_policy: no joints — emitting empty layout")
-        return ColumnPairLayouts(pairs=[], on_grid_halves=[], off_grid_halves=[])
-
     x_mm, y_mm = page_xy_grids_mm(overall_grid_info)
     axes = GridAxes(
         x_mm=x_mm, y_mm=y_mm,
@@ -529,25 +616,42 @@ def _run_sync(
     )
 
     candidates = _build_candidates(enlarged_results, overall_grid_info)
-    joint_tangents = [_segment_tangents(j["polyline_mm"]) for j in joints_00]
 
+    # Flag-based pair matching runs first and unconditionally: the extractor's
+    # FLAG_PAIR_HALF stamps a column when it already saw two equal vector
+    # rects sharing a face on a grid line, so the back-to-back signature is
+    # confirmed independently of joint detection. Recovers the case where
+    # the joint detector finds nothing (e.g. dashlines not picked up).
+    flag_pairs, matched_flag_idx = _match_flagged_pairs(candidates, axes)
+    remaining = [c for i, c in enumerate(candidates) if i not in matched_flag_idx]
+
+    if not joints_00:
+        logger.info(
+            f"column_pair_policy: no joints; {len(flag_pairs)} flag-based "
+            f"pair(s) from {len(candidates)} candidates "
+            f"(skipping on/off-grid classification — needs joints)"
+        )
+        return ColumnPairLayouts(
+            pairs=flag_pairs, on_grid_halves=[], off_grid_halves=[],
+        )
+
+    joint_tangents = [_segment_tangents(j["polyline_mm"]) for j in joints_00]
     on_joint: list[_OnJoint] = []
-    for c in candidates:
+    for c in remaining:
         if not _bbox_intersects_joint_corridor(c.bbox_mm_00, joints_00, joint_tangents):
             continue
         _, ji, si, foot = _nearest_joint_attachment(c.cx_mm_00, c.cy_mm_00, joints_00)
         on_joint.append(_OnJoint(
             page=c.page, col=c.col,
             cx_mm_00=c.cx_mm_00, cy_mm_00=c.cy_mm_00,
-            bbox_mm_00=c.bbox_mm_00, is_pair_half=c.is_pair_half,
+            bbox_mm_00=c.bbox_mm_00,
             joint_idx=ji, joint_seg_idx=si,
             joint_foot_mm=foot,
             joint_label=joints_00[ji]["label_text"],
             tangent=joint_tangents[ji][si],
         ))
 
-    pair_half_cands = [c for c in on_joint if c.is_pair_half]
-    one_half_cands  = [c for c in on_joint if not c.is_pair_half]
+    joint_pairs, one_half_cands = _match_joint_pairs(on_joint, axes)
 
     on_grid:  list[OneHalfOnGrid]  = []
     off_grid: list[OneHalfOffGrid] = []
@@ -558,18 +662,16 @@ def _run_sync(
         else:
             off_grid.append(classified)
 
-    pairs = _match_pairs(pair_half_cands, axes)
-
-    n_lonely = len(pair_half_cands) - 2 * len(pairs)
+    all_pairs = flag_pairs + joint_pairs
     logger.info(
-        f"column_pair_policy: {len(candidates)} candidates, "
-        f"{len(on_joint)} on-joint → {len(pairs)} pair(s) "
-        f"({n_lonely} lonely pair-halves), "
+        f"column_pair_policy: {len(candidates)} candidates → "
+        f"{len(flag_pairs)} flag-based + {len(joint_pairs)} joint-based "
+        f"pair(s) ({len(on_joint)} on-joint), "
         f"{len(on_grid)} on-grid half/halves, "
         f"{len(off_grid)} off-grid half/halves"
     )
     return ColumnPairLayouts(
-        pairs=pairs,
+        pairs=all_pairs,
         on_grid_halves=on_grid,
         off_grid_halves=off_grid,
     )

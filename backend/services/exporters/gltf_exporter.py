@@ -23,6 +23,12 @@ _COLUMN_OK_RGBA          = (150, 150, 150, 255)
 _COLUMN_REVIEW_RGBA      = (220,  60,  60, 255)   # paired with FLAG_REVIEW_REQUIRED
 _GRID_LINE_RGBA          = (120, 140, 200, 200)   # muted blue
 _GRID_LINE_THICKNESS_MM  = 50.0
+# Construction joints on the floor plane — bright red so they stand out
+# against the muted blue grid; sit just above z=0 so the column bases don't
+# z-fight with them in the viewer.
+_JOINT_LINE_RGBA         = (220,  40,  40, 230)
+_JOINT_LINE_THICKNESS_MM = 80.0
+_JOINT_LINE_Z_MM         = 5.0
 
 
 class GltfExporter:
@@ -84,22 +90,48 @@ class GltfExporter:
                 m.visual.face_colors = [90, 75, 60, 255]    # dark concrete brown
                 scene.add_geometry(m, geom_name=f"beam_{idx}")
 
+        def _render_axis_segment(
+            start, end, *, thickness_mm: float, z_mm: float,
+            rgba, name: str,
+        ) -> bool:
+            try:
+                m = self._axis_box_mesh(
+                    start, end,
+                    cross_w=thickness_mm, cross_h=thickness_mm, z_center=z_mm,
+                )
+            except Exception as exc:
+                logger.debug(f"Axis-segment skipped ({name}): {exc}")
+                return False
+            if m is None:
+                return False
+            m.visual.face_colors = rgba
+            scene.add_geometry(m, geom_name=name)
+            return True
+
         # Render structural grid lines at z=0 so reviewers can place flagged
         # columns relative to grid (no need to cross-reference the PDF).
         for idx, grid in enumerate(geometry_data.get("grids", [])):
-            try:
-                m = self._axis_box_mesh(
-                    grid["start"], grid["end"],
-                    cross_w=_GRID_LINE_THICKNESS_MM,
-                    cross_h=_GRID_LINE_THICKNESS_MM,
-                    z_center=0.0,
-                )
-            except Exception as exc:
-                logger.debug(f"Grid line mesh skipped: {exc}")
-                m = None
-            if m is not None:
-                m.visual.face_colors = _GRID_LINE_RGBA
-                scene.add_geometry(m, geom_name=f"grid_{grid.get('name') or idx}")
+            _render_axis_segment(
+                grid["start"], grid["end"],
+                thickness_mm=_GRID_LINE_THICKNESS_MM, z_mm=0.0,
+                rgba=_GRID_LINE_RGBA,
+                name=f"grid_{grid.get('name') or idx}",
+            )
+
+        # Construction joints: each polyline → chain of thin red boxes on
+        # the floor plane; one mesh per segment so L/Z bends render correctly.
+        n_joint_segments = 0
+        for j_idx, joint in enumerate(geometry_data.get("construction_joints", [])):
+            poly = joint.get("polyline_mm") or []
+            for s_idx in range(len(poly) - 1):
+                if _render_axis_segment(
+                    poly[s_idx], poly[s_idx + 1],
+                    thickness_mm=_JOINT_LINE_THICKNESS_MM,
+                    z_mm=_JOINT_LINE_Z_MM,
+                    rgba=_JOINT_LINE_RGBA,
+                    name=f"joint_{j_idx}_{s_idx}",
+                ):
+                    n_joint_segments += 1
 
         if len(scene.geometry) == 0:
             logger.warning("No geometry produced — adding placeholder floor plane")
@@ -120,7 +152,8 @@ class GltfExporter:
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
             f"slabs:{len(geometry_data.get('slabs', []))} "
-            f"grids:{len(geometry_data.get('grids', []))}"
+            f"grids:{len(geometry_data.get('grids', []))} "
+            f"joint-segments:{n_joint_segments}"
         )
         return output_path
 

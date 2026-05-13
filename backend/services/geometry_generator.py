@@ -42,6 +42,19 @@ _OFF_GRID_PAD_MM: float = 50.0
 # (rendered in a distinct colour by the glTF exporter).
 FLAG_REVIEW_REQUIRED: str = "review_required"
 
+# Concrete-rectangular Revit family name. Single source of truth for the
+# stamp/apply paths that emit rectangular columns — the C# add-in's
+# GetOrDuplicateSizedType keys on Parameters.Family to pick the template.
+RECT_COLUMN_FAMILY: str = "CJY_Concrete-Rectangular-Column"
+
+
+def mark_review(col: dict) -> None:
+    """Idempotently append FLAG_REVIEW_REQUIRED to a recipe column's flag
+    list, allocating the `flags` field if absent."""
+    flags = col.setdefault("flags", [])
+    if FLAG_REVIEW_REQUIRED not in flags:
+        flags.append(FLAG_REVIEW_REQUIRED)
+
 # Step 2 of the on/off-grid column policy: pad the outermost-grid-line
 # pixel rectangle by this fraction before dropping YOLO detections that
 # fall outside it. Catches sheet borders, schedule rows, title-block

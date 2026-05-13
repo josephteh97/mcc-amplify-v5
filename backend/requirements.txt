@@ -30,6 +30,10 @@ torchvision==0.25.0+cu128       # Computer vision utilities
 # ----------------
 opencv-python>=4.11.0.86   # Image processing
 Pillow==10.1.0            # → Pillow (capitalized consistently)
+pytesseract==0.3.10       # OCR fallback for construction-joint labels that
+                          # live inside PDF Form XObjects (PyMuPDF's vector
+                          # text extraction can't reach them). Needs the
+                          # system tesseract binary: apt install tesseract-ocr
 
 # ----------------
 # PDF Processing
