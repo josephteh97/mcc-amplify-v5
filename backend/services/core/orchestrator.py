@@ -23,6 +23,8 @@ Scale text printed on the drawing (e.g. "1:100") is intentionally ignored.
 """
 
 import asyncio
+import dataclasses
+import enum
 import gc
 import json
 import math
@@ -35,6 +37,7 @@ from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED, format_column_symbol
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
+from backend.services.column_pair_policy import detect_column_pair_layouts
 from backend.services.construction_joint_detector import detect_construction_joints
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
@@ -79,6 +82,23 @@ from backend.services.revit_warning_handler import handle_warnings as handle_rev
 
 # ── Observer (fire-and-forget event bus for chat agent) ──────────────────────
 from backend.chat_agent.pipeline_observer import observer
+
+
+def _dataclass_to_jsonable(obj):
+    """Recursively convert a dataclass (or container of dataclasses) into a
+    JSON-friendly structure: tuples become lists so json.dumps round-trips.
+    Enum members emit `.value` so a `str`-subclassed enum round-trips through
+    json.dumps' pure-Python encoder too, not just CPython's C accelerator."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: _dataclass_to_jsonable(getattr(obj, f.name))
+                for f in dataclasses.fields(obj)}
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if isinstance(obj, (list, tuple)):
+        return [_dataclass_to_jsonable(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _dataclass_to_jsonable(v) for k, v in obj.items()}
+    return obj
 
 
 def _drop_by_id(seq: list[dict], dropped_ids: set[int]) -> list[dict]:
@@ -1122,15 +1142,18 @@ class PipelineOrchestrator:
         # is an orchestrator-scoped artifact; downstream consumers (column-pair
         # policy) will read it from the job checkpoint.
         joints_00 = await detect_construction_joints(enlarged_results, overall_grid_info)
-        self._save_job_checkpoint(job_id, "joints_00.json", [
-            {
-                "label_text":   j.label_text,
-                "polyline_mm":  j.polyline_mm,
-                "total_mm":     j.total_mm,
-                "source_pages": j.source_pages,
-            }
-            for j in joints_00
-        ])
+        self._save_job_checkpoint(
+            job_id, "joints_00.json",
+            [_dataclass_to_jsonable(j) for j in joints_00],
+        )
+
+        column_pair_layouts = await detect_column_pair_layouts(
+            enlarged_results, joints_00, overall_grid_info,
+        )
+        self._save_job_checkpoint(
+            job_id, "column_pair_layouts.json",
+            _dataclass_to_jsonable(column_pair_layouts),
+        )
 
         stamped, review = map_enlarged_to_canonical(
             canonical, overall_grid_info, enlarged_results,

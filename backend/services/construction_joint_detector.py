@@ -27,7 +27,6 @@ import asyncio
 import math
 import re
 from dataclasses import dataclass, field
-from itertools import accumulate
 
 import cv2
 import numpy as np
@@ -35,7 +34,10 @@ from loguru import logger
 
 from backend.services.cross_page_mapper import compute_page_offset
 from backend.services.enlarged_plan_extractor import EnlargedExtractionResult
-from backend.services.intelligence.grid_coords import interp_sorted
+from backend.services.intelligence.grid_coords import (
+    interp_sorted,
+    page_xy_grids_mm,
+)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 
@@ -484,16 +486,6 @@ def _detect_dashline_at_tip(
 
 # ── Helpers: cross-page extension ─────────────────────────────────────────
 
-def _cumulative_zero(spacings: list[float]) -> list[float]:
-    return [0.0, *accumulate(spacings)]
-
-
-def _page_xy_grids_mm(grid: dict) -> tuple[list[float], list[float]]:
-    x_mm = _cumulative_zero(grid["x_spacings_mm"])[:len(grid["x_lines_px"])]
-    y_mm = _cumulative_zero(grid["y_spacings_mm"])[:len(grid["y_lines_px"])]
-    return x_mm, y_mm
-
-
 def _pixel_to_mm_local(pt_px: tuple[float, float], page: "_PageState") -> tuple[float, float]:
     return (
         interp_sorted(pt_px[0], page.grid["x_lines_px"], page.x_mm),
@@ -619,7 +611,7 @@ def _detect_sync(
         pdf_h = max(page_rect[3] - page_rect[1], 1.0)
         sx = er.rendered_image.shape[1] / pdf_w
         sy = er.rendered_image.shape[0] / pdf_h
-        x_mm, y_mm = _page_xy_grids_mm(er.grid_info)
+        x_mm, y_mm = page_xy_grids_mm(er.grid_info)
         pages[er.pdf_name] = _PageState(
             name=er.pdf_name,
             image=er.rendered_image,

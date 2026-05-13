@@ -9,6 +9,44 @@ feature extraction hot loop.
 from __future__ import annotations
 
 from bisect import bisect_left
+from itertools import accumulate
+
+
+def cumulative_zero(spacings: list[float]) -> list[float]:
+    """Cumulative sum prefixed with 0, mirroring the V/H grid-line positions in
+    page-local mm (the first line sits at 0, subsequent at running sums of the
+    inter-line spacings). Consumers truncate to `len(x_lines_px)` so trailing
+    spacings without a paired line are dropped."""
+    return [0.0, *accumulate(spacings)]
+
+
+def page_xy_grids_mm(grid: dict) -> tuple[list[float], list[float]]:
+    """Page-local cumulative V/H grid line positions in mm, truncated to the
+    number of detected lines on each axis."""
+    x_mm = cumulative_zero(grid["x_spacings_mm"])[:len(grid["x_lines_px"])]
+    y_mm = cumulative_zero(grid["y_spacings_mm"])[:len(grid["y_lines_px"])]
+    return x_mm, y_mm
+
+
+def bbox_px_to_overall_mm(
+    grid_info: dict,
+    page_offset_00: tuple[float, float],
+):
+    """Build a closure mapping a page-local pixel bbox (4-tuple) to overall
+    -00 mm coords. Combines `interp_sorted` for the per-axis pixel→local-mm
+    transform with the page's `compute_page_offset` translation."""
+    x_lines = grid_info["x_lines_px"]; y_lines = grid_info["y_lines_px"]
+    x_cum   = cumulative_zero(grid_info["x_spacings_mm"])
+    y_cum   = cumulative_zero(grid_info["y_spacings_mm"])
+    ox, oy = page_offset_00
+
+    def to_mm(bbox_px):
+        x0, y0, x1, y1 = bbox_px
+        return (interp_sorted(x0, x_lines, x_cum) + ox,
+                interp_sorted(y0, y_lines, y_cum) + oy,
+                interp_sorted(x1, x_lines, x_cum) + ox,
+                interp_sorted(y1, y_lines, y_cum) + oy)
+    return to_mm
 
 
 def interp_sorted(v: float, xs: list[float], ys: list[float]) -> float:

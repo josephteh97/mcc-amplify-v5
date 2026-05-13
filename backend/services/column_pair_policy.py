@@ -1,0 +1,600 @@
+"""
+Column Pair Policy — classify labelled columns sitting on construction joints
+into three review buckets and stage their default geometry on the overall (-00)
+plan in millimetres.
+
+Pipeline
+--------
+- Enumerate every labelled column with at least one dimension; map page-local
+  centres + bboxes to -00 mm via `compute_page_offset`.
+- Drop anything outside the ±JOINT_CORRIDOR_HALF_WIDTH_MM band around every
+  joint segment via a Separating-Axis Theorem AABB-vs-OBB test.
+- Split survivors by FLAG_PAIR_HALF: pair-halves feed pair matching; the rest
+  ("one halves") get the on-grid / off-grid threshold.
+- On-grid one-half (d_CS < D_CS_THRESHOLD_MM): snap the face closest to the
+  nearest grid intersection so it sits HALF_DEFAULT_GAP_MM short of the
+  perpendicular grid line. Orphan columns estimate their body from the joint
+  foot + perpendicular offset + annotated dims; real YOLO bboxes use the
+  annotated centroid (the raw bbox can include callout markup).
+- Off-grid one-half: keep the rect at its default position and record the
+  signed delta to the nearest V/H grid line for human key-in.
+- Full pair: pair-half candidates are matched greedily by minimum centroid
+  distance within PAIR_TWIN_MAX_MM, then the midpoint snaps to the nearest
+  grid intersection and the two halves sit ±PAIR_DEFAULT_GAP_MM/2 along the
+  joint normal.
+
+Every output dataclass represents a row requiring human review — the type
+itself signals the bucket (full pair vs on-grid half vs off-grid half) and
+the fields to confirm.
+"""
+from __future__ import annotations
+
+import asyncio
+import itertools
+import math
+from dataclasses import dataclass
+from enum import Enum
+
+from loguru import logger
+
+from backend.services.cross_page_mapper import compute_page_offset
+from backend.services.enlarged_plan_extractor import (
+    FLAG_ORPHAN_ANNOTATION,
+    FLAG_PAIR_HALF,
+    EnlargedExtractionResult,
+    LabelledColumn,
+)
+from backend.services.geometry_generator import _nearest_index
+from backend.services.intelligence.grid_coords import (
+    bbox_px_to_overall_mm,
+    page_xy_grids_mm,
+)
+
+
+class GridAxis(str, Enum):
+    """Which axis the perpendicular grid line lies along: 'V' = vertical line
+    (column drifted along X), 'H' = horizontal line (column drifted along Y).
+    `str` base keeps JSON round-trip identical to the bare letter."""
+    V = "V"
+    H = "H"
+
+# ── Constants ──────────────────────────────────────────────────────────────
+
+# Full-pair: two halves straddle the joint with this total gap (each half
+# offset by half this distance along the joint normal). Review-confirmed.
+PAIR_DEFAULT_GAP_MM: float = 20.0
+# On-grid one-half: the face closest to the perpendicular grid line sits this
+# far INSIDE the column body from the line (so the body is offset away from
+# the grid intersection by this amount). Review-confirmed.
+HALF_DEFAULT_GAP_MM: float = 10.0
+
+# Pair-half twin gating: two FLAG_PAIR_HALF columns whose centroids are
+# closer than this on the same page are considered a back-to-back pair
+# candidate. ~one-column-width budget.
+PAIR_TWIN_MAX_MM: float = 2500.0
+
+# Joint corridor half-width (±this distance either side of each joint segment
+# along its normal). One column bay-width is plenty to catch face-on-joint
+# columns without grabbing the next-bay neighbour.
+JOINT_CORRIDOR_HALF_WIDTH_MM: float = 4000.0
+
+# On-grid threshold: the half-extent of the rect side facing the nearest grid
+# intersection must be below this for the column to be considered on-grid.
+# At 250 mm a typical 800×800 column body whose centroid drifts 400 mm off
+# the line still snaps on-grid; bigger drifts go off-grid for human review.
+D_CS_THRESHOLD_MM: float = 250.0
+
+
+# ── Public output ─────────────────────────────────────────────────────────
+# Every dataclass below is a review row. The type identifies the bucket and
+# (implicitly) the fields the operator confirms: ColumnPair → gap_mm,
+# OneHalfOnGrid → gap_to_grid_mm, OneHalfOffGrid → dx_to_v_grid_mm + dy_to_h_grid_mm.
+
+@dataclass
+class GridAxes:
+    """Page-local cumulative grid positions + labels, bundled to avoid the
+    `(x_mm, y_mm, x_labels, y_labels)` four-tuple repeating in every helper."""
+    x_mm:     list[float]
+    y_mm:     list[float]
+    x_labels: list[str]
+    y_labels: list[str]
+
+
+@dataclass
+class ColumnPair:
+    """Back-to-back full pair anchored at a grid intersection on a joint."""
+    page:                 str
+    joint_label:          str
+    label_a:              str | None
+    label_b:              str | None
+    dims_a:               tuple[float | None, float | None]
+    dims_b:               tuple[float | None, float | None]
+    grid_intersection_mm: tuple[float, float]
+    grid_label:           tuple[str, str]          # (V-line label, H-line label)
+    half_a_mm:            tuple[float, float]
+    half_b_mm:            tuple[float, float]
+    default_gap_mm:       float = PAIR_DEFAULT_GAP_MM
+
+
+@dataclass
+class OneHalfOnGrid:
+    """Single column on a joint, snapped face-to-grid with a default offset."""
+    page:                 str
+    joint_label:          str
+    label:                str | None
+    dims_mm:              tuple[float | None, float | None]
+    rect_mm:              tuple[float, float, float, float]   # snapped
+    snap_grid_axis:       GridAxis
+    snap_grid_label:      str
+    default_gap_mm:       float = HALF_DEFAULT_GAP_MM
+
+
+@dataclass
+class OneHalfOffGrid:
+    """Single column on a joint that did not pass the on-grid threshold."""
+    page:                  str
+    joint_label:           str
+    label:                 str | None
+    dims_mm:               tuple[float | None, float | None]
+    rect_mm:               tuple[float, float, float, float]   # default position
+    nearest_v_grid_label:  str
+    dx_to_v_grid_mm:       float                                # signed
+    nearest_h_grid_label:  str
+    dy_to_h_grid_mm:       float
+
+
+@dataclass
+class ColumnPairLayouts:
+    """Three review buckets emitted by `detect_column_pair_layouts`: full
+    back-to-back pairs, on-grid one halves, and off-grid one halves."""
+    pairs:            list[ColumnPair]
+    on_grid_halves:   list[OneHalfOnGrid]
+    off_grid_halves: list[OneHalfOffGrid]
+
+
+# Internal — a candidate column that survived the joint-corridor test, with
+# its attachment metadata bound. Replaces the open-ended dict that previously
+# threaded through 6 helpers.
+@dataclass
+class _OnJoint:
+    page:          str
+    col:           LabelledColumn
+    cx_mm_00:      float
+    cy_mm_00:      float
+    bbox_mm_00:    tuple[float, float, float, float]
+    is_pair_half:  bool
+    joint_idx:     int
+    joint_seg_idx: int
+    joint_foot_mm: tuple[float, float]
+    joint_label:   str
+    tangent:       tuple[float, float]
+
+
+@dataclass
+class _GridIntersectionTest:
+    """Geometry result of comparing a rect to its nearest grid intersection.
+
+    - `d_CI_mm`: centroid → intersection distance.
+    - `d_CS_mm`: half-extent of the rect side facing the intersection
+      (hw if dominant displacement is along X, hh if along Y); the on-grid
+      decision tests this against `D_CS_THRESHOLD_MM`.
+    - `side_axis`: which perpendicular grid line gets the snap.
+    """
+    centre_mm:          tuple[float, float]
+    intersection_mm:    tuple[float, float]
+    intersection_idx:   tuple[int, int]
+    intersection_label: tuple[str, str]
+    d_CI_mm:            float
+    d_CS_mm:            float
+    side_axis:          GridAxis
+
+
+@dataclass
+class _GridDelta:
+    """Signed delta from a centre point to the nearest V/H grid line on each
+    axis, plus the labels of those nearest lines. Signs follow the centre-
+    minus-line convention (positive ⇒ centre is past the line)."""
+    v_label: str
+    dx_mm:   float
+    h_label: str
+    dy_mm:   float
+
+
+# ── Coordinate helpers ────────────────────────────────────────────────────
+
+def _grid_label(labels: list[str], i: int) -> str:
+    return labels[i] if 0 <= i < len(labels) else str(i)
+
+
+# ── Joint geometry helpers ────────────────────────────────────────────────
+
+def _segment_tangents(polyline: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    tans: list[tuple[float, float]] = []
+    for i in range(len(polyline) - 1):
+        vx, vy = polyline[i + 1][0] - polyline[i][0], polyline[i + 1][1] - polyline[i][1]
+        n = math.hypot(vx, vy) or 1.0
+        tans.append((vx / n, vy / n))
+    return tans
+
+
+def _iter_joint_segments(joints_00, joint_tangents):
+    """Yield (start_mm, end_mm, tangent, normal) for every polyline segment."""
+    for j, tans in zip(joints_00, joint_tangents):
+        poly = j["polyline_mm"]
+        for si in range(len(poly) - 1):
+            tx, ty = tans[si]
+            yield poly[si], poly[si + 1], (tx, ty), (-ty, tx)
+
+
+def _dist_pt_to_seg(
+    px: float, py: float,
+    ax: float, ay: float, bx: float, by: float,
+) -> tuple[float, tuple[float, float]]:
+    dx, dy = bx - ax, by - ay
+    sq = dx * dx + dy * dy
+    if sq == 0:
+        return math.hypot(px - ax, py - ay), (ax, ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / sq))
+    qx, qy = ax + t * dx, ay + t * dy
+    return math.hypot(px - qx, py - qy), (qx, qy)
+
+
+def _nearest_joint_attachment(
+    cx: float, cy: float, joints_00,
+) -> tuple[float, int, int, tuple[float, float]]:
+    best = (math.inf, -1, -1, (0.0, 0.0))
+    for ji, j in enumerate(joints_00):
+        poly = j["polyline_mm"]
+        for si in range(len(poly) - 1):
+            d, q = _dist_pt_to_seg(cx, cy, *poly[si], *poly[si + 1])
+            if d < best[0]:
+                best = (d, ji, si, q)
+    return best
+
+
+def _bbox_intersects_joint_corridor(
+    bbox_mm: tuple[float, float, float, float],
+    joints_00,
+    joint_tangents,
+    half_width_mm: float = JOINT_CORRIDOR_HALF_WIDTH_MM,
+) -> bool:
+    """Separating-Axis Theorem: AABB (column bbox) vs OBB (joint segment swept
+    ±half_width along its normal). True ⇒ corridor and bbox overlap."""
+    x0, y0, x1, y1 = bbox_mm
+    bx_lo, bx_hi = min(x0, x1), max(x0, x1)
+    by_lo, by_hi = min(y0, y1), max(y0, y1)
+    bcx = (bx_lo + bx_hi) / 2; bcy = (by_lo + by_hi) / 2
+    bhw = (bx_hi - bx_lo) / 2; bhh = (by_hi - by_lo) / 2
+    for (sx, sy), (ex, ey), (tx, ty), (nx, ny) in _iter_joint_segments(joints_00, joint_tangents):
+        mcx = (sx + ex) / 2; mcy = (sy + ey) / 2
+        ht = math.hypot(ex - sx, ey - sy) / 2
+        hn = half_width_mm
+        dx, dy = mcx - bcx, mcy - bcy
+        separated = False
+        for ux, uy in ((1.0, 0.0), (0.0, 1.0), (tx, ty), (nx, ny)):
+            r_aabb = abs(bhw * ux) + abs(bhh * uy)
+            r_obb  = abs(ht * (tx * ux + ty * uy)) + abs(hn * (nx * ux + ny * uy))
+            if abs(dx * ux + dy * uy) > r_aabb + r_obb:
+                separated = True
+                break
+        if not separated:
+            return True
+    return False
+
+
+# ── Column-rect helpers ──────────────────────────────────────────────────
+
+def _column_half_extents(col: LabelledColumn) -> tuple[float, float]:
+    half_w = (col.dim_x_mm or col.diameter_mm or 0.0) / 2.0
+    half_h = (col.dim_y_mm or col.diameter_mm or 0.0) / 2.0
+    return half_w, half_h
+
+
+def _column_body_bbox_mm(cand: _OnJoint) -> tuple[float, float, float, float]:
+    """Tight bbox around the column body in -00 mm: centre ± half annotated
+    dim. The raw YOLO bbox includes callout markup, so for grid-alignment
+    tests we work from centroid + dims."""
+    half_w, half_h = _column_half_extents(cand.col)
+    return (cand.cx_mm_00 - half_w, cand.cy_mm_00 - half_h,
+            cand.cx_mm_00 + half_w, cand.cy_mm_00 + half_h)
+
+
+def _joint_normal_pointing_away(cand: _OnJoint) -> tuple[float, float]:
+    """Joint normal pointing AWAY from the joint, towards the column body."""
+    tx, ty = cand.tangent
+    nx, ny = -ty, tx
+    fx, fy = cand.joint_foot_mm
+    if (cand.cx_mm_00 - fx) * nx + (cand.cy_mm_00 - fy) * ny < 0:
+        nx, ny = -nx, -ny
+    return nx, ny
+
+
+def _estimate_column_rect(cand: _OnJoint) -> tuple[float, float, float, float]:
+    """Estimate the column body rect when YOLO missed (orphan column):
+    offset the joint foot along the joint normal by the column's
+    perpendicular half-extent, build the rect around that estimated
+    centroid using annotated dims."""
+    nx, ny = _joint_normal_pointing_away(cand)
+    half_w, half_h = _column_half_extents(cand.col)
+    half_perp = half_w if abs(nx) >= abs(ny) else half_h
+    fx, fy = cand.joint_foot_mm
+    ecx = fx + nx * half_perp
+    ecy = fy + ny * half_perp
+    return (ecx - half_w, ecy - half_h, ecx + half_w, ecy + half_h)
+
+
+def _centroid_to_grid_intersection(
+    rect_mm: tuple[float, float, float, float],
+    axes:    GridAxes,
+) -> _GridIntersectionTest:
+    x0, y0, x1, y1 = rect_mm
+    x_lo, x_hi = min(x0, x1), max(x0, x1)
+    y_lo, y_hi = min(y0, y1), max(y0, y1)
+    cx = (x_lo + x_hi) / 2; cy = (y_lo + y_hi) / 2
+    hw = (x_hi - x_lo) / 2; hh = (y_hi - y_lo) / 2
+    ix = _nearest_index(cx, axes.x_mm)
+    iy = _nearest_index(cy, axes.y_mm)
+    Ix, Iy = axes.x_mm[ix], axes.y_mm[iy]
+    dx, dy = Ix - cx, Iy - cy
+    if abs(dx) >= abs(dy):
+        d_CS = hw; side_axis = GridAxis.V
+    else:
+        d_CS = hh; side_axis = GridAxis.H
+    return _GridIntersectionTest(
+        centre_mm=(cx, cy),
+        intersection_mm=(Ix, Iy),
+        intersection_idx=(ix, iy),
+        intersection_label=(_grid_label(axes.x_labels, ix),
+                            _grid_label(axes.y_labels, iy)),
+        d_CI_mm=math.hypot(dx, dy),
+        d_CS_mm=d_CS,
+        side_axis=side_axis,
+    )
+
+
+def _snap_face_to_grid_with_gap(
+    rect_mm: tuple[float, float, float, float],
+    test:    _GridIntersectionTest,
+    gap_mm:  float = HALF_DEFAULT_GAP_MM,
+) -> tuple[float, float, float, float]:
+    """Shift the rect along the dominant-displacement axis so the face nearest
+    the grid intersection sits `gap_mm` short of the perpendicular grid line
+    (face on the column-body side, grid line `gap_mm` further away)."""
+    x0, y0, x1, y1 = rect_mm
+    cx = (x0 + x1) / 2; cy = (y0 + y1) / 2
+    hw = abs(x1 - x0) / 2; hh = abs(y1 - y0) / 2
+    Ix, Iy = test.intersection_mm
+    if test.side_axis is GridAxis.V:
+        face_current = cx + math.copysign(hw, Ix - cx)
+        face_target  = Ix - math.copysign(gap_mm, Ix - cx)
+        dx = face_target - face_current
+        return (x0 + dx, y0, x1 + dx, y1)
+    face_current = cy + math.copysign(hh, Iy - cy)
+    face_target  = Iy - math.copysign(gap_mm, Iy - cy)
+    dy = face_target - face_current
+    return (x0, y0 + dy, x1, y1 + dy)
+
+
+def _signed_delta_to_nearest_grid(
+    centre_mm: tuple[float, float],
+    axes:      GridAxes,
+) -> _GridDelta:
+    cx, cy = centre_mm
+    ix = _nearest_index(cx, axes.x_mm)
+    iy = _nearest_index(cy, axes.y_mm)
+    return _GridDelta(
+        v_label=_grid_label(axes.x_labels, ix), dx_mm=cx - axes.x_mm[ix],
+        h_label=_grid_label(axes.y_labels, iy), dy_mm=cy - axes.y_mm[iy],
+    )
+
+
+# ── Candidate enumeration ────────────────────────────────────────────────
+
+def _has_any_dim(col: LabelledColumn) -> bool:
+    return col.diameter_mm is not None or col.dim_x_mm or col.dim_y_mm
+
+
+@dataclass
+class _PreJointCandidate:
+    page:         str
+    col:          LabelledColumn
+    cx_mm_00:     float
+    cy_mm_00:     float
+    bbox_mm_00:   tuple[float, float, float, float]
+    is_pair_half: bool
+
+
+def _build_candidates(
+    enlarged_results:  list[EnlargedExtractionResult],
+    overall_grid_info: dict,
+) -> list[_PreJointCandidate]:
+    """Enumerate every labelled column with at least one dimension, mapped
+    into -00 mm via compute_page_offset."""
+    out: list[_PreJointCandidate] = []
+    for er in enlarged_results:
+        if er.rejected:
+            continue
+        off = compute_page_offset(overall_grid_info, er.grid_info)
+        if off is None:
+            logger.debug(f"  {er.pdf_name}: no shared axis labels — skipped")
+            continue
+        bbox_to_mm = bbox_px_to_overall_mm(er.grid_info, off)
+        dx, dy = off
+        for col in er.columns:
+            if not _has_any_dim(col):
+                continue
+            out.append(_PreJointCandidate(
+                page=er.pdf_name, col=col,
+                cx_mm_00=col.center_mm_local[0] + dx,
+                cy_mm_00=col.center_mm_local[1] + dy,
+                bbox_mm_00=bbox_to_mm(col.bbox_px),
+                is_pair_half=FLAG_PAIR_HALF in col.flags,
+            ))
+    return out
+
+
+# ── Sync pipeline (CPU-bound; wrapped in asyncio.to_thread) ──────────────
+
+def _classify_one_half(
+    c:    _OnJoint,
+    axes: GridAxes,
+) -> OneHalfOnGrid | OneHalfOffGrid:
+    rect = (_estimate_column_rect(c) if FLAG_ORPHAN_ANNOTATION in c.col.flags
+            else _column_body_bbox_mm(c))
+    test = _centroid_to_grid_intersection(rect, axes)
+    dims_mm = (c.col.dim_x_mm, c.col.dim_y_mm)
+    if test.d_CS_mm < D_CS_THRESHOLD_MM:
+        v_label, h_label = test.intersection_label
+        snap_label = v_label if test.side_axis is GridAxis.V else h_label
+        return OneHalfOnGrid(
+            page=c.page, joint_label=c.joint_label,
+            label=c.col.label, dims_mm=dims_mm,
+            rect_mm=_snap_face_to_grid_with_gap(rect, test),
+            snap_grid_axis=test.side_axis, snap_grid_label=snap_label,
+        )
+    cx = (rect[0] + rect[2]) / 2
+    cy = (rect[1] + rect[3]) / 2
+    delta = _signed_delta_to_nearest_grid((cx, cy), axes)
+    return OneHalfOffGrid(
+        page=c.page, joint_label=c.joint_label,
+        label=c.col.label, dims_mm=dims_mm, rect_mm=rect,
+        nearest_v_grid_label=delta.v_label, dx_to_v_grid_mm=delta.dx_mm,
+        nearest_h_grid_label=delta.h_label, dy_to_h_grid_mm=delta.dy_mm,
+    )
+
+
+def _match_pairs(
+    pair_half_cands: list[_OnJoint],
+    axes:            GridAxes,
+) -> list[ColumnPair]:
+    """Greedy global minimum-distance match among same-page same-joint pair-
+    halves within PAIR_TWIN_MAX_MM, snapped to the nearest grid intersection
+    with the default gap straddling the joint normal."""
+    twin_edges: list[tuple[float, int, int]] = []
+    for i, j in itertools.combinations(range(len(pair_half_cands)), 2):
+        a, b = pair_half_cands[i], pair_half_cands[j]
+        # Cross-page or cross-joint matches don't represent a real
+        # back-to-back cast — joints are far apart so this is mostly a
+        # correctness hedge against a degenerate PAIR_TWIN_MAX_MM tuning.
+        if a.page != b.page or a.joint_idx != b.joint_idx:
+            continue
+        d = math.hypot(a.cx_mm_00 - b.cx_mm_00, a.cy_mm_00 - b.cy_mm_00)
+        if d <= PAIR_TWIN_MAX_MM:
+            twin_edges.append((d, i, j))
+    twin_edges.sort()
+
+    matched: set[int] = set()
+    out: list[ColumnPair] = []
+    half_off = PAIR_DEFAULT_GAP_MM / 2.0
+    for _, i, j in twin_edges:
+        if i in matched or j in matched:
+            continue
+        matched.add(i); matched.add(j)
+        a, b = pair_half_cands[i], pair_half_cands[j]
+        cx = (a.cx_mm_00 + b.cx_mm_00) / 2
+        cy = (a.cy_mm_00 + b.cy_mm_00) / 2
+        ix = _nearest_index(cx, axes.x_mm)
+        iy = _nearest_index(cy, axes.y_mm)
+        snap_x, snap_y = axes.x_mm[ix], axes.y_mm[iy]
+        tx, ty = a.tangent
+        nx, ny = -ty, tx
+        out.append(ColumnPair(
+            page=a.page, joint_label=a.joint_label,
+            label_a=a.col.label, label_b=b.col.label,
+            dims_a=(a.col.dim_x_mm, a.col.dim_y_mm),
+            dims_b=(b.col.dim_x_mm, b.col.dim_y_mm),
+            grid_intersection_mm=(snap_x, snap_y),
+            grid_label=(_grid_label(axes.x_labels, ix),
+                        _grid_label(axes.y_labels, iy)),
+            half_a_mm=(snap_x - nx * half_off, snap_y - ny * half_off),
+            half_b_mm=(snap_x + nx * half_off, snap_y + ny * half_off),
+        ))
+    return out
+
+
+def _run_sync(
+    enlarged_results:  list[EnlargedExtractionResult],
+    joints_00:         list[dict],
+    overall_grid_info: dict,
+) -> ColumnPairLayouts:
+    if not joints_00:
+        logger.info("column_pair_policy: no joints — emitting empty layout")
+        return ColumnPairLayouts(pairs=[], on_grid_halves=[], off_grid_halves=[])
+
+    x_mm, y_mm = page_xy_grids_mm(overall_grid_info)
+    axes = GridAxes(
+        x_mm=x_mm, y_mm=y_mm,
+        x_labels=overall_grid_info.get("x_labels") or [],
+        y_labels=overall_grid_info.get("y_labels") or [],
+    )
+
+    candidates = _build_candidates(enlarged_results, overall_grid_info)
+    joint_tangents = [_segment_tangents(j["polyline_mm"]) for j in joints_00]
+
+    on_joint: list[_OnJoint] = []
+    for c in candidates:
+        if not _bbox_intersects_joint_corridor(c.bbox_mm_00, joints_00, joint_tangents):
+            continue
+        _, ji, si, foot = _nearest_joint_attachment(c.cx_mm_00, c.cy_mm_00, joints_00)
+        on_joint.append(_OnJoint(
+            page=c.page, col=c.col,
+            cx_mm_00=c.cx_mm_00, cy_mm_00=c.cy_mm_00,
+            bbox_mm_00=c.bbox_mm_00, is_pair_half=c.is_pair_half,
+            joint_idx=ji, joint_seg_idx=si,
+            joint_foot_mm=foot,
+            joint_label=joints_00[ji]["label_text"],
+            tangent=joint_tangents[ji][si],
+        ))
+
+    pair_half_cands = [c for c in on_joint if c.is_pair_half]
+    one_half_cands  = [c for c in on_joint if not c.is_pair_half]
+
+    on_grid:  list[OneHalfOnGrid]  = []
+    off_grid: list[OneHalfOffGrid] = []
+    for c in one_half_cands:
+        classified = _classify_one_half(c, axes)
+        if isinstance(classified, OneHalfOnGrid):
+            on_grid.append(classified)
+        else:
+            off_grid.append(classified)
+
+    pairs = _match_pairs(pair_half_cands, axes)
+
+    n_lonely = len(pair_half_cands) - 2 * len(pairs)
+    logger.info(
+        f"column_pair_policy: {len(candidates)} candidates, "
+        f"{len(on_joint)} on-joint → {len(pairs)} pair(s) "
+        f"({n_lonely} lonely pair-halves), "
+        f"{len(on_grid)} on-grid half/halves, "
+        f"{len(off_grid)} off-grid half/halves"
+    )
+    return ColumnPairLayouts(
+        pairs=pairs,
+        on_grid_halves=on_grid,
+        off_grid_halves=off_grid,
+    )
+
+
+# ── Public entrypoint ─────────────────────────────────────────────────────
+
+async def detect_column_pair_layouts(
+    enlarged_results:  list[EnlargedExtractionResult],
+    joints_00:         list[dict] | list,
+    overall_grid_info: dict,
+) -> ColumnPairLayouts:
+    """Classify on-joint columns into full pairs / on-grid halves / off-grid
+    halves with default geometry on -00. All buckets carry review flags."""
+    # joints_00 may arrive as either ConstructionJoint dataclasses or as
+    # plain dicts (e.g. from the checkpoint JSON); normalise to dict-keyed
+    # access so internal helpers can use `j["polyline_mm"]`.
+    j_dicts = [
+        j if isinstance(j, dict)
+        else {
+            "label_text":   getattr(j, "label_text", ""),
+            "polyline_mm":  list(getattr(j, "polyline_mm", []) or []),
+            "total_mm":     float(getattr(j, "total_mm", 0.0)),
+            "source_pages": list(getattr(j, "source_pages", []) or []),
+        }
+        for j in joints_00
+    ]
+    return await asyncio.to_thread(_run_sync, enlarged_results, j_dicts, overall_grid_info)
