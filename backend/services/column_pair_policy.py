@@ -111,9 +111,16 @@ class GridAxes:
     y_labels: list[str]
 
 
+PerpAxis     = Literal["x", "y"]
+PairSide     = Literal["neg", "pos"]
+HalfSnapKind = Literal["on_grid", "off_grid"]
+
+
 @dataclass
 class ColumnPair:
-    """Back-to-back full pair anchored at a grid intersection on a joint."""
+    """Back-to-back full pair anchored at a grid intersection on a joint.
+    `pair_axis="x"` means halves vary along X (straddle a V grid line);
+    `"y"` means halves vary along Y (straddle an H grid line)."""
     page:                 str
     joint_label:          str
     label_a:              str | None
@@ -124,11 +131,20 @@ class ColumnPair:
     grid_label:           tuple[str, str]          # (V-line label, H-line label)
     half_a_mm:            tuple[float, float]
     half_b_mm:            tuple[float, float]
+    pair_axis:            PerpAxis
     default_gap_mm:       float = PAIR_DEFAULT_GAP_MM
 
-
-HalfSnapKind = Literal["on_grid", "off_grid"]
-PerpAxis     = Literal["x", "y"]
+    def pair_split_dict(self, side: PairSide) -> dict:
+        """Per-half `pair_split` payload — same shape `geometry_generator.py`
+        emits for v4 pairs, consumed by `api.routes._apply_pair_split` and the
+        red gap-editor in `EditPanel.jsx`."""
+        vlabel, hlabel = self.grid_label
+        return {
+            "axis":        self.pair_axis,
+            "side":        side,
+            "shared_line": vlabel if self.pair_axis == "x" else hlabel,
+            "gap_mm":      self.default_gap_mm,
+        }
 
 
 @dataclass
@@ -622,6 +638,7 @@ def _build_pair(
     dyn = b.cy_mm_00 - a.cy_mm_00
     norm = math.hypot(dxn, dyn) or 1.0
     nx, ny = dxn / norm, dyn / norm
+    pair_axis: PerpAxis = "x" if abs(dxn) >= abs(dyn) else "y"
     # Each centre sits half its body-width-along-normal AWAY from the joint
     # line, plus half the gap, so the faces are PAIR_DEFAULT_GAP_MM apart.
     half_gap = PAIR_DEFAULT_GAP_MM / 2.0
@@ -637,6 +654,7 @@ def _build_pair(
                     _grid_label(axes.y_labels, iy)),
         half_a_mm=(snap_x - nx * off_a, snap_y - ny * off_a),
         half_b_mm=(snap_x + nx * off_b, snap_y + ny * off_b),
+        pair_axis=pair_axis,
     )
 
 

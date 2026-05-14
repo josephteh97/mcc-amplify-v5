@@ -155,6 +155,8 @@ def _apply_column_pair_layouts_to_recipe(
         idx = _find_nearest(gx, gy)
         ax, ay = pair.half_a_mm
         bx, by = pair.half_b_mm
+        neg_split = pair.pair_split_dict("neg")
+        pos_split = pair.pair_split_dict("pos")
         if idx is None:
             new_a: dict = {
                 "location":   {"x": ax, "y": _to_revit_y(ay, total_y_mm)},
@@ -162,6 +164,7 @@ def _apply_column_pair_layouts_to_recipe(
                 "Parameters": {},
             }
             _stamp_rect_dims(new_a, pair.dims_a, pair.label_a)
+            new_a["pair_split"] = neg_split
             mark_review(new_a)
             cols.append(new_a)
         else:
@@ -173,6 +176,7 @@ def _apply_column_pair_layouts_to_recipe(
             )
             canonical["location"] = {"x": ax, "y": _to_revit_y(ay, total_y_mm)}
             _stamp_rect_dims(canonical, pair.dims_a, pair.label_a)
+            canonical["pair_split"] = neg_split
             mark_review(canonical)
         new_b: dict = {
             "location":   {"x": bx, "y": _to_revit_y(by, total_y_mm)},
@@ -180,6 +184,7 @@ def _apply_column_pair_layouts_to_recipe(
             "Parameters": {},
         }
         _stamp_rect_dims(new_b, pair.dims_b, pair.label_b)
+        new_b["pair_split"] = pos_split
         mark_review(new_b)
         cols.append(new_b)
         n_pair += 1

@@ -327,29 +327,27 @@ def _find_grid_line_mm(grids: list[dict], axis: str, name: str) -> float | None:
 
 def _apply_pair_split(elem: dict, grids: list[dict]) -> None:
     """Recompute the column's Location from its `pair_split` payload.
-
-    A full pair straddles a single grid line; each column's offset from
-    that line is `(gap_mm/2 + width/2)` along the pair axis, sign decided
-    by the column's `side` ("neg" = west/south, "pos" = east/north). The
-    perpendicular coord stays at the value geometry_generator initially
-    placed on the shared H/V line — the gap edit only moves the columns
-    along the pair axis.
+    Offset is `(gap_mm + pair_extent)/2` along the pair axis — width for
+    axis="x", depth for axis="y". `side="neg"/"pos"` is authored in
+    image-down coords by the policy, so the sign inverts for axis="y"
+    where the recipe is Revit-Y-up (otherwise a gap edit would push the
+    column to the wrong side of the grid line — see the 490mm overlap bug).
     """
     ps = elem.get("pair_split") or {}
     axis  = ps.get("axis")
     side  = ps.get("side")
     label = ps.get("shared_line")
     gap   = float(ps.get("gap_mm", 0.0))
-    width = float(elem.get("width") or 0.0)
-    if not (axis and side and label) or width <= 0:
+    pair_extent = float(elem.get("width" if axis == "x" else "depth") or 0.0)
+    if not (axis and side and label) or pair_extent <= 0:
         return
 
     line_mm = _find_grid_line_mm(grids, "V" if axis == "x" else "H", label)
     if line_mm is None:
         return
 
-    sign = -1.0 if side == "neg" else 1.0
-    offset = gap / 2.0 + width / 2.0
+    sign = (-1.0 if side == "neg" else 1.0) * (-1.0 if axis == "y" else 1.0)
+    offset = gap / 2.0 + pair_extent / 2.0
     loc = elem.get("location") or {}
     z = loc.get("z", 0.0)
     if axis == "x":
