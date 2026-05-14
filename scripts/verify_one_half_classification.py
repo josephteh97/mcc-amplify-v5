@@ -210,7 +210,7 @@ def _run_one(remaining, joints_00, axes):
             f"src=({cx_src:.0f},{cy_src:.0f}) "
             f"intersection {v_label}/{h_label} "
             f"d_CI={d_CI:.0f}mm d_CS={test.d_CS_mm:.0f}mm "
-            f"({test.side_axis.value}) ratio={ratio:.2f} → {verdict}"
+            f"ratio={ratio:.2f} → {verdict}"
         )
 
     print(f"\n*** RESULT: {n_on} on-grid + {n_off} off-grid ***")

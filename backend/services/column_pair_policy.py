@@ -132,11 +132,14 @@ class OneHalfOnGrid:
     The face sits `HALF_DEFAULT_GAP_MM` short of the perpendicular grid line
     at the nearest grid intersection; the centroid on the other axis lands on
     the perp grid line of the same intersection. The operator confirms the
-    gap visually on the 3D rendering."""
+    gap visually on the 3D rendering. `orig_centre_mm` is the column's
+    pre-snap -00 centroid so downstream consumers can locate the existing
+    recipe row to mutate (rather than appending a duplicate next to it)."""
     page:                 str
     joint_label:          str
     label:                str | None
     dims_mm:              tuple[float | None, float | None]
+    orig_centre_mm:       tuple[float, float]
     rect_mm:              tuple[float, float, float, float]   # grid-snapped
     snap_grid_axis:       GridAxis
     snap_grid_label:      str
@@ -148,11 +151,14 @@ class OneHalfOffGrid:
     `HALF_DEFAULT_GAP_MM` short of the construction joint dashline along the
     joint normal; the centroid on the joint-tangent axis lands on the nearest
     perpendicular grid line. Operator keys in the V/H grid deltas and
-    confirms the gap on the 3D rendering."""
+    confirms the gap on the 3D rendering. `orig_centre_mm` is the column's
+    pre-snap -00 centroid so downstream consumers can locate the existing
+    recipe row to mutate (rather than appending a duplicate next to it)."""
     page:                  str
     joint_label:           str
     label:                 str | None
     dims_mm:               tuple[float | None, float | None]
+    orig_centre_mm:        tuple[float, float]
     rect_mm:               tuple[float, float, float, float]   # joint-snapped
     nearest_v_grid_label:  str
     dx_to_v_grid_mm:       float                                # signed
@@ -317,10 +323,13 @@ def _column_body_bbox_mm(cand: _OnJoint) -> tuple[float, float, float, float]:
 def _estimate_column_rect(cand: _OnJoint) -> tuple[float, float, float, float]:
     """Source-rect estimator for orphan-annotation columns: offset the joint
     foot along the joint normal by the column's perpendicular half-extent.
-    The YOLO centroid is unreliable for these, so we anchor to the joint."""
+    The YOLO centroid is unreliable for these, so we anchor to the joint.
+    See `_classify_one_half` for why we use `min(half_w, half_h)` instead of
+    projecting onto the joint-normal axis (annotation-order vs physical-order
+    dims, resolved later by the orchestrator's path-orientation pass)."""
     nx, ny = _joint_normal_pointing_away(cand)
     half_w, half_h = _column_half_extents(cand.col)
-    half_perp = half_w if abs(nx) >= abs(ny) else half_h
+    half_perp = min(half_w, half_h)
     fx, fy = cand.joint_foot_mm
     return _rect_from_centre(fx + nx * half_perp, fy + ny * half_perp, half_w, half_h)
 
@@ -336,19 +345,18 @@ class _GridIntersectionTest:
     centre_mm:          tuple[float, float]
     intersection_mm:    tuple[float, float]
     intersection_idx:   tuple[int, int]        # (ix, iy) into axes.x_mm / axes.y_mm
-    side_axis:          GridAxis
-    d_CS_mm:            float                  # half-extent along dominant displacement axis
+    d_CS_mm:            float                  # column half-extent along dominant displacement axis
 
 
 def _centroid_to_grid_intersection(
     rect_mm: tuple[float, float, float, float],
     axes:    GridAxes,
 ) -> _GridIntersectionTest:
-    """Pick the nearest grid intersection to the rect centroid and report
-    which axis carries the dominant displacement. `d_CS_mm` is the column
-    half-extent along that axis — small `d_CS_mm` means the face on the
-    intersection side sits close to the centroid, so face-snapping won't
-    tear the body off the joint."""
+    """Pick the nearest grid intersection to the rect centroid. `d_CS_mm` is
+    the column half-extent along the axis carrying the dominant displacement
+    to that intersection — small `d_CS_mm` means the face on the intersection
+    side sits close to the centroid, so face-snapping won't tear the body off
+    the joint (the on-grid classifier)."""
     x0, y0, x1, y1 = rect_mm
     cx = (x0 + x1) / 2; cy = (y0 + y1) / 2
     hw = abs(x1 - x0) / 2; hh = abs(y1 - y0) / 2
@@ -356,15 +364,11 @@ def _centroid_to_grid_intersection(
     iy = _nearest_index(cy, axes.y_mm)
     Ix, Iy = axes.x_mm[ix], axes.y_mm[iy]
     dx, dy = Ix - cx, Iy - cy
-    if abs(dx) >= abs(dy):
-        side_axis, d_CS = GridAxis.V, hw
-    else:
-        side_axis, d_CS = GridAxis.H, hh
+    d_CS = hw if abs(dx) >= abs(dy) else hh
     return _GridIntersectionTest(
         centre_mm=(cx, cy),
         intersection_mm=(Ix, Iy),
         intersection_idx=(ix, iy),
-        side_axis=side_axis,
         d_CS_mm=d_CS,
     )
 
@@ -435,38 +439,48 @@ def _classify_one_half(
 ) -> OneHalfOnGrid | OneHalfOffGrid:
     dims_mm = (c.col.dim_x_mm, c.col.dim_y_mm)
     half_w, half_h = _column_half_extents(c.col)
+    orig_centre_mm = (c.cx_mm_00, c.cy_mm_00)
     rect = _one_half_source_rect(c)
     test = _centroid_to_grid_intersection(rect, axes)
-    cx_src, cy_src = test.centre_mm
-    Ix, Iy = test.intersection_mm
+
+    # Joint orientation drives which axis the face snaps along; for axis-
+    # aligned joints (the only kind the detector currently emits) the
+    # dominant component of the tangent is ~±1 and the other ~0.
+    nx, ny = _joint_normal_pointing_away(c)
+    # Long side runs parallel to the joint, so project across the joint with
+    # the SHORT side. `dim_x_mm`/`dim_y_mm` follow annotation order, not
+    # physical XY (the orchestrator's path-orientation pass swaps width/depth
+    # later), so use `min(half_w, half_h)` rather than projecting onto the
+    # joint normal axis.
+    half_perp = min(half_w, half_h)
+    tx, ty = c.tangent
+    joint_horizontal = abs(tx) >= abs(ty)
+
     if test.d_CS_mm < D_CS_THRESHOLD_MM:
         ix, iy = test.intersection_idx
-        if test.side_axis is GridAxis.V:
-            new_cx = Ix - math.copysign(half_w + HALF_DEFAULT_GAP_MM, Ix - cx_src)
-            new_cy = Iy
-            snap_label = _grid_label(axes.x_labels, ix)
-        else:
-            new_cy = Iy - math.copysign(half_h + HALF_DEFAULT_GAP_MM, Iy - cy_src)
+        Ix, Iy = test.intersection_mm
+        if joint_horizontal:
             new_cx = Ix
+            new_cy = Iy + ny * (half_perp + HALF_DEFAULT_GAP_MM)
+            snap_axis  = GridAxis.H
             snap_label = _grid_label(axes.y_labels, iy)
+        else:
+            new_cx = Ix + nx * (half_perp + HALF_DEFAULT_GAP_MM)
+            new_cy = Iy
+            snap_axis  = GridAxis.V
+            snap_label = _grid_label(axes.x_labels, ix)
         return OneHalfOnGrid(
             page=c.page, joint_label=c.joint_label,
             label=c.col.label, dims_mm=dims_mm,
+            orig_centre_mm=orig_centre_mm,
             rect_mm=_rect_from_centre(new_cx, new_cy, half_w, half_h),
-            snap_grid_axis=test.side_axis, snap_grid_label=snap_label,
+            snap_grid_axis=snap_axis, snap_grid_label=snap_label,
         )
 
-    nx, ny = _joint_normal_pointing_away(c)
-    half_perp = _half_width_along(c.col, nx, ny)
     fx, fy = c.joint_foot_mm
     par_cx = fx + (half_perp + HALF_DEFAULT_GAP_MM) * nx
     par_cy = fy + (half_perp + HALF_DEFAULT_GAP_MM) * ny
-    # Joint detector currently emits only axis-aligned dashlines, so the
-    # tangent is ~(±1,0) or ~(0,±1); the dominant component picks which
-    # perpendicular grid family centres the joint-tangent axis. A 45° joint
-    # would make this ambiguous — revisit if/when the detector emits them.
-    tx, ty = c.tangent
-    if abs(tx) >= abs(ty):
+    if joint_horizontal:
         new_cx = axes.x_mm[_nearest_index(par_cx, axes.x_mm)]
         new_cy = par_cy
     else:
@@ -476,7 +490,8 @@ def _classify_one_half(
     delta = _signed_delta_to_nearest_grid((new_cx, new_cy), axes)
     return OneHalfOffGrid(
         page=c.page, joint_label=c.joint_label,
-        label=c.col.label, dims_mm=dims_mm, rect_mm=snapped,
+        label=c.col.label, dims_mm=dims_mm,
+        orig_centre_mm=orig_centre_mm, rect_mm=snapped,
         nearest_v_grid_label=delta.v_label, dx_to_v_grid_mm=delta.dx_mm,
         nearest_h_grid_label=delta.h_label, dy_to_h_grid_mm=delta.dy_mm,
     )
