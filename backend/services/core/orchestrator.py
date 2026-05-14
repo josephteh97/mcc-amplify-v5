@@ -113,11 +113,13 @@ def _apply_column_pair_layouts_to_recipe(
     Recipe `location` is Revit-Y-up; `rect_mm` and `*_mm` from the policy
     are image-Y-down (matches `pixel_to_world`) — `_to_revit_y` flips it.
     """
-    def _find_nearest(x_mm_id: float, y_mm_id: float):
+    def _find_nearest(x_mm_id: float, y_mm_id: float, *, tol_mm=None, where=None):
         y_recipe = _to_revit_y(y_mm_id, total_y_mm)
         best_idx = None
-        best_d   = find_tol_mm
+        best_d   = tol_mm if tol_mm is not None else find_tol_mm
         for i, c in enumerate(cols):
+            if where is not None and not where(c):
+                continue
             loc = c.get("location") or {}
             cx, cy = loc.get("x", 0.0), loc.get("y", 0.0)
             d = math.hypot(cx - x_mm_id, cy - y_recipe)
@@ -182,15 +184,24 @@ def _apply_column_pair_layouts_to_recipe(
         n_pair += 1
 
     def _apply_one_half(h) -> None:
-        """Stamp a one-half column onto the recipe. Locate the existing row
-        by the column's PRE-snap centroid (`h.orig_centre_mm`) — otherwise
-        the snapped position may sit closer to a different column than to
-        the candidate's own original spot, leaving the original orphan in
-        place and appending a duplicate next to it."""
+        """Stamp a one-half column onto the recipe. If `_find_nearest` misses
+        within `find_tol_mm`, also look for an orphan the cross-page mapper
+        promoted to its nearest grid intersection — that row sits beyond the
+        find-tol radius but is the same orphan, so mutate it in place rather
+        than append a duplicate next to it."""
         rx0, ry0, rx1, ry1 = h.rect_mm
         cx = (rx0 + rx1) / 2
         cy = (ry0 + ry1) / 2
         idx = _find_nearest(*h.orig_centre_mm)
+        if idx is None and h.label:
+            idx = _find_nearest(
+                *h.orig_centre_mm,
+                tol_mm=GRID_BAY_MM,
+                where=lambda c: (
+                    c.get("type_mark") == h.label
+                    and FLAG_PROMOTED_FROM_ORPHAN in (c.get("flags") or [])
+                ),
+            )
         loc = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
         if idx is None:
             new_col: dict = {"location": loc, "Properties": {}, "Parameters": {}}
@@ -248,6 +259,11 @@ _PATH_RECT_SEARCH_MM:    float = 850.0
 # boxes are very elongated (often 1:5+), real columns sit within 1:2.5.
 _PATH_RECT_MIN_ASPECT:   float = 0.4
 _PATH_RECT_MAX_ASPECT:   float = 2.5
+
+# Cross-page-mapper snaps unbound orphans to their nearest grid intersection,
+# so the row can sit up to a half-bay away from the orphan's original centre.
+# Bound the duplicate-search radius at one full bay to cover that snap.
+GRID_BAY_MM: float = 8400.0
 
 
 def _has_v5_type_mark(col: dict) -> bool:
