@@ -39,6 +39,7 @@ from backend.services.geometry_generator import (
     RECT_COLUMN_FAMILY,
     format_column_symbol,
     mark_review,
+    rect_type_name,
 )
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
@@ -129,7 +130,7 @@ def _apply_column_pair_layouts_to_recipe(
                 best_idx = i
         return best_idx
 
-    def _stamp_rect_dims(col: dict, dims_xy, label):
+    def _stamp_rect_dims(col: dict, dims_xy, label, annot_dims_xy=(None, None)):
         wx, wy = dims_xy
         if wx is None or wy is None:
             return
@@ -143,10 +144,8 @@ def _apply_column_pair_layouts_to_recipe(
         col.setdefault("Parameters", {})
         col["Parameters"]["Family"] = RECT_COLUMN_FAMILY
         if label:
-            col["type_mark"]          = label
-            col["type_name"]          = format_column_symbol(
-                "rectangular", w, d, label,
-            )
+            col["type_mark"]            = label
+            col["type_name"]            = rect_type_name(w, d, label, *annot_dims_xy)
             col["Parameters"]["Symbol"] = col["type_name"]
 
     n_pair = 0
@@ -163,7 +162,7 @@ def _apply_column_pair_layouts_to_recipe(
                 "Properties": {},
                 "Parameters": {},
             }
-            _stamp_rect_dims(new_a, pair.dims_a, pair.label_a)
+            _stamp_rect_dims(new_a, pair.dims_a, pair.label_a, pair.annot_dims_a)
             new_a["pair_split"] = neg_split
             mark_review(new_a)
             cols.append(new_a)
@@ -175,7 +174,7 @@ def _apply_column_pair_layouts_to_recipe(
                 f"width={canonical.get('width')} depth={canonical.get('depth')}"
             )
             canonical["location"] = {"x": ax, "y": _to_revit_y(ay, total_y_mm)}
-            _stamp_rect_dims(canonical, pair.dims_a, pair.label_a)
+            _stamp_rect_dims(canonical, pair.dims_a, pair.label_a, pair.annot_dims_a)
             canonical["pair_split"] = neg_split
             mark_review(canonical)
         new_b: dict = {
@@ -183,7 +182,7 @@ def _apply_column_pair_layouts_to_recipe(
             "Properties": {},
             "Parameters": {},
         }
-        _stamp_rect_dims(new_b, pair.dims_b, pair.label_b)
+        _stamp_rect_dims(new_b, pair.dims_b, pair.label_b, pair.annot_dims_b)
         new_b["pair_split"] = pos_split
         mark_review(new_b)
         cols.append(new_b)
@@ -210,6 +209,9 @@ def _apply_column_pair_layouts_to_recipe(
             )
         loc = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
         half_snap = h.half_snap.to_recipe_dict()
+        # One-halves: `h.dims_mm` already follows annotation order per
+        # `_classify_one_half`, so the type_name fallback (annot=None →
+        # physical) yields the correct verbatim string without plumbing.
         if idx is None:
             new_col: dict = {"location": loc, "Properties": {}, "Parameters": {}}
             _stamp_rect_dims(new_col, h.dims_mm, h.label)
@@ -323,13 +325,8 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
         col["Properties"]["Width"]  = w
         col["Properties"]["Depth"]  = d
         col["Parameters"]["Family"] = RECT_COLUMN_FAMILY
-        # Revit type-name uses the consultant's annotation order
-        # (e.g. "H-C9 1150x800mm" verbatim) when available; otherwise
-        # falls back to physical width × depth.
-        ax = sc.annot_dim_x_mm if sc.annot_dim_x_mm is not None else w
-        ay = sc.annot_dim_y_mm if sc.annot_dim_y_mm is not None else d
-        col["type_name"] = format_column_symbol(
-            "rectangular", float(ax), float(ay), sc.label,
+        col["type_name"] = rect_type_name(
+            w, d, sc.label, sc.annot_dim_x_mm, sc.annot_dim_y_mm,
         )
         col["Parameters"]["Symbol"] = col["type_name"]
     # else: label only, no dim → leave any pre-existing geometry alone.

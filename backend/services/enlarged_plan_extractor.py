@@ -488,12 +488,26 @@ def _emit_pair_halves(
 ) -> int:
     """Append two LabelledColumns from the rect-pair halves; return 2.
 
-    `annots` is the pair's shared annotation dim payload (ax, ay) in
-    consultant order — passed through to each half so the Revit type
-    name preserves the original text order."""
+    `dim_x_mm` / `dim_y_mm` go into physical X-Y order so the pair-axis
+    offset (via `_half_width_along`) is correct. `annot_dim_x_mm` /
+    `annot_dim_y_mm` preserve consultant order verbatim for the Revit
+    type name. The back-to-back bbox can include the inter-half gap
+    strip (a real 800×390 pair gets measured 800×600 — the 490mm clash
+    bug), so the measured rect is unreliable for the *value* of either
+    physical dim; we trust the annotation and assign bigger→longer
+    measured axis to recover orientation.
+    `_resolve_orientation` isn't suitable: its aspect tolerance always
+    falls through on this systematic mismatch.
+    """
     ax, ay = annots if annots is not None else (None, None)
     for h, lbl in zip(halves, labels):
         bbox = h["bbox_px"]
+        measured_w, measured_h = float(h["w_mm"]), float(h["h_mm"])
+        if annots is None:
+            dx, dy = measured_w, measured_h
+        else:
+            big, small = max(ax, ay), min(ax, ay)
+            dx, dy = (big, small) if measured_w >= measured_h else (small, big)
         out.append(LabelledColumn(
             bbox_px=tuple(float(v) for v in bbox),
             center_px=(float((bbox[0] + bbox[2]) / 2.0),
@@ -501,8 +515,8 @@ def _emit_pair_halves(
             center_mm_local=(float(h["cx_mm"]), float(h["cy_mm"])),
             label=lbl,
             shape="rectangular",
-            dim_x_mm=float(h["w_mm"]),
-            dim_y_mm=float(h["h_mm"]),
+            dim_x_mm=dx,
+            dim_y_mm=dy,
             annot_dim_x_mm=ax,
             annot_dim_y_mm=ay,
             flags=[FLAG_PAIR_HALF],

@@ -100,6 +100,21 @@ def format_column_symbol(
         return f"{prefix}Φ{int(width_mm)}"
     return f"{prefix}{int(width_mm)}x{int(depth_mm)}mm"
 
+
+def rect_type_name(
+    width_mm: float,
+    depth_mm: float,
+    type_mark: str,
+    annot_x: float | None = None,
+    annot_y: float | None = None,
+) -> str:
+    """Rectangular type name with consultant annotation order preferred —
+    "C1 390x800mm" stays verbatim even when physical width-along-X is 800.
+    Falls back to physical width × depth when no annotation is captured."""
+    tx = float(annot_x) if annot_x is not None else float(width_mm)
+    ty = float(annot_y) if annot_y is not None else float(depth_mm)
+    return format_column_symbol("rectangular", tx, ty, type_mark)
+
 # Columns with aspect ratio within this fractional threshold are treated as square.
 # 20% absorbs YOLO bbox noise (e.g. 720×880 reported for a true 800×800).
 SQUARE_ASPECT_THRESHOLD = 0.20  # 20%

@@ -127,6 +127,8 @@ class ColumnPair:
     label_b:              str | None
     dims_a:               tuple[float | None, float | None]
     dims_b:               tuple[float | None, float | None]
+    annot_dims_a:         tuple[float | None, float | None]
+    annot_dims_b:         tuple[float | None, float | None]
     grid_intersection_mm: tuple[float, float]
     grid_label:           tuple[str, str]          # (V-line label, H-line label)
     half_a_mm:            tuple[float, float]
@@ -649,6 +651,8 @@ def _build_pair(
         label_a=a.col.label, label_b=b.col.label,
         dims_a=(a.col.dim_x_mm, a.col.dim_y_mm),
         dims_b=(b.col.dim_x_mm, b.col.dim_y_mm),
+        annot_dims_a=(a.col.annot_dim_x_mm, a.col.annot_dim_y_mm),
+        annot_dims_b=(b.col.annot_dim_x_mm, b.col.annot_dim_y_mm),
         grid_intersection_mm=(snap_x, snap_y),
         grid_label=(_grid_label(axes.x_labels, ix),
                     _grid_label(axes.y_labels, iy)),
