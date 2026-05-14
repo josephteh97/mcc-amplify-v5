@@ -78,6 +78,7 @@ const EditPanel = ({
   const [fields, setFields] = useState({});
   const [gridOffset, setGridOffset] = useState(null);
   const [pairSplit, setPairSplit] = useState(null);
+  const [halfSnap,  setHalfSnap]  = useState(null);
 
   // Reset local form state whenever a different element is selected
   useEffect(() => {
@@ -89,6 +90,7 @@ const EditPanel = ({
     setFields(initial);
     setGridOffset(element.grid_offset ? { ...element.grid_offset } : null);
     setPairSplit(element.pair_split ? { ...element.pair_split } : null);
+    setHalfSnap(element.half_snap   ? { ...element.half_snap   } : null);
   }, [element, elementType, elementIndex]);
 
   const handleChange = (key, value) => {
@@ -101,6 +103,10 @@ const EditPanel = ({
 
   const handlePairGapChange = (value) => {
     setPairSplit(prev => ({ ...prev, gap_mm: value }));
+  };
+
+  const handleHalfGapChange = (value) => {
+    setHalfSnap(prev => ({ ...prev, gap_mm: value }));
   };
 
   const handleApply = () => {
@@ -132,6 +138,12 @@ const EditPanel = ({
       const gap = parseFloat(pairSplit.gap_mm);
       if (!isNaN(gap) && gap >= 0) {
         changes.pair_split = { ...pairSplit, gap_mm: gap };
+      }
+    }
+    if (halfSnap) {
+      const gap = parseFloat(halfSnap.gap_mm);
+      if (!isNaN(gap) && gap >= 0) {
+        changes.half_snap = { ...halfSnap, gap_mm: gap };
       }
     }
     onApply(changes);
@@ -286,6 +298,30 @@ const EditPanel = ({
               type="number"
               value={pairSplit.gap_mm ?? ''}
               onChange={e => handlePairGapChange(e.target.value)}
+              step="1"
+              min="0"
+              className="w-full bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* One-half snap gap — gap between the column face and its anchor
+          (grid line for on-grid, joint dashline for off-grid). Backend
+          re-derives Location from the persisted snap anchors. */}
+      {halfSnap && (
+        <div className="mx-4 mb-3 p-3 bg-amber-950/30 border border-amber-800/40 rounded-lg space-y-2">
+          <div className="text-[10px] font-semibold text-amber-300 uppercase tracking-widest">
+            One-half · {halfSnap.kind === 'on_grid' ? 'on-grid (face → grid line)' : 'off-grid (face → joint line)'}
+          </div>
+          <div>
+            <label className="block text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-1">
+              Gap (mm) — between column face and {halfSnap.kind === 'on_grid' ? 'grid line' : 'joint dashline'}
+            </label>
+            <input
+              type="number"
+              value={halfSnap.gap_mm ?? ''}
+              onChange={e => handleHalfGapChange(e.target.value)}
               step="1"
               min="0"
               className="w-full bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"

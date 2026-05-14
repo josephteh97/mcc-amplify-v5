@@ -20,6 +20,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from api.websocket import manager as ws_manager
+from services.column_pair_policy import HalfSnap
 from services.core.orchestrator import PipelineOrchestrator
 from services.geometry_generator import FLAG_REVIEW_REQUIRED
 from services.corrections_logger import CorrectionsLogger
@@ -286,7 +287,7 @@ _BLOCKED_FIELDS        = {"id", "level", "top_level", "host_wall_id",
 # FIELD_DEFS. Changing this list is a breaking change for the edit UI.
 _PATCH_FIELD_SCHEMA: dict[str, set[str]] = {
     "walls":    {"thickness", "height", "material", "is_structural"},
-    "columns":  {"width", "depth", "height", "shape", "material", "grid_offset", "pair_split"},
+    "columns":  {"width", "depth", "height", "shape", "material", "grid_offset", "pair_split", "half_snap"},
     "doors":    {"width", "height", "type_name"},
     "windows":  {"width", "height", "type_name"},
     "floors":   {"thickness"},
@@ -355,6 +356,17 @@ def _apply_pair_split(elem: dict, grids: list[dict]) -> None:
         new_x, new_y = line_mm + sign * offset, loc.get("y", 0.0)
     else:
         new_x, new_y = loc.get("x", 0.0), line_mm + sign * offset
+    elem["location"] = {"x": new_x, "y": new_y, "z": z}
+    elem.setdefault("Parameters", {})["Location"] = {"X": new_x, "Y": new_y, "Z": z}
+
+
+def _apply_half_snap(elem: dict, total_y_mm: float) -> None:
+    """Recompute a one-half column's Location from its `half_snap` payload
+    after the operator overrides `gap_mm`. Snap math lives on `HalfSnap`."""
+    snap = HalfSnap.from_recipe_dict(elem["half_snap"])
+    cx_id, cy_id = snap.derive_centre_mm()
+    z = (elem.get("location") or {}).get("z", 0.0)
+    new_x, new_y = cx_id, total_y_mm - cy_id
     elem["location"] = {"x": new_x, "y": new_y, "z": z}
     elem.setdefault("Parameters", {})["Location"] = {"X": new_x, "Y": new_y, "Z": z}
 
@@ -446,6 +458,11 @@ async def patch_recipe(job_id: str, patch: RecipePatch):
             _apply_grid_offset(elem, recipe.get("grids", []))
         if patch.element_type == "columns" and "pair_split" in patch.changes:
             _apply_pair_split(elem, recipe.get("grids", []))
+        if patch.element_type == "columns" and "half_snap" in patch.changes:
+            total_y_mm = float(
+                (recipe.get("metadata") or {}).get("total_y_mm", 0.0)
+            )
+            _apply_half_snap(elem, total_y_mm)
 
     recipe[patch.element_type] = elems
     with open(tx, "w") as f:

@@ -59,6 +59,7 @@ from backend.services.security.secure_renderer import SecurePDFRenderer, Resourc
 from backend.services.pdf_processing.processors import VectorProcessor, StreamingProcessor
 from backend.services.fusion.pipeline import HybridFusionPipeline
 from backend.services.grid_detector import GridDetector
+from backend.services.intelligence.grid_coords import grid_total_y_mm
 from backend.services.semantic_analyzer import SemanticAnalyzer
 from backend.services.geometry_generator import GeometryGenerator
 from backend.services.exporters.rvt_exporter import RvtExporter
@@ -203,15 +204,18 @@ def _apply_column_pair_layouts_to_recipe(
                 ),
             )
         loc = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
+        half_snap = h.half_snap.to_recipe_dict()
         if idx is None:
             new_col: dict = {"location": loc, "Properties": {}, "Parameters": {}}
             _stamp_rect_dims(new_col, h.dims_mm, h.label)
+            new_col["half_snap"] = half_snap
             mark_review(new_col)
             cols.append(new_col)
             return
         canonical = cols[idx]
         canonical["location"] = loc
         _stamp_rect_dims(canonical, h.dims_mm, h.label)
+        canonical["half_snap"] = half_snap
         mark_review(canonical)
 
     for h in layouts.on_grid_halves:
@@ -995,6 +999,10 @@ class PipelineOrchestrator:
             Path(transaction_path).parent.mkdir(parents=True, exist_ok=True)
             # Embed job_id so the Revit macro knows the output filename
             recipe["job_id"] = job_id
+            # Persist total_y_mm so PATCH handlers can flip image-Y-down snap
+            # anchors (`half_snap`) back to Revit-Y-up `location` coords
+            # without re-running grid detection.
+            recipe.setdefault("metadata", {})["total_y_mm"] = grid_total_y_mm(grid_info)
             with open(transaction_path, "w") as f:
                 json.dump(recipe, f)
 
@@ -1264,7 +1272,7 @@ class PipelineOrchestrator:
         # mapper works in the image-down convention that GridDetector and
         # the enlarged extractor produce, so we have to undo the flip
         # before matching, then redo it for the review entries.
-        total_y_mm = sum(overall_grid_info.get("y_spacings_mm", []) or [0.0])
+        total_y_mm = grid_total_y_mm(overall_grid_info)
 
         canonical = [
             {

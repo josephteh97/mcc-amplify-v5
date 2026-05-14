@@ -42,6 +42,7 @@ import itertools
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 from loguru import logger
 
@@ -126,6 +127,69 @@ class ColumnPair:
     default_gap_mm:       float = PAIR_DEFAULT_GAP_MM
 
 
+HalfSnapKind = Literal["on_grid", "off_grid"]
+PerpAxis     = Literal["x", "y"]
+
+
+@dataclass
+class HalfSnap:
+    """Per-half-column snap anchors persisted on the recipe so an operator
+    can override the default gap and have the location re-derived without
+    re-running the policy. All coords are -00 image-Y-down (the orchestrator
+    flips Y when writing to a recipe `location`)."""
+    kind:           HalfSnapKind          # face anchors to grid intersection vs joint foot
+    face_anchor:    tuple[float, float]   # grid intersection (on-grid) or joint foot (off-grid)
+    normal:         tuple[float, float]   # joint normal pointing away from joint, toward column
+    half_perp_mm:   float                 # column half-extent across the joint
+    perp_axis:      PerpAxis               # axis the perpendicular grid line locks
+    perp_value_mm:  float                 # perpendicular grid-line coord (image-Y-down)
+    gap_mm:         float                 # current gap between face and anchor
+
+    def to_recipe_dict(self) -> dict:
+        """Serialise to the JSON shape the orchestrator writes onto recipe rows
+        (and the PATCH handler reads back via `from_recipe_dict`)."""
+        return {
+            "kind":          self.kind,
+            "face_anchor":   {"x": self.face_anchor[0], "y": self.face_anchor[1]},
+            "normal":        {"x": self.normal[0],      "y": self.normal[1]},
+            "half_perp_mm":  self.half_perp_mm,
+            "perp_axis":     self.perp_axis,
+            "perp_value_mm": self.perp_value_mm,
+            "gap_mm":        self.gap_mm,
+        }
+
+    @classmethod
+    def from_recipe_dict(cls, d: dict) -> "HalfSnap":
+        fa  = d["face_anchor"]
+        nrm = d["normal"]
+        return cls(
+            kind=d["kind"],
+            face_anchor=(float(fa["x"]), float(fa["y"])),
+            normal=(float(nrm["x"]), float(nrm["y"])),
+            half_perp_mm=float(d["half_perp_mm"]),
+            perp_axis=d["perp_axis"],
+            perp_value_mm=float(d["perp_value_mm"]),
+            gap_mm=float(d["gap_mm"]),
+        )
+
+    def derive_centre_mm(self) -> tuple[float, float]:
+        """Re-derive the snapped column centroid (-00 image-Y-down) from the
+        stored anchors + current `gap_mm`. Face sits `gap_mm` short of
+        `face_anchor` along `normal`; the perpendicular axis is locked to
+        `perp_value_mm` so the centroid stays centered on the perp grid line.
+        Used by both the policy's first-pass snap and the PATCH handler when
+        the operator overrides the default gap."""
+        fx, fy = self.face_anchor
+        nx, ny = self.normal
+        cx = fx + nx * (self.half_perp_mm + self.gap_mm)
+        cy = fy + ny * (self.half_perp_mm + self.gap_mm)
+        if self.perp_axis == "x":
+            cx = self.perp_value_mm
+        else:
+            cy = self.perp_value_mm
+        return cx, cy
+
+
 @dataclass
 class OneHalfOnGrid:
     """Single column on a joint near a grid line (`d_CS_mm < D_CS_THRESHOLD_MM`).
@@ -134,7 +198,9 @@ class OneHalfOnGrid:
     the perp grid line of the same intersection. The operator confirms the
     gap visually on the 3D rendering. `orig_centre_mm` is the column's
     pre-snap -00 centroid so downstream consumers can locate the existing
-    recipe row to mutate (rather than appending a duplicate next to it)."""
+    recipe row to mutate (rather than appending a duplicate next to it).
+    `half_snap` carries the anchors needed to re-derive the location when
+    the operator edits the gap from the UI."""
     page:                 str
     joint_label:          str
     label:                str | None
@@ -143,6 +209,7 @@ class OneHalfOnGrid:
     rect_mm:              tuple[float, float, float, float]   # grid-snapped
     snap_grid_axis:       GridAxis
     snap_grid_label:      str
+    half_snap:            HalfSnap
 
 
 @dataclass
@@ -153,7 +220,9 @@ class OneHalfOffGrid:
     perpendicular grid line. Operator keys in the V/H grid deltas and
     confirms the gap on the 3D rendering. `orig_centre_mm` is the column's
     pre-snap -00 centroid so downstream consumers can locate the existing
-    recipe row to mutate (rather than appending a duplicate next to it)."""
+    recipe row to mutate (rather than appending a duplicate next to it).
+    `half_snap` carries the anchors needed to re-derive the location when
+    the operator edits the gap from the UI."""
     page:                  str
     joint_label:           str
     label:                 str | None
@@ -164,6 +233,7 @@ class OneHalfOffGrid:
     dx_to_v_grid_mm:       float                                # signed
     nearest_h_grid_label:  str
     dy_to_h_grid_mm:       float
+    half_snap:             HalfSnap
 
 
 @dataclass
@@ -460,32 +530,45 @@ def _classify_one_half(
         ix, iy = test.intersection_idx
         Ix, Iy = test.intersection_mm
         if joint_horizontal:
-            new_cx = Ix
-            new_cy = Iy + ny * (half_perp + HALF_DEFAULT_GAP_MM)
-            snap_axis  = GridAxis.H
-            snap_label = _grid_label(axes.y_labels, iy)
+            snap_axis     = GridAxis.H
+            snap_label    = _grid_label(axes.y_labels, iy)
+            perp_axis: PerpAxis = "x"
+            perp_value_mm = Ix
         else:
-            new_cx = Ix + nx * (half_perp + HALF_DEFAULT_GAP_MM)
-            new_cy = Iy
-            snap_axis  = GridAxis.V
-            snap_label = _grid_label(axes.x_labels, ix)
+            snap_axis     = GridAxis.V
+            snap_label    = _grid_label(axes.x_labels, ix)
+            perp_axis     = "y"
+            perp_value_mm = Iy
+        half_snap = HalfSnap(
+            kind="on_grid", face_anchor=(Ix, Iy), normal=(nx, ny),
+            half_perp_mm=half_perp, perp_axis=perp_axis,
+            perp_value_mm=perp_value_mm, gap_mm=HALF_DEFAULT_GAP_MM,
+        )
+        new_cx, new_cy = half_snap.derive_centre_mm()
         return OneHalfOnGrid(
             page=c.page, joint_label=c.joint_label,
             label=c.col.label, dims_mm=dims_mm,
             orig_centre_mm=orig_centre_mm,
             rect_mm=_rect_from_centre(new_cx, new_cy, half_w, half_h),
             snap_grid_axis=snap_axis, snap_grid_label=snap_label,
+            half_snap=half_snap,
         )
 
     fx, fy = c.joint_foot_mm
     par_cx = fx + (half_perp + HALF_DEFAULT_GAP_MM) * nx
     par_cy = fy + (half_perp + HALF_DEFAULT_GAP_MM) * ny
     if joint_horizontal:
-        new_cx = axes.x_mm[_nearest_index(par_cx, axes.x_mm)]
-        new_cy = par_cy
+        perp_axis: PerpAxis = "x"
+        perp_value_mm = axes.x_mm[_nearest_index(par_cx, axes.x_mm)]
     else:
-        new_cx = par_cx
-        new_cy = axes.y_mm[_nearest_index(par_cy, axes.y_mm)]
+        perp_axis     = "y"
+        perp_value_mm = axes.y_mm[_nearest_index(par_cy, axes.y_mm)]
+    half_snap = HalfSnap(
+        kind="off_grid", face_anchor=(fx, fy), normal=(nx, ny),
+        half_perp_mm=half_perp, perp_axis=perp_axis,
+        perp_value_mm=perp_value_mm, gap_mm=HALF_DEFAULT_GAP_MM,
+    )
+    new_cx, new_cy = half_snap.derive_centre_mm()
     snapped = _rect_from_centre(new_cx, new_cy, half_w, half_h)
     delta = _signed_delta_to_nearest_grid((new_cx, new_cy), axes)
     return OneHalfOffGrid(
@@ -494,6 +577,7 @@ def _classify_one_half(
         orig_centre_mm=orig_centre_mm, rect_mm=snapped,
         nearest_v_grid_label=delta.v_label, dx_to_v_grid_mm=delta.dx_mm,
         nearest_h_grid_label=delta.h_label, dy_to_h_grid_mm=delta.dy_mm,
+        half_snap=half_snap,
     )
 
 

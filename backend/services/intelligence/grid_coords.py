@@ -28,6 +28,13 @@ def page_xy_grids_mm(grid: dict) -> tuple[list[float], list[float]]:
     return x_mm, y_mm
 
 
+def grid_total_y_mm(grid_info: dict) -> float:
+    """Total page height in mm, derived from the sum of detected H-line
+    spacings. `or [0.0]` guards against a `None` or empty list — same idiom
+    used at all sites that reverse-Y from image-down to Revit-Y-up coords."""
+    return sum(grid_info.get("y_spacings_mm", []) or [0.0])
+
+
 def bbox_px_to_overall_mm(
     grid_info: dict,
     page_offset_00: tuple[float, float],
