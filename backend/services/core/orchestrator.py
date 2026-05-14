@@ -181,29 +181,35 @@ def _apply_column_pair_layouts_to_recipe(
         cols.append(new_b)
         n_pair += 1
 
-    n_on = 0
-    for h in layouts.on_grid_halves:
+    def _apply_one_half(h) -> None:
+        """Stamp a one-half column onto the recipe. `rect_mm` is already
+        the snap-target position (face-on-grid for on-grid halves, joint-
+        normal offset for off-grid). If a canonical column sits within
+        `find_tol_mm` of that centre, update it in place; otherwise append
+        a new column — orphan-annotation halves often have no canonical
+        row, and dropping would lose them."""
         rx0, ry0, rx1, ry1 = h.rect_mm
         cx = (rx0 + rx1) / 2
         cy = (ry0 + ry1) / 2
         idx = _find_nearest(cx, cy)
+        loc = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
         if idx is None:
-            continue
+            new_col: dict = {"location": loc, "Properties": {}, "Parameters": {}}
+            _stamp_rect_dims(new_col, h.dims_mm, h.label)
+            mark_review(new_col)
+            cols.append(new_col)
+            return
         canonical = cols[idx]
-        canonical["location"] = {"x": cx, "y": _to_revit_y(cy, total_y_mm)}
+        canonical["location"] = loc
+        _stamp_rect_dims(canonical, h.dims_mm, h.label)
         mark_review(canonical)
-        n_on += 1
 
-    n_off = 0
+    for h in layouts.on_grid_halves:
+        _apply_one_half(h)
     for h in layouts.off_grid_halves:
-        rx0, ry0, rx1, ry1 = h.rect_mm
-        cx = (rx0 + rx1) / 2
-        cy = (ry0 + ry1) / 2
-        idx = _find_nearest(cx, cy)
-        if idx is None:
-            continue
-        mark_review(cols[idx])
-        n_off += 1
+        _apply_one_half(h)
+    n_on  = len(layouts.on_grid_halves)
+    n_off = len(layouts.off_grid_halves)
 
     logger.info(
         f"column_pair_policy applied: {n_pair} pair(s) "

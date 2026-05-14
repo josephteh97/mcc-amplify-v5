@@ -28,6 +28,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -42,13 +43,18 @@ except ImportError:
     pytesseract = None  # type: ignore[assignment]
     _PYTESSERACT_OK = False
 
-# Sparse-text page-segmentation mode (no full-page layout analysis) + English
-# only (skips OSD / multi-language fallback). On a 14k×10k raster this is
-# ~3-5× faster than the default invocation for the same recall on joint labels.
-_OCR_CONFIG: str = "--psm 11 -l eng"
+# Sparse-text page-segmentation mode WITH orientation/script detection
+# (PSM 12) + English only. Required because consultant PDFs often store
+# the page rotated 90° from its display orientation, so the rendered raster
+# has text sideways — PSM 11 (no OSD) returns zero matches in that case.
+# PSM 12 lets Tesseract auto-rotate internally while still reporting bboxes
+# in the input image's coordinate space (verified). Needs osd.traineddata,
+# which the standard tesseract-ocr package installs.
+_OCR_CONFIG: str = "--psm 12 -l eng"
 
 from backend.services.cross_page_mapper import compute_page_offset
 from backend.services.enlarged_plan_extractor import EnlargedExtractionResult
+from backend.services.grid_detector import GridDetector
 from backend.services.intelligence.grid_coords import (
     interp_sorted,
     page_xy_grids_mm,
@@ -94,12 +100,36 @@ DASHLINE_LONG_JUMP_BAYS              = 4
 DASHLINE_LONG_JUMP_MAX_TOTAL         = 30
 DASHLINE_LONG_JUMP_MAX_DEVIATION_DEG = 30.0
 
+# Vector-path joint detector — direct alternative to the raster walker.
+# Consultants typically draw construction joints as a chain of short
+# coloured line segments (one per dash) instead of using a PDF dash
+# pattern. Filter by stroke colour (non-grey) + per-segment length, then
+# cluster colinear segments into polylines. Works without labels/leaders.
+PATH_DASH_NON_GREY_MIN     = 0.20    # max(R,G,B) − min(R,G,B) ≥ this ⇒ coloured
+PATH_DASH_MAX_LENGTH_PT    = 20.0    # individual dash length cap
+PATH_DASH_AXIS_TOLERANCE_PT = 1.0    # how-aligned a cluster's axis coord must stay
+PATH_DASH_MIN_SEGMENTS     = 3       # at least this many dashes to count as a line
+
+# Fallback label when the path-based detector finds a joint but the page has
+# no text label (the legend entry that names a joint sometimes only appears
+# on one of several enlarged pages — others get the default).
+DEFAULT_JOINT_LABEL: str = "Construction Joint"
+
+# A polyline is just a sequence of (x, y) points; aliased for the joint-
+# detector's internal helpers so the nested types don't repeat verbatim.
+_Polyline = list[tuple[float, float]]
+
 # Cross-page extension
 EXTENSION_INNER_MARGIN_PT = 20    # mapped point must land this far inside neighbour
 EXTENSION_MAX_HOPS        = 6
 
 # Stitch + dedup
 JOINT_DEDUP_TOL_MM = 200.0
+# Minimum joint length. Short stub polylines (e.g. 2-pt corner fragments of
+# a few metres) are mostly stray vector-path noise — they're geometrically
+# closer to nearby columns than the real long joint spine and cause the
+# column-pair-policy attachment to pick the wrong tangent direction.
+JOINT_MIN_TOTAL_MM = 5000.0
 
 
 # ── Public output ─────────────────────────────────────────────────────────
@@ -592,6 +622,109 @@ def _detect_dashline_at_tip(
     return polyline
 
 
+# ── Path-based joint detector (alternative to raster walker) ──────────────
+
+@dataclass
+class _DashSeg:
+    """One coloured short line segment from the vector data, classified by
+    dominant axis (V = vertical line, H = horizontal line)."""
+    axis:     Literal["V", "H"]
+    axis_pos: float   # constant-coord of the line in PDF pt
+    ortho_lo: float   # min along the varying axis
+    ortho_hi: float   # max along the varying axis
+
+
+def _find_joints_via_dashed_paths(
+    vector_data: dict,
+    scale:       float,
+) -> list[_Polyline]:
+    """Detect construction-joint polylines directly from the PDF's vector
+    paths. Skips the label/leader/raster-walker chain entirely.
+
+    Consultants typically draw a joint as a chain of short coloured line
+    segments — each dash is its own path with `dashes=[]` (solid) but a
+    distinct non-grey stroke colour. We collect those segments, cluster
+    them by colinearity (constant X or constant Y in PDF points), and
+    emit one polyline per cluster.
+
+    Returns polylines in IMAGE-PIXEL space (rotation-aware via GridDetector
+    `_to_image_coords`) so they can flow into the same stitching /
+    cross-page extension pipeline downstream.
+    """
+    page_rect = vector_data.get("page_rect") or [0.0, 0.0, 3370.0, 2384.0]
+    disp_w_pt = max(page_rect[2] - page_rect[0], 1.0)
+    disp_h_pt = max(page_rect[3] - page_rect[1], 1.0)
+    rotation  = int(vector_data.get("page_rotation", 0))
+
+    segs: list[_DashSeg] = []
+    for path in vector_data.get("paths", []):
+        color = path.get("color")
+        # Defensive against PyMuPDF returning non-RGB colour tuples
+        # (greyscale = 1 element, CMYK = 4); we only filter RGB triples.
+        if not color or len(color) < 3:
+            continue
+        if max(color[:3]) - min(color[:3]) < PATH_DASH_NON_GREY_MIN:
+            continue
+        for it in path.get("items", []):
+            if it[0] != "l":
+                continue
+            x1, y1 = float(it[1].x), float(it[1].y)
+            x2, y2 = float(it[2].x), float(it[2].y)
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length <= 0 or length > PATH_DASH_MAX_LENGTH_PT:
+                continue
+            dx, dy = abs(x2 - x1), abs(y2 - y1)
+            if dx <= dy:
+                segs.append(_DashSeg(
+                    axis="V",
+                    axis_pos=(x1 + x2) / 2.0,
+                    ortho_lo=min(y1, y2), ortho_hi=max(y1, y2),
+                ))
+            else:
+                segs.append(_DashSeg(
+                    axis="H",
+                    axis_pos=(y1 + y2) / 2.0,
+                    ortho_lo=min(x1, x2), ortho_hi=max(x1, x2),
+                ))
+
+    if not segs:
+        return []
+
+    def _cluster(direction: Literal["V", "H"]) -> list[_Polyline]:
+        same_axis = sorted(
+            (s for s in segs if s.axis == direction),
+            key=lambda s: s.axis_pos,
+        )
+        if not same_axis:
+            return []
+        clusters: list[list[_DashSeg]] = [[same_axis[0]]]
+        for s in same_axis[1:]:
+            if abs(s.axis_pos - clusters[-1][-1].axis_pos) <= PATH_DASH_AXIS_TOLERANCE_PT:
+                clusters[-1].append(s)
+            else:
+                clusters.append([s])
+        out: list[_Polyline] = []
+        for cluster in clusters:
+            if len(cluster) < PATH_DASH_MIN_SEGMENTS:
+                continue
+            axis_pos  = sum(s.axis_pos for s in cluster) / len(cluster)
+            ortho_min = min(s.ortho_lo for s in cluster)
+            ortho_max = max(s.ortho_hi for s in cluster)
+            if direction == "V":
+                out.append([(axis_pos, ortho_min), (axis_pos, ortho_max)])
+            else:
+                out.append([(ortho_min, axis_pos), (ortho_max, axis_pos)])
+        return out
+
+    polylines_pt = _cluster("V") + _cluster("H")
+
+    return [
+        [GridDetector._to_image_coords([x, y, x, y], disp_w_pt, disp_h_pt, scale, rotation)
+         for x, y in poly]
+        for poly in polylines_pt
+    ]
+
+
 # ── Helpers: cross-page extension ─────────────────────────────────────────
 
 def _pixel_to_mm_local(pt_px: tuple[float, float], page: "_PageState") -> tuple[float, float]:
@@ -735,18 +868,22 @@ def _detect_sync(
         return []
 
     # ── Per-page: labels → leader tip → dashline polyline ─────────────────
+    # Two detection paths run side-by-side:
+    #   (a) label → arrow → walker — works when joints are explicitly
+    #       called out from a labelled text block and drawn in colour.
+    #   (b) direct vector-path scan — picks up joints that are drawn as a
+    #       chain of short coloured segments, no label/arrow required.
+    # Both contribute to `sources`; downstream dedup merges overlapping
+    # polylines, so running both costs only the time of (b).
     sources: list[dict] = []
     for name, page in pages.items():
+        # (a) Label-based path
         labels = _find_joint_labels(page.vector_data, page.sx, page.sy)
         source = "vector"
         if not labels:
             labels = _find_joint_labels_ocr(page.image, page.sx, page.sy)
             source = "ocr"
-        if not labels:
-            logger.warning(
-                f"  {name}: no joint labels via vector text OR OCR — "
-                f"page contributes no joints"
-            )
+        n_label_polys = 0
         for label in labels:
             tip = _trace_arrow_tip_for_label(page.image, label, page.sx, page.sy)
             if tip is None:
@@ -759,8 +896,27 @@ def _detect_sync(
                 "label_text":   label["text"],
                 "src_polyline": polyline,
             })
+            n_label_polys += 1
+
+        # (b) Direct vector-path scan — does not need any label.
+        # `page.sx` is image-px-per-display-pt; the renderer uses
+        # isotropic scale so sx == sy and either works for `scale`.
+        path_polys = _find_joints_via_dashed_paths(page.vector_data, page.sx)
+        for poly in path_polys:
+            sources.append({
+                "src_pdf":      name,
+                "label_text":   labels[0]["text"] if labels else DEFAULT_JOINT_LABEL,
+                "src_polyline": poly,
+            })
+
+        if not labels and not path_polys:
+            logger.warning(
+                f"  {name}: no joints via labels (vector/OCR) OR coloured "
+                f"vector-path scan — page contributes no joints"
+            )
         logger.debug(
-            f"  {name}: {len(labels)} joint label(s) via {source}"
+            f"  {name}: {len(labels)} label(s) via {source} → "
+            f"{n_label_polys} polyline(s); +{len(path_polys)} via vector-path scan"
         )
 
     # ── Cross-page extension at each polyline endpoint ────────────────────
@@ -851,9 +1007,12 @@ def _detect_sync(
                 existing.total_mm    = candidate.total_mm
             existing.source_pages = sorted(set(existing.source_pages) | set(candidate.source_pages))
 
+    n_dropped = sum(1 for j in joints if j.total_mm < JOINT_MIN_TOTAL_MM)
+    joints = [j for j in joints if j.total_mm >= JOINT_MIN_TOTAL_MM]
     logger.info(
         f"ConstructionJointDetector: {len(joints)} unique joint(s) on -00 "
-        f"({len(sources)} source polyline(s) across {len(pages)} enlarged page(s))"
+        f"({n_dropped} stub(s) <{JOINT_MIN_TOTAL_MM:.0f}mm dropped; "
+        f"{len(sources)} source polyline(s) across {len(pages)} enlarged page(s))"
     )
     return joints
 
