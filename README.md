@@ -161,10 +161,13 @@ flowchart TB
             grid align · proximity) → admit / fix / reject"]
         end
 
-        subgraph SEMBOX["Stage 5 — Semantic AI  (Ollama)"]
+        subgraph SEMBOX["Stage 5 — Semantic AI  (Ollama)  ·  column_annotator 5-pass"]
             SEM["Column annotation · SemanticAnalyzer
             aisingapore/Gemma-SEA-LION-v4-4B-VL
-            materials · dimensions · building type"]
+            5 passes: schedule → proximity → vision LLM
+                       → single-scheme fallback → 800 mm safe default
+            Pass 5 stamps FLAG_DIM_FALLBACK so the operator can
+            spot the guess (cleared if Stage 6.6 finds a real dim)"]
         end
 
         GEO["Stage 6 — Geometry Generation
@@ -191,15 +194,17 @@ flowchart TB
             PAIR --> MAP["map_enlarged_to_canonical
             bay-precise grid-coord match
             stamp (label, shape, dim_x, dim_y, diameter)
+            on real-dim stamp → unmark_dim_fallback()
             promote orphan annotations → new columns
             1 hit · ≥2 agree · conflict · missing"]
             MAP --> DROP["drop filter — keep if any of:
             ① v5 stamp set type-mark prefix
             ② FLAG_OVERALL_LABELLED (skip-when-complete)
-            ③ review_required + type_mark (off-grid)"]
+            ③ FLAG_DIM_FALLBACK (surface for review, don't drop)
+            ④ FLAG_REVIEW_REQUIRED + type_mark (off-grid)"]
             DROP --> REV["📝 Review queue
             {job_id}_review.json
-            label_missing · label_conflict · pair-policy"]
+            label_missing · label_conflict · dim_fallback · pair-policy"]
         end
 
         subgraph SANBOX["Stage 6.7 — Pre-Export Sanitizer"]
@@ -274,10 +279,10 @@ flowchart TB
 | **3b** | **Enlarged pages + construction joints** ⭐ | `extract_enlarged` × N + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Skipped entirely when the batch has no `-NN` pages** — enlarged extraction is a dimension fallback, not a gate. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
 | 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
-| 5 | Semantic AI | `SemanticAnalyzer` (Ollama) | `aisingapore/Gemma-SEA-LION-v4-4B-VL` — column annotation, materials, building type inference |
+| 5 | Semantic AI + column annotation | `SemanticAnalyzer` (Ollama) + `column_annotator` (5 passes) | `aisingapore/Gemma-SEA-LION-v4-4B-VL`. Column annotation runs 5 passes — schedule scan, proximity match, vision-LLM crop (`VISION_ANNOTATION_MAX_CALLS` cap, default 10), single-scheme fallback, then a safe 800 mm structural default. Any column reaching Pass 5 gets `FLAG_DIM_FALLBACK` so the operator can spot the guess in the glTF preview / review queue (the flag is cleared in Stage 6.6 if the enlarged-page stamp supplies a real dim) |
 | 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
 | 6.5 | BIM enrichment + dedup | `BIMTranslatorEnricher` | Merges intelligence metadata; deduplicates elements at same grid intersection (rounds to 0.1 mm) |
-| **6.6** | **v5 Column-Stamp Pass** ⭐ | `mark_overall_labelled` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` | First snapshots self-sufficiency: every recipe column already labelled by the -00 annotator gets `FLAG_OVERALL_LABELLED` *before* the mapper mutates `type_mark`. Then consumes Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Post-stamp drop filter keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, or (c) is off-grid with any `type_mark`; everything else is treated as a YOLO false positive. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
+| **6.6** | **v5 Column-Stamp Pass** ⭐ | `mark_overall_labelled` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` + `unmark_dim_fallback` | First snapshots self-sufficiency: every recipe column already labelled by the -00 annotator gets `FLAG_OVERALL_LABELLED` *before* the mapper mutates `type_mark`. Then consumes Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; when a real dim lands the stamp calls `unmark_dim_fallback()` so the Pass-5 safe-default flag drops (glTF stops colouring the column yellow). Orphan annotations are promoted to new columns. Post-stamp drop filter (`_column_survives_drop_filter`) keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, (c) carries `FLAG_DIM_FALLBACK` (surfaced for review, not dropped), or (d) is off-grid with any `type_mark`; everything else is treated as a YOLO false positive. Writes `{job_id}_review.json` (`label_missing` / `label_conflict` / `dim_fallback`) for the operator and surfaces construction joints on the recipe |
 | 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
 | 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
 | 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
@@ -317,7 +322,7 @@ No middleware, validator, or enricher may alter `cx_mm`, `cy_mm`, or `{x, y, z}`
 
 ## v5 Column-Stamp Pass (Detail)
 
-The enlarged pages exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The Stage 3b column block produces `LabelledColumn`s; the Stage 6.6 stamp pass projects them onto the canonical recipe. The match is bay-precise — it keys by *which grid intersection the column lives at*, not by absolute mm — so drift between -00 and quadrant grid_info doesn't matter. **Enlarged extraction is a dimension fallback**: any column already labelled on -00 carries `FLAG_OVERALL_LABELLED` and survives the post-stamp drop filter without an enlarged-page hit.
+The enlarged pages exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The Stage 3b column block produces `LabelledColumn`s; the Stage 6.6 stamp pass projects them onto the canonical recipe. The match is bay-precise — it keys by *which grid intersection the column lives at*, not by absolute mm — so drift between -00 and quadrant grid_info doesn't matter. **Enlarged extraction is a dimension fallback**: any column already labelled on -00 carries `FLAG_OVERALL_LABELLED` and survives the post-stamp drop filter without an enlarged-page hit. When the stamp does apply a real (label, dim) pair it calls `unmark_dim_fallback()`, clearing the Pass-5 safe-default flag so glTF and the review queue stop treating the column as guessed.
 
 ```mermaid
 flowchart LR
@@ -339,7 +344,8 @@ flowchart LR
     HITS -->|0| MISS["flag label_missing
     review.json entry"]
     HITS -->|1| STAMP["stamp (label, shape,
-    dim_x, dim_y, diameter)"]
+    dim_x, dim_y, diameter)
+    real dim → unmark_dim_fallback()"]
     HITS -->|"≥2 agree"| STAMP
     HITS -->|"≥2 disagree"| CONF["flag label_conflict
     stamp closest as primary
@@ -352,7 +358,9 @@ flowchart LR
     MISS --> DROP
     DROP -->|"v5 stamp ✔"| KEEP["keep in recipe"]
     DROP -->|"FLAG_OVERALL_LABELLED ✔"| KEEP
-    DROP -->|"review + type_mark ✔"| KEEP
+    DROP -->|"FLAG_DIM_FALLBACK ✔"| KEEP_REV["keep + dim_fallback
+    review.json entry"]
+    DROP -->|"review_required + type_mark ✔"| KEEP
     DROP -->|"none of the above"| FP["drop as
     YOLO false positive"]
 ```

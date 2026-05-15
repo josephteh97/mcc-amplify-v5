@@ -68,6 +68,13 @@ def _mark_flag(col: dict, flag: str) -> None:
         flags.append(flag)
 
 
+def _unmark_flag(col: dict, flag: str) -> None:
+    """Idempotently remove `flag` from a recipe column's flag list."""
+    flags = col.get("flags")
+    if flags and flag in flags:
+        col["flags"] = [f for f in flags if f != flag]
+
+
 def mark_review(col: dict) -> None:
     _mark_flag(col, FLAG_REVIEW_REQUIRED)
 
@@ -78,6 +85,10 @@ def mark_overall_labelled(col: dict) -> None:
 
 def mark_dim_fallback(col: dict) -> None:
     _mark_flag(col, FLAG_DIM_FALLBACK)
+
+
+def unmark_dim_fallback(col: dict) -> None:
+    _unmark_flag(col, FLAG_DIM_FALLBACK)
 
 # Step 2 of the on/off-grid column policy: pad the outermost-grid-line
 # pixel rectangle by this fraction before dropping YOLO detections that

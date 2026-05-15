@@ -39,6 +39,7 @@ from backend.services.geometry_generator import (
     FLAG_OVERALL_LABELLED,
     FLAG_REVIEW_REQUIRED,
     mark_overall_labelled,
+    unmark_dim_fallback,
     RECT_COLUMN_FAMILY,
     format_column_symbol,
     mark_review,
@@ -323,6 +324,8 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
     col["type_mark"] = sc.label
     col.setdefault("Properties", {})
     col.setdefault("Parameters", {})
+
+    real_dim_applied = False
     if sc.shape == "round" and sc.diameter_mm:
         d = float(sc.diameter_mm)
         col["shape"]                = "circular"
@@ -335,6 +338,7 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
             "circular", d, d, sc.label,
         )
         col["Parameters"]["Symbol"] = col["type_name"]
+        real_dim_applied = True
     elif sc.dim_x_mm and sc.dim_y_mm:
         # square / rectangular / steel all land here — they share the
         # rectangular concrete-column family geometry, only the type_mark
@@ -351,7 +355,14 @@ def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
             w, d, sc.label, sc.annot_dim_x_mm, sc.annot_dim_y_mm,
         )
         col["Parameters"]["Symbol"] = col["type_name"]
+        real_dim_applied = True
     # else: label only, no dim → leave any pre-existing geometry alone.
+
+    # Real dim just landed — clear FLAG_DIM_FALLBACK so glTF/review treat
+    # the column as confirmed. FLAG_REVIEW_REQUIRED is intentionally left
+    # alone (position vs dim are independent concerns).
+    if real_dim_applied:
+        unmark_dim_fallback(col)
 
 
 def _column_shape_rects(
