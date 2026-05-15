@@ -35,6 +35,7 @@ from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import (
+    FLAG_DIM_FALLBACK,
     FLAG_OVERALL_LABELLED,
     FLAG_REVIEW_REQUIRED,
     mark_overall_labelled,
@@ -52,6 +53,10 @@ from backend.services.column_pair_policy import (
 from backend.services.construction_joint_detector import detect_construction_joints
 from backend.services.cross_page_mapper import (
     FLAG_PROMOTED_FROM_ORPHAN,
+    REASON_DIM_FALLBACK,
+    REASON_LABEL_CONFLICT,
+    REASON_LABEL_MISSING,
+    ReviewEntry,
     StampedColumn,
     compute_page_offset,
     map_enlarged_to_canonical,
@@ -284,6 +289,21 @@ def _has_v5_type_mark(col: dict) -> bool:
     ("C2 800x800mm") rather than the bare v4-default form ("800x800mm").
     The space separator distinguishes the two."""
     return " " in ((col.get("Parameters") or {}).get("Symbol") or "")
+
+
+def _column_survives_drop_filter(col: dict) -> bool:
+    """Survival paths for the Stage 6.6 post-stamp drop filter, each one a
+    valid reason to keep a column out of the YOLO-false-positive bucket:
+      ① stamped by v5 (type-mark prefix on Symbol)
+      ② already labelled on -00 (FLAG_OVERALL_LABELLED)
+      ③ size is a Pass-5 default (FLAG_DIM_FALLBACK) — surfaced for review
+      ④ off-grid with any type_mark (FLAG_REVIEW_REQUIRED + type_mark)"""
+    flags = col.get("flags") or []
+    if _has_v5_type_mark(col):
+        return True
+    if FLAG_OVERALL_LABELLED in flags or FLAG_DIM_FALLBACK in flags:
+        return True
+    return FLAG_REVIEW_REQUIRED in flags and bool(col.get("type_mark"))
 
 
 def _apply_stamp_to_recipe_column(col: dict, sc: StampedColumn) -> None:
@@ -948,13 +968,23 @@ class PipelineOrchestrator:
                     recipe["columns"] = _unique
 
             # ── v5 Stage 6.6: enlarged-plan stamp pass ─────────────────────────
+            review_entries: list[dict] = []
             if enlarged_paths:
-                from backend.services.storey_filename import parse_filename
                 progress(80, "v5 enlarged-quadrant stamp pass…")
                 review_entries = await self._v5_stamp_columns(
                     recipe, grid_info, enlarged_results, joints_00, job_id,
                     vector_data=vector_data, image_data=image_data,
                 )
+
+            # Unified dim-fallback review entries: any column whose dimension
+            # came from column_annotator Pass 5 (safe default) and was not
+            # rescued by a v5 stamp belongs in the review queue. Applies
+            # whether enlarged pages were uploaded or not — operator must
+            # confirm guessed dims before trusting the Revit recipe.
+            review_entries.extend(self._collect_dim_fallback_review(recipe))
+
+            if review_entries:
+                from backend.services.storey_filename import parse_filename
                 parsed_overall = parse_filename(pdf_filename) if pdf_filename else None
                 storey_stem = parsed_overall.stem if parsed_overall else job_id
                 review_path = Path(f"data/models/rvt/{job_id}_review.json")
@@ -966,9 +996,11 @@ class PipelineOrchestrator:
                         "labelled_count":   sum(1 for c in recipe.get("columns", [])
                                                 if c.get("type_mark")),
                         "missing_count":    sum(1 for r in review_entries
-                                                if r["reason"] == "label_missing"),
+                                                if r["reason"] == REASON_LABEL_MISSING),
                         "conflict_count":   sum(1 for r in review_entries
-                                                if r["reason"] == "label_conflict"),
+                                                if r["reason"] == REASON_LABEL_CONFLICT),
+                        "dim_fallback_count": sum(1 for r in review_entries
+                                                  if r["reason"] == REASON_DIM_FALLBACK),
                         "entries":          review_entries,
                     }, f, indent=2, default=str)
                 logger.info(f"v5 review written → {review_path}")
@@ -1411,18 +1443,10 @@ class PipelineOrchestrator:
                 "from nearest same-type sibling"
             )
 
-        # Drop canonical -00 YOLO detections that no annotation source
-        # confirmed. Enlarged extraction is a *fallback*, so an -00 column
-        # already labelled by column_annotator is kept even without an
-        # enlarged-page hit. Anything reaching here with no v5 stamp and
-        # no overall-plan label is a YOLO false positive (logo, schedule
-        # cell, dimension bubble) or an unverified v4 attribution.
-        kept = [
-            c for c in cols
-            if _has_v5_type_mark(c)
-            or FLAG_OVERALL_LABELLED in (c.get("flags") or [])
-            or (FLAG_REVIEW_REQUIRED in (c.get("flags") or []) and c.get("type_mark"))
-        ]
+        # Drop YOLO false positives — columns no annotation source touched.
+        # We deliberately keep dim-fallback columns so partial batches don't
+        # silently lose real columns; they go to the review queue instead.
+        kept = [c for c in cols if _column_survives_drop_filter(c)]
         dropped = len(cols) - len(kept)
         if dropped:
             logger.info(
@@ -1498,6 +1522,35 @@ class PipelineOrchestrator:
 
         return [review_to_dict(r) for r in review]
 
+
+    @staticmethod
+    def _collect_dim_fallback_review(recipe: dict) -> list[dict]:
+        """Build review entries for columns whose dimension is a Pass-5
+        safe-default guess no v5 stamp rescued. Returns the same shape as
+        cross_page_mapper.review_to_dict so the merged entries list is
+        homogeneous for the frontend."""
+        entries: list[dict] = []
+        for idx, c in enumerate(recipe.get("columns", [])):
+            flags = c.get("flags") or []
+            if FLAG_DIM_FALLBACK not in flags or _has_v5_type_mark(c):
+                continue
+            loc = c.get("location") or {}
+            review = ReviewEntry(
+                center_mm=(float(loc.get("x", 0.0)), float(loc.get("y", 0.0))),
+                reason=REASON_DIM_FALLBACK,
+                primary=None,
+                others=[],
+                details={
+                    "index":     idx,
+                    "type_mark": c.get("type_mark"),
+                    "width":     c.get("width"),
+                    "depth":     c.get("depth"),
+                    "shape":     c.get("shape"),
+                    "note":      "Dimension is a structural default (800×800). Confirm or correct in the Edit Panel.",
+                },
+            )
+            entries.append(review_to_dict(review))
+        return entries
 
     def _save_job_checkpoint(self, job_id: str, filename: str, data) -> None:
         """

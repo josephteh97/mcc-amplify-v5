@@ -79,12 +79,20 @@ class StampedColumn:
     source_pages: list[str] = field(default_factory=list)
 
 
+# Review-entry reasons shared by every code path that appends to
+# {job_id}_review.json. Frontend banner + EditPanel branch on these.
+REASON_LABEL_MISSING:  str = "label_missing"
+REASON_LABEL_CONFLICT: str = "label_conflict"
+REASON_DIM_FALLBACK:   str = "dim_fallback"
+
+
 @dataclass
 class ReviewEntry:
     center_mm: tuple[float, float]
-    reason:    str          # "label_missing" | "label_conflict"
+    reason:    str          # one of REASON_* constants
     primary:   dict | None
     others:    list[dict]
+    details:   dict | None = None    # reason-specific payload (e.g. dim_fallback width/depth/note)
 
 
 # ── Page-offset solver ──────────────────────────────────────────────────────
@@ -263,11 +271,11 @@ def map_enlarged_to_canonical(
         )
 
         if not hits:
-            sc.flags.append("label_missing")
+            sc.flags.append(REASON_LABEL_MISSING)
             stamped.append(sc)
             review.append(ReviewEntry(
                 center_mm=(float(cx), float(cy)),
-                reason="label_missing",
+                reason=REASON_LABEL_MISSING,
                 primary=None,
                 others=[],
             ))
@@ -295,10 +303,10 @@ def map_enlarged_to_canonical(
                 dissenters.append(_serialise(c, p, d))
 
         if dissenters:
-            sc.flags.append("label_conflict")
+            sc.flags.append(REASON_LABEL_CONFLICT)
             review.append(ReviewEntry(
                 center_mm=(float(cx), float(cy)),
-                reason="label_conflict",
+                reason=REASON_LABEL_CONFLICT,
                 primary=_serialise(c0, p0, d0),
                 others=dissenters,
             ))
@@ -350,8 +358,8 @@ def map_enlarged_to_canonical(
     n_dim = sum(1 for s in stamped if s.dim_x_mm or s.diameter_mm)
     n_miss = n_confl = 0
     for s in stamped[:n_canonical]:
-        if "label_missing"  in s.flags: n_miss  += 1
-        if "label_conflict" in s.flags: n_confl += 1
+        if REASON_LABEL_MISSING  in s.flags: n_miss  += 1
+        if REASON_LABEL_CONFLICT in s.flags: n_confl += 1
     logger.info(
         f"  cross-page mapper: {n_canonical} canonical columns stamped — "
         f"{n_lbl} labelled, {n_dim} dim'd, {n_miss} label_missing, "
@@ -362,10 +370,13 @@ def map_enlarged_to_canonical(
 
 def review_to_dict(entry: ReviewEntry) -> dict:
     """Serialise a ReviewEntry into JSON-friendly dict for the review file."""
-    return {
+    out = {
         "center_mm_x":  round(entry.center_mm[0]),
         "center_mm_y":  round(entry.center_mm[1]),
         "reason":       entry.reason,
         "primary":      entry.primary,
         "others":       entry.others,
     }
+    if entry.details is not None:
+        out["details"] = entry.details
+    return out

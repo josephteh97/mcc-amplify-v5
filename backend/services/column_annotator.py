@@ -19,6 +19,8 @@ import os
 import re
 from loguru import logger
 
+from backend.services.geometry_generator import mark_dim_fallback
+
 # ── Column annotation regex patterns ─────────────────────────────────────────
 # Matches: "800x800", "800X800", "800×800", "800*800"
 _RE_RECT = re.compile(r'(\d{2,4})\s*[xX×*]\s*(\d{2,4})')
@@ -298,8 +300,13 @@ def annotate_columns(
         unresolved = []
 
     # ── Pass 5: Safe structural default ───────────────────────────────────
+    # No real dim extracted — guess 800×800 but mark the column so the
+    # operator can spot it in the review queue / glTF preview. Without
+    # the flag the guess is invisible downstream and lands silently in
+    # the Revit model.
     for col in unresolved:
         _apply(col, _SAFE_DEFAULT_MM, _SAFE_DEFAULT_MM, False)
+        mark_dim_fallback(col)
         by_default += 1
 
     if llm_calls >= MAX_LLM_CALLS:

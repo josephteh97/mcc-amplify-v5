@@ -16,11 +16,12 @@ import trimesh
 from pathlib import Path
 from loguru import logger
 
-from backend.services.geometry_generator import FLAG_REVIEW_REQUIRED
+from backend.services.geometry_generator import FLAG_DIM_FALLBACK, FLAG_REVIEW_REQUIRED
 
 # RGBA face colours.
-_COLUMN_OK_RGBA          = (150, 150, 150, 255)
-_COLUMN_REVIEW_RGBA      = (220,  60,  60, 255)   # paired with FLAG_REVIEW_REQUIRED
+_COLUMN_OK_RGBA            = (150, 150, 150, 255)
+_COLUMN_REVIEW_RGBA        = (220,  60,  60, 255)   # paired with FLAG_REVIEW_REQUIRED
+_COLUMN_DIM_FALLBACK_RGBA  = (240, 200,  40, 255)   # paired with FLAG_DIM_FALLBACK
 _GRID_LINE_RGBA          = (120, 140, 200, 200)   # muted blue
 _GRID_LINE_THICKNESS_MM  = 50.0
 # Construction joints on the floor plane — bright red so they stand out
@@ -55,15 +56,23 @@ class GltfExporter:
                 scene.add_geometry(m, geom_name=f"wall_{idx}")
 
         n_review = 0
+        n_dim_fallback = 0
         for idx, col in enumerate(geometry_data.get("columns", [])):
             m = self._column_mesh(col, level_elev)
             if m is not None:
-                # Flagged columns render red so the human inspector can
-                # spot-check them in the viewer.
-                is_review = FLAG_REVIEW_REQUIRED in (col.get("flags") or [])
-                if is_review:
+                # Flagged columns render in distinct colours so the human
+                # inspector can spot-check them in the viewer. Review-required
+                # (off-grid / pair-split) wins over dim-fallback when both
+                # are present, since position correction is the bigger fix.
+                col_flags = col.get("flags") or []
+                if FLAG_REVIEW_REQUIRED in col_flags:
                     n_review += 1
-                m.visual.face_colors = _COLUMN_REVIEW_RGBA if is_review else _COLUMN_OK_RGBA
+                    m.visual.face_colors = _COLUMN_REVIEW_RGBA
+                elif FLAG_DIM_FALLBACK in col_flags:
+                    n_dim_fallback += 1
+                    m.visual.face_colors = _COLUMN_DIM_FALLBACK_RGBA
+                else:
+                    m.visual.face_colors = _COLUMN_OK_RGBA
                 scene.add_geometry(m, geom_name=f"column_{idx}")
 
         for idx, door in enumerate(geometry_data.get("doors", [])):
@@ -148,7 +157,7 @@ class GltfExporter:
         logger.info(
             f"glTF export complete — "
             f"columns:{len(geometry_data.get('columns', []))} "
-            f"(flagged-for-review:{n_review}) "
+            f"(flagged-for-review:{n_review}, dim-fallback:{n_dim_fallback}) "
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
             f"slabs:{len(geometry_data.get('slabs', []))} "

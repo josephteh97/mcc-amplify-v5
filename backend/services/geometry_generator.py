@@ -48,6 +48,13 @@ FLAG_REVIEW_REQUIRED: str = "review_required"
 # in _v5_stamp_columns even when no enlarged page confirmed it.
 FLAG_OVERALL_LABELLED: str = "overall_labelled"
 
+# Stamped on column entries whose dimension came from the safe structural
+# default (Pass 5 of column_annotator: no nearby dim text, no schedule
+# match, vision LLM exhausted or empty). The column is placed at the
+# correct location but its size is a guess — the operator must confirm
+# it in the review queue before the Revit recipe is trusted.
+FLAG_DIM_FALLBACK: str = "dim_fallback"
+
 # Concrete-rectangular Revit family name. Single source of truth for the
 # stamp/apply paths that emit rectangular columns — the C# add-in's
 # GetOrDuplicateSizedType keys on Parameters.Family to pick the template.
@@ -67,6 +74,10 @@ def mark_review(col: dict) -> None:
 
 def mark_overall_labelled(col: dict) -> None:
     _mark_flag(col, FLAG_OVERALL_LABELLED)
+
+
+def mark_dim_fallback(col: dict) -> None:
+    _mark_flag(col, FLAG_DIM_FALLBACK)
 
 # Step 2 of the on/off-grid column policy: pad the outermost-grid-line
 # pixel rectangle by this fraction before dropping YOLO detections that
@@ -980,6 +991,11 @@ class GeometryGenerator:
             depth_r   = round(depth_mm, 1)
             material  = col.get("material", "Concrete")
 
+            # Propagate annotator-level flags (e.g. FLAG_DIM_FALLBACK from
+            # Pass 5) so the operator sees them downstream. Fresh list so
+            # later mutations on `entry["flags"]` don't leak back into `col`.
+            entry_flags = list(col.get("flags", []))
+
             entry = {
                 "id":          col.get("id"),
                 "type_mark":   col.get("type_mark"),
@@ -1009,8 +1025,10 @@ class GeometryGenerator:
                 "level":       "Level 0",
                 "top_level":   "Level 1",
             }
+            if entry_flags:
+                entry["flags"] = entry_flags
             if is_off_grid:
-                entry.setdefault("flags", []).append(FLAG_REVIEW_REQUIRED)
+                mark_review(entry)
                 # Payload the EditPanel reads so the reviewer can dimension
                 # the column's position by typing signed offsets from the
                 # nearest V/H grid line, rather than guessing absolute mm.
