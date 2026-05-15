@@ -6,7 +6,7 @@ AI-powered system that converts a **per-storey batch of PDF floor plans** (one o
 
 ## What v5 Adds Over v4
 
-v4 processed a single PDF. v5 ingests a structural set's worth of drawings per storey: the small overall plan supplies grid + global column positions, the four enlarged quadrants supply high-fidelity type marks, dimensions, and construction-joint geometry. v5's new stages stitch them back together.
+v4 processed a single PDF. v5 ingests a structural set's worth of drawings per storey: the small overall plan supplies grid + global column positions, the four enlarged quadrants supply high-fidelity type marks, dimensions, and construction-joint geometry. v5's new stages stitch them back together. **Enlarged-quadrant processing is organised into element-typed blocks** (column block, construction-joint block today; beam / slab blocks next) so each structural type can be developed independently.
 
 | v5-only stage | Purpose | Module |
 |---------------|---------|--------|
@@ -25,11 +25,12 @@ Upload a 5-PDF storey batch and receive a fully-formed, editable Revit file plus
 
 1. **Validates the batch** — all five filenames must share the same `<stem>` and cover suffixes `-00..-04`; mismatches fail loud.
 2. Runs **6 ML detection agents** (column, structural framing, core wall, stairs, lift, slab) **in parallel with an algorithmic `GridDetector`** on the **overall (-00)** plan — the grid detector derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
-3. Merges all agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
-4. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), DfMA rule enforcement (SS CP 65), and an **admittance agent** that scores each element (dashline, legend tag, grid alignment, proximity) into admit / fix / reject.
-5. Enriches the Revit recipe with intelligence metadata, deduplicates columns at the same grid intersection, then runs the **v5 enlarged-plan stamp pass** in parallel across the four quadrants: extract labelled columns + construction joints, project them onto the canonical -00 recipe by grid-coordinate matching, and apply the column-pair policy. Unresolved labels go to the review queue.
-6. Sends the Revit recipe over the network to a Windows machine running Revit 2023, where a C# Add-in creates all structural elements natively via the Revit API and returns the resulting `.RVT` file. Revit warnings trigger a deterministic pattern handler + AI correction loop (max 3 rounds).
-7. Simultaneously exports a lightweight `.glb` (glTF binary) — columns, framing, walls, slabs, **and red construction-joint polylines** — for instant web-based 3D preview.
+3. **Stage 3b — element-typed enlarged blocks.** Once the -00 grid is in hand, the four enlarged quadrants are processed by per-element-type blocks: the **column block** (`extract_enlarged` × 4) produces `LabelledColumn`s with annotation-verbatim dims, and the **construction-joint block** traces dashed joint polylines via a local-PCA walker and stitches them across page seams. Future beam/slab blocks slot in here alongside.
+4. Merges all -00 agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
+5. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), DfMA rule enforcement (SS CP 65), and an **admittance agent** that scores each element (dashline, legend tag, grid alignment, proximity) into admit / fix / reject.
+6. Enriches the Revit recipe with intelligence metadata, deduplicates columns at the same grid intersection, then runs the **v5 column-stamp pass** that consumes the Stage 3b enlarged columns and joints: bay-precise cross-page mapping onto the canonical -00 recipe and column-pair policy. Unresolved labels go to the review queue.
+7. Sends the Revit recipe over the network to a Windows machine running Revit 2023, where a C# Add-in creates all structural elements natively via the Revit API and returns the resulting `.RVT` file. Revit warnings trigger a deterministic pattern handler + AI correction loop (max 3 rounds).
+8. Simultaneously exports a lightweight `.glb` (glTF binary) — columns, framing, walls, slabs, **and red construction-joint polylines** — for instant web-based 3D preview.
 
 ---
 
@@ -47,16 +48,17 @@ Ubuntu (Linux) Machine                                Windows Machine
 |  |   + 6 ML Detection Agents (YOLO)       |  |      |  |  walls/slabs natively      |  |
 |  |   Col · Frame · Wall · Stairs ·        |  |      |  |                            |  |
 |  |   Lift · Slab                          |  |      |  |  WarningCollector          |  |
-|  |  Detection Merger (grid align)         |--+------+->|  auto-resolves join errors |  |
-|  |  Intelligence (TypeResolver →          |  |      |  |  Returns .RVT binary       |  |
-|  |   CrossElemValidator → DfMA →          |  |      |  +----------------------------+  |
-|  |   Admittance Agent)                    |  |      |                                  |
-|  |  Semantic AI (Ollama SEA-LION)         |  |      +----------------------------------+
+|  |  v5 Stage 3b — Enlarged + Joints       |--+------+->|  auto-resolves join errors |  |
+|  |   Column Block: Enlarged Extractor × 4 |  |      |  |  Returns .RVT binary       |  |
+|  |   Construction Joint Block (dashline)  |  |      |  +----------------------------+  |
+|  |  Detection Merger (grid align)         |  |      |                                  |
+|  |  Intelligence (TypeResolver →          |  |      +----------------------------------+
+|  |   CrossElemValidator → DfMA →          |  |
+|  |   Admittance Agent)                    |  |
+|  |  Semantic AI (Ollama SEA-LION)         |  |
 |  |  Geometry Generation                   |  |
 |  |  BIM Enricher + Dedup                  |  |
-|  |  v5 Enlarged-Plan Stamp Pass           |  |
-|  |   Enlarged Extractor × 4 (parallel)    |  |
-|  |   Construction Joint Detector          |  |
+|  |  v5 Column-Stamp Pass                  |  |
 |  |   Column Pair Policy                   |  |
 |  |   Cross-Page Mapper → review.json      |  |
 |  |  Pre-Export Sanitizer                  |  |
@@ -107,20 +109,35 @@ flowchart TB
 
         subgraph AGENTS["Stage 3 — Parallel Detection  ·  asyncio.gather"]
             direction TB
-            GRID["🧮 <b>GridDetector</b>  (algorithmic — no ML)
-            PyMuPDF text extraction · label ↔ position pairing
-            structural grid → mm scale"]
-            subgraph MLAGENTS["🧠 ML Detection Agents  (YOLO)"]
-                direction LR
-                COL["Column Agent
-                column-detect.pt  ✅"]
-                FRAME["Framing Agent
-                structural-framing-detect.pt  ✅"]
-                WALL["Wall Agent  🚧"]
-                STAIR["Stairs Agent  🚧"]
-                LIFT["Lift Agent  🚧"]
-                SLAB["Slab Agent
-                slab-detect.pt  ✅"]
+            subgraph A00BOX["⓪⓪ Overall page (-00)"]
+                direction TB
+                GRID["🧮 <b>GridDetector</b>  (algorithmic — no ML)
+                PyMuPDF text extraction · label ↔ position pairing
+                structural grid → mm scale"]
+                subgraph MLAGENTS["🧠 ML Detection Agents  (YOLO)"]
+                    direction LR
+                    COL["Column Agent
+                    column-detect.pt  ✅"]
+                    FRAME["Framing Agent
+                    structural-framing-detect.pt  ✅"]
+                    WALL["Wall Agent  🚧"]
+                    STAIR["Stairs Agent  🚧"]
+                    LIFT["Lift Agent  🚧"]
+                    SLAB["Slab Agent
+                    slab-detect.pt  ✅"]
+                end
+            end
+            subgraph A3BBOX["⭐ Stage 3b — Enlarged quadrants (-01..04) · element-typed blocks"]
+                direction TB
+                EXT4["📐 <b>Column block</b> — extract_enlarged × 4
+                asyncio.gather: vector text + 300 DPI render +
+                GridDetector + YOLO →
+                LabelledColumn with annotation-verbatim dims"]
+                JNT["🔴 <b>Construction-joint block</b> — detect_construction_joints
+                label regex → leader Hough → local-PCA dashline walker
+                cross-page extension at seams · dedup overlaps
+                (beam / slab blocks slot in here later)"]
+                EXT4 --> JNT
             end
         end
 
@@ -158,16 +175,10 @@ flowchart TB
             Deduplicate columns at same grid point (0.1 mm)"]
         end
 
-        subgraph V5BOX["⭐ Stage 6.6 — v5 Enlarged-Plan Stamp Pass"]
+        subgraph V5BOX["⭐ Stage 6.6 — v5 Column-Stamp Pass  (column block, post-recipe)"]
             direction TB
-            EXT4["extract_enlarged × 4  (asyncio.gather)
-            -01..04 quadrants in parallel:
-            vector text + 300 DPI render + GridDetector + YOLO
-            → LabelledColumn with annotation-verbatim dims"]
-            EXT4 --> JNT["detect_construction_joints
-            label regex → leader Hough → local-PCA walker
-            cross-page extension at seams · dedup overlaps"]
-            JNT --> PAIR["detect_column_pair_layouts
+            PAIR["detect_column_pair_layouts
+            consumes Stage 3b joints + enlarged columns
             full pair (±10mm gap) · on-grid half · off-grid half
             preserves consultant verbatim type names"]
             PAIR --> MAP["map_enlarged_to_canonical
@@ -236,7 +247,7 @@ flowchart TB
     classDef algo fill:#fff3cd,stroke:#856404,stroke-width:2px,color:#856404
     class GRID algo
     classDef v5 fill:#e7f3ff,stroke:#0d6efd,stroke-width:3px,color:#084298
-    class V5BOX,VALBOX v5
+    class V5BOX,VALBOX,A3BBOX v5
     classDef pipeline fill:#f8f9fa,stroke:#6c757d,stroke-width:2px
     class PIPE pipeline
 ```
@@ -248,13 +259,14 @@ flowchart TB
 | 0 | **Storey batch validator** ⭐ | `storey_filename.validate_batch` | v5 entry point — enforces `<stem>-00..04.pdf` naming, same-storey grouping, exactly five files. Mismatch → HTTP 400 |
 | 1 | Security & size check | `SecurePDFRenderer` | Validates magic bytes; 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size. Runs on the -00 overall plan |
 | 2 | Source data (parallel I/O) | `VectorProcessor` + `StreamingProcessor` | PDF paths/text spans + 300 DPI raster render, run concurrently |
-| 3 | Parallel detection | `GridDetector` (algorithmic) + ML agents: Column · Structural Framing · Stairs · Lift · Wall · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
+| 3 | Parallel detection (-00) | `GridDetector` (algorithmic) + ML agents: Column · Structural Framing · Stairs · Lift · Wall · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
+| **3b** | **Enlarged quadrants + construction joints** ⭐ | `extract_enlarged` × 4 + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
 | 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
 | 5 | Semantic AI | `SemanticAnalyzer` (Ollama) | `aisingapore/Gemma-SEA-LION-v4-4B-VL` — column annotation, materials, building type inference |
 | 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
 | 6.5 | BIM enrichment + dedup | `BIMTranslatorEnricher` | Merges intelligence metadata; deduplicates elements at same grid intersection (rounds to 0.1 mm) |
-| **6.6** | **v5 Enlarged-Plan Stamp Pass** ⭐ | `extract_enlarged` × 4 + `detect_construction_joints` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` | Runs the four enlarged-quadrant extractors in parallel (`asyncio.gather`). Each: vector text + 300 DPI render + GridDetector + YOLO → `LabelledColumn` with annotation-verbatim dims (e.g. `"390x800mm"` stays verbatim even when physical X is 800). Construction-joint detector traces dashed joint lines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
+| **6.6** | **v5 Column-Stamp Pass** ⭐ | `detect_column_pair_layouts` + `map_enlarged_to_canonical` | Consumes the Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
 | 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
 | 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
 | 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
@@ -292,9 +304,9 @@ No middleware, validator, or enricher may alter `cx_mm`, `cy_mm`, or `{x, y, z}`
 
 ---
 
-## v5 Enlarged-Plan Stamp Pass (Detail)
+## v5 Column-Stamp Pass (Detail)
 
-The four enlarged quadrants exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The stamp pass is bay-precise: it matches by *which grid intersection the column lives at*, not by absolute mm, so drift between -00 and quadrant grid_info doesn't matter.
+The four enlarged quadrants exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The Stage 3b column block produces `LabelledColumn`s; the Stage 6.6 stamp pass projects them onto the canonical recipe. The match is bay-precise — it keys by *which grid intersection the column lives at*, not by absolute mm — so drift between -00 and quadrant grid_info doesn't matter.
 
 ```mermaid
 flowchart LR

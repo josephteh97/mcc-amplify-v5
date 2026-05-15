@@ -691,6 +691,30 @@ class PipelineOrchestrator:
             # as tensors and can be GC'd now.
             gc.collect()
 
+            # ── Stage 3b: Enlarged quadrants + construction joint detection ───
+            # Modular per-element block (column-block today; beam/slab blocks
+            # later). Independent of -00 YOLO/intelligence — only needs the
+            # enlarged renders + -00 grid mm spacings. Runs here so joints are
+            # available for the glTF export and Stage 6.6 pair policy.
+            enlarged_results: list = []
+            joints_00: list = []
+            if enlarged_paths:
+                emit(observer.stage_started(job_id, 31, "Enlarged quadrants + construction joints"))
+                progress(35, "Enlarged quadrants + construction joints…")
+                yolo = self.column_agent.model
+                enlarged_results = await asyncio.gather(*[
+                    extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
+                ])
+                joints_00 = await detect_construction_joints(enlarged_results, grid_info)
+                self._save_job_checkpoint(
+                    job_id, "joints_00.json",
+                    [_dataclass_to_jsonable(j) for j in joints_00],
+                )
+                emit(observer.stage_completed(job_id, 31, {
+                    "enlarged_pages": len(enlarged_results),
+                    "joints":         len(joints_00),
+                }))
+
             # ── Stage 4: Detection Merger + Parser ────────────────────────────
             emit(observer.stage_started(job_id, 4, "Detection merger + parser"))
             progress(45, "Fusing detections with vector geometry…")
@@ -926,7 +950,7 @@ class PipelineOrchestrator:
                 from backend.services.storey_filename import parse_filename
                 progress(80, "v5 enlarged-quadrant stamp pass…")
                 review_entries = await self._v5_stamp_columns(
-                    recipe, grid_info, enlarged_paths, job_id,
+                    recipe, grid_info, enlarged_results, joints_00, job_id,
                     vector_data=vector_data, image_data=image_data,
                 )
                 parsed_overall = parse_filename(pdf_filename) if pdf_filename else None
@@ -1247,7 +1271,8 @@ class PipelineOrchestrator:
         self,
         recipe:           dict,
         overall_grid_info: dict,
-        enlarged_paths:   list[str],
+        enlarged_results: list,
+        joints_00:        list,
         job_id:           str,
         vector_data:      dict | None = None,
         image_data:       dict | None = None,
@@ -1257,6 +1282,11 @@ class PipelineOrchestrator:
         recipe entries via the cross-page mapper. Returns the list of
         review-entry dicts (label_missing + label_conflict cases) to be
         written to ``data/models/rvt/{job_id}_review.json``.
+
+        Inputs ``enlarged_results`` and ``joints_00`` are produced in Stage
+        3b (right after the -00 detection agents finish); this method only
+        does column-block work — pair policy + cross-page mapping + recipe
+        stamping.
 
         When ``vector_data`` and ``image_data`` are supplied, runs a Pass-A
         vector-path validation: drops canonical YOLO detections at grid
@@ -1287,24 +1317,6 @@ class PipelineOrchestrator:
             for c in cols
         ]
 
-        # Run the four enlarged-quadrant extractors in parallel — each
-        # does PyMuPDF + 300 DPI render + GridDetector + YOLO. Mirrors the
-        # asyncio.gather pattern v4's run_pipeline already uses for Stage 2
-        # vector/raster acquisition and Stage 3 detection agents.
-        yolo = self.column_agent.model
-        enlarged_results = await asyncio.gather(*[
-            extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
-        ])
-
-        # Construction-joint detection rides on the same enlarged renders +
-        # vector data already extracted above — no second render pass. Output
-        # is an orchestrator-scoped artifact; downstream consumers (column-pair
-        # policy) will read it from the job checkpoint.
-        joints_00 = await detect_construction_joints(enlarged_results, overall_grid_info)
-        self._save_job_checkpoint(
-            job_id, "joints_00.json",
-            [_dataclass_to_jsonable(j) for j in joints_00],
-        )
         # Surface joints in the recipe so the glTF exporter can render them
         # as red lines on the floor plane. `polyline_mm` uses the same
         # `{"x", "y"}` dict shape as `grids[].start/end` so the exporter can
