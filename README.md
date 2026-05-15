@@ -1,48 +1,73 @@
-# MCC Amplify v4 — Floor Plan to BIM
+# MCC Amplify v5 — Storey-Batch Floor Plan to BIM
 
-AI-powered system that converts PDF floor plans into native Revit (`.RVT`) BIM models and interactive 3D web previews (glTF/GLB).
+AI-powered system that converts a **per-storey batch of PDF floor plans** (one overall plan + four enlarged quadrants) into a native Revit (`.RVT`) BIM model and an interactive 3D web preview (glTF/GLB).
 
 ---
 
+## What v5 Adds Over v4
+
+v4 processed a single PDF. v5 ingests a structural set's worth of drawings per storey: the small overall plan supplies grid + global column positions, the four enlarged quadrants supply high-fidelity type marks, dimensions, and construction-joint geometry. v5's new stages stitch them back together.
+
+| v5-only stage | Purpose | Module |
+|---------------|---------|--------|
+| **Storey batch validator** | Enforces `<stem>-00..04.pdf` naming and same-storey grouping at upload time. | `services/storey_filename.py` |
+| **Enlarged-plan extractor** | Per-quadrant: vector text + YOLO → labelled columns with annotation-verbatim dims, shape, type mark. Rejects pages whose grid affine residual > 1 px. | `services/enlarged_plan_extractor.py` |
+| **Cross-page mapper** | Bay-precise grid-coord match between canonical -00 columns and enlarged-page columns. Stamps `(label, shape, dim_x, dim_y, diameter)` onto the recipe; promotes orphan annotations to new columns when YOLO missed them on -00. | `services/cross_page_mapper.py` |
+| **Construction-joint detector** | Local-PCA dashline walker traces joint polylines across L/Z/U corners, stitches across page seams, dedups overlapping joints. Joints are rendered as red lines in the glTF. | `services/construction_joint_detector.py` |
+| **Column-pair policy** | Classifies columns that straddle construction joints into full back-to-back pairs (20 mm gap) vs on-grid / off-grid one-halves. Preserves consultant-verbatim type names (e.g. `"C1 390x800mm"` stays verbatim even when physical width-along-X is 800). | `services/column_pair_policy.py` |
+| **Review queue** | Writes `{job_id}_review.json` with `label_missing`, `label_conflict`, and pair-policy entries for the operator to confirm in the Edit Panel. | orchestrator `_v5_stamp_columns` |
+
+Downstream, the v4 pipeline (security → vector/raster → detection → fusion → intelligence → semantic AI → geometry → sanitizer → RVT/glTF export) is unchanged.
+
 ## What the System Does
 
-Upload a PDF architectural floor plan and receive a fully-formed, editable Revit file. No manual re-drawing, no IFC round-trips. The system:
+Upload a 5-PDF storey batch and receive a fully-formed, editable Revit file plus a 3D web preview. No manual re-drawing, no IFC round-trips. The system:
 
-1. Runs **7 ML detection agents** (column, structural framing, core wall, stairs, lift, wall, slab) **in parallel with an algorithmic `GridDetector`** — the latter derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
-2. Merges all agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
-3. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), and DfMA rule enforcement (SS CP 65). Suspicious elements are flagged for the Edit Panel; beams whose placement would trigger Revit join conflicts are excluded from the recipe.
-4. Enriches the Revit recipe with intelligence metadata (resolved type, validation flags, DfMA compliance status) then deduplicates elements that snapped to the same grid intersection.
-5. Sends the Revit recipe over the network to a Windows machine running Revit 2023, where a C# Add-in creates all structural elements natively via the Revit API and returns the resulting `.RVT` file. Revit warnings trigger an AI correction loop (max 3 rounds).
-6. Simultaneously exports a lightweight `.glb` (glTF binary) for instant web-based 3D preview.
+1. **Validates the batch** — all five filenames must share the same `<stem>` and cover suffixes `-00..-04`; mismatches fail loud.
+2. Runs **6 ML detection agents** (column, structural framing, core wall, stairs, lift, slab) **in parallel with an algorithmic `GridDetector`** on the **overall (-00)** plan — the grid detector derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
+3. Merges all agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
+4. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), DfMA rule enforcement (SS CP 65), and an **admittance agent** that scores each element (dashline, legend tag, grid alignment, proximity) into admit / fix / reject.
+5. Enriches the Revit recipe with intelligence metadata, deduplicates columns at the same grid intersection, then runs the **v5 enlarged-plan stamp pass** in parallel across the four quadrants: extract labelled columns + construction joints, project them onto the canonical -00 recipe by grid-coordinate matching, and apply the column-pair policy. Unresolved labels go to the review queue.
+6. Sends the Revit recipe over the network to a Windows machine running Revit 2023, where a C# Add-in creates all structural elements natively via the Revit API and returns the resulting `.RVT` file. Revit warnings trigger a deterministic pattern handler + AI correction loop (max 3 rounds).
+7. Simultaneously exports a lightweight `.glb` (glTF binary) — columns, framing, walls, slabs, **and red construction-joint polylines** — for instant web-based 3D preview.
 
 ---
 
 ## Architecture
 
 ```
-Ubuntu (Linux) Machine                      Windows Machine
-+----------------------------------------+  +----------------------------------+
-|  FastAPI Backend (port 8000)           |  |  Revit 2023                      |
-|  +----------------------------------+  |  |  +----------------------------+  |
-|  |  PDF Security (150 MP budget)    |  |  |  |  C# Add-in (RevitAddin)    |  |
-|  |  Source: Vector + Raster (para.) |  |  |  |  TcpListener TCP :5000     |  |
-|  |  GridDetector (algorithmic)      |  |  |  |  Receives JSON recipe      |  |
-|  |   + 6 ML Detection Agents (YOLO) |  |  |  |  Builds columns/framing/   |  |
-|  |   Col · Frame · Wall · Stairs ·  |  |  |  |  walls/slabs natively      |  |
-|  |   Lift · Slab                    |  |  |  |                            |  |
-|  |  Detection Merger (grid align)   |  |  |  |  WarningCollector          |  |
-|  |  Intelligence (TypeResolver →    |--+--+->|  auto-resolves join errors |  |
-|  |   CrossElemValidator → DfMA →    |  |  |  |  Returns .RVT binary       |  |
-|  |   Admittance Agent)              |  |  |  +----------------------------+  |
-|  |  Semantic AI (Ollama SEA-LION)   |  |  |                                  |
-|  |  Geometry Generation             |  |  +----------------------------------+
-|  |  BIM Enricher + Dedup            |  |
-|  |  RVT Exporter (RevitClient)      |<-+--+
-|  |  glTF Exporter                   |  |
-|  +----------------------------------+  |
-|  Chat Agent (Ollama qwen3-vl / gemma3) |
-|  React + Three.js Frontend (5173)      |
-+----------------------------------------+
+Ubuntu (Linux) Machine                                Windows Machine
++----------------------------------------------+      +----------------------------------+
+|  FastAPI Backend (port 8000)                 |      |  Revit 2023                      |
+|  +----------------------------------------+  |      |  +----------------------------+  |
+|  |  Storey Batch Validator (5 PDFs)       |  |      |  |  C# Add-in (RevitAddin)    |  |
+|  |  PDF Security (150 MP budget)          |  |      |  |  TcpListener TCP :5000     |  |
+|  |  Source: Vector + Raster (parallel)    |  |      |  |  Receives JSON recipe      |  |
+|  |  GridDetector (algorithmic, -00 page)  |  |      |  |  Builds columns/framing/   |  |
+|  |   + 6 ML Detection Agents (YOLO)       |  |      |  |  walls/slabs natively      |  |
+|  |   Col · Frame · Wall · Stairs ·        |  |      |  |                            |  |
+|  |   Lift · Slab                          |  |      |  |  WarningCollector          |  |
+|  |  Detection Merger (grid align)         |--+------+->|  auto-resolves join errors |  |
+|  |  Intelligence (TypeResolver →          |  |      |  |  Returns .RVT binary       |  |
+|  |   CrossElemValidator → DfMA →          |  |      |  +----------------------------+  |
+|  |   Admittance Agent)                    |  |      |                                  |
+|  |  Semantic AI (Ollama SEA-LION)         |  |      +----------------------------------+
+|  |  Geometry Generation                   |  |
+|  |  BIM Enricher + Dedup                  |  |
+|  |  v5 Enlarged-Plan Stamp Pass           |  |
+|  |   Enlarged Extractor × 4 (parallel)    |  |
+|  |   Construction Joint Detector          |  |
+|  |   Column Pair Policy                   |  |
+|  |   Cross-Page Mapper → review.json      |  |
+|  |  Pre-Export Sanitizer                  |  |
+|  |  RVT Exporter (RevitClient)            |<-+------+
+|  |  glTF Exporter (+ joint polylines)     |  |
+|  +----------------------------------------+  |
+|  Chat Agent (Ollama qwen3-vl / gemma3)       |
+|  React + Three.js Frontend (5173)            |
+|   UploadPanel · Viewer · ChatPanel ·         |
+|   EditPanel · ReviewQueueBanner              |
++----------------------------------------------+
 ```
 
 Both machines must be on the same local network (or VPN). The Ubuntu machine is the primary — it hosts the web UI, runs all AI processing, and drives the Windows Revit machine.
@@ -53,13 +78,20 @@ Both machines must be on the same local network (or VPN). The Ubuntu machine is 
 
 ```mermaid
 flowchart TB
-    PDF(["📄 PDF input"])
-    PDF --> sec
+    PDF(["📄 5-PDF storey batch
+    &lt;stem&gt;-00.pdf  overall
+    &lt;stem&gt;-01..04.pdf  enlarged quadrants"])
+    PDF --> val
 
     subgraph PIPE["🏗️ Pipeline"]
         direction TB
 
-        subgraph SEC["Stage 1 — Security & Size Check"]
+        subgraph VALBOX["Stage 0 — Storey Batch Validator  (v5)"]
+            val["storey_filename.validate_batch
+            same &lt;stem&gt; · suffixes -00..-04 · strict, no partial"]
+        end
+
+        subgraph SEC["Stage 1 — Security & Size Check  (-00 page)"]
             sec["SecurePDFRenderer
             Validate magic bytes
             150 MP pixel budget · 300 DPI up to A0"]
@@ -126,6 +158,28 @@ flowchart TB
             Deduplicate columns at same grid point (0.1 mm)"]
         end
 
+        subgraph V5BOX["⭐ Stage 6.6 — v5 Enlarged-Plan Stamp Pass"]
+            direction TB
+            EXT4["extract_enlarged × 4  (asyncio.gather)
+            -01..04 quadrants in parallel:
+            vector text + 300 DPI render + GridDetector + YOLO
+            → LabelledColumn with annotation-verbatim dims"]
+            EXT4 --> JNT["detect_construction_joints
+            label regex → leader Hough → local-PCA walker
+            cross-page extension at seams · dedup overlaps"]
+            JNT --> PAIR["detect_column_pair_layouts
+            full pair (±10mm gap) · on-grid half · off-grid half
+            preserves consultant verbatim type names"]
+            PAIR --> MAP["map_enlarged_to_canonical
+            bay-precise grid-coord match
+            stamp (label, shape, dim_x, dim_y, diameter)
+            promote orphan annotations → new columns
+            1 hit · ≥2 agree · conflict · missing"]
+            MAP --> REV["📝 Review queue
+            {job_id}_review.json
+            label_missing · label_conflict · pair-policy"]
+        end
+
         subgraph SANBOX["Stage 6.7 — Pre-Export Sanitizer"]
             SAN["sanitize_recipe()
             Snap beam endpoints to column centres, then trim to column faces
@@ -141,11 +195,10 @@ flowchart TB
                 LoadStructuralFramingFamily → CJY_RC Structural Framing
                 GetOrDuplicateSizedType: per-size FamilySymbol
                 ApplyRCFramingPlacementDefaults: 0 extensions + Z-justify Center
-                (top-referenced RC family — Center lands curve at beam top)
                 WarningCollector auto-resolves join errors"]
                 EXP --> WRN{"Revit warnings?"}
-                WRN -->|"yes · attempt ≤ 3"| FIX["SemanticAnalyzer
-                analyze_revit_warnings()
+                WRN -->|"yes · attempt ≤ 3"| FIX["handle_revit_warnings (deterministic)
+                + SemanticAnalyzer.analyze_revit_warnings (AI fallback)
                 patch whitelisted fields"]
                 FIX -->|resend recipe| EXP
             end
@@ -153,15 +206,17 @@ flowchart TB
                 GLTF["GltfExporter
                 Z-up → Y-up rotation
                 Columns extrude to top_level elevation
-                columns · framing · walls · slabs"]
+                columns · framing · walls · slabs
+                <b>+ red construction-joint polylines</b>"]
             end
         end
 
-        SEC --> SRC --> AGENTS --> MERGE --> INTBOX --> SEMBOX --> GEO --> BTEBOX --> SANBOX --> EXPORTBOX
+        VALBOX --> SEC --> SRC --> AGENTS --> MERGE --> INTBOX --> SEMBOX --> GEO --> BTEBOX --> V5BOX --> SANBOX --> EXPORTBOX
     end
 
     WRN -->|"no / accepted"| RVT
     GLTF --> GLB
+    REV --> RJSON
 
     subgraph OUT["📤 Generated Outputs  (outside the pipeline)"]
         direction LR
@@ -171,12 +226,17 @@ flowchart TB
         GLB(["🌐 <b>.glb file</b>
         web 3D preview
         data/models/gltf/{job}.glb"])
+        RJSON(["📝 <b>review.json</b>
+        operator review queue
+        data/models/rvt/{job}_review.json"])
     end
 
     classDef output fill:#d4edda,stroke:#28a745,stroke-width:3px,color:#155724
-    class RVT,GLB output
+    class RVT,GLB,RJSON output
     classDef algo fill:#fff3cd,stroke:#856404,stroke-width:2px,color:#856404
     class GRID algo
+    classDef v5 fill:#e7f3ff,stroke:#0d6efd,stroke-width:3px,color:#084298
+    class V5BOX,VALBOX v5
     classDef pipeline fill:#f8f9fa,stroke:#6c757d,stroke-width:2px
     class PIPE pipeline
 ```
@@ -185,17 +245,19 @@ flowchart TB
 
 | # | Stage | Component | Notes |
 |---|-------|-----------|-------|
-| 1 | Security & size check | `SecurePDFRenderer` | Validates magic bytes; 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size |
+| 0 | **Storey batch validator** ⭐ | `storey_filename.validate_batch` | v5 entry point — enforces `<stem>-00..04.pdf` naming, same-storey grouping, exactly five files. Mismatch → HTTP 400 |
+| 1 | Security & size check | `SecurePDFRenderer` | Validates magic bytes; 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size. Runs on the -00 overall plan |
 | 2 | Source data (parallel I/O) | `VectorProcessor` + `StreamingProcessor` | PDF paths/text spans + 300 DPI raster render, run concurrently |
 | 3 | Parallel detection | `GridDetector` (algorithmic) + ML agents: Column · Structural Framing · Stairs · Lift · Wall · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
 | 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
 | 5 | Semantic AI | `SemanticAnalyzer` (Ollama) | `aisingapore/Gemma-SEA-LION-v4-4B-VL` — column annotation, materials, building type inference |
-| 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top (slabs use `elevation=0` and Revit's `Floor.Create` extrudes the body downward, so the slab top is also at Level 0). Beam body hangs `depth_mm` below into the foundation zone; slab body hangs `slab_thickness` below. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
+| 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
 | 6.5 | BIM enrichment + dedup | `BIMTranslatorEnricher` | Merges intelligence metadata; deduplicates elements at same grid intersection (rounds to 0.1 mm) |
-| 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face (no clash into column body); rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor) |
-| 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm) — steel is only used if admittance-tagged; per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` (so the body ends at the column face, not beyond it) and leaves `Z_JUSTIFICATION = Center`. The project's RC framing family has a top-referenced internal origin, so `Center` empirically lands the insertion curve at the **beam top** — the recipe passes `Level0` as the insertion Z, placing the beam top on the Level 0 line, flush with the slab top. If the family is ever swapped (e.g. to steel), re-verify this behavior. AI correction loop (max 3 rounds) on warnings; `WarningCollector` auto-resolves join errors |
-| 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs |
+| **6.6** | **v5 Enlarged-Plan Stamp Pass** ⭐ | `extract_enlarged` × 4 + `detect_construction_joints` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` | Runs the four enlarged-quadrant extractors in parallel (`asyncio.gather`). Each: vector text + 300 DPI render + GridDetector + YOLO → `LabelledColumn` with annotation-verbatim dims (e.g. `"390x800mm"` stays verbatim even when physical X is 800). Construction-joint detector traces dashed joint lines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
+| 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
+| 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
+| 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
 
 ---
 
@@ -230,10 +292,53 @@ No middleware, validator, or enricher may alter `cx_mm`, `cy_mm`, or `{x, y, z}`
 
 ---
 
+## v5 Enlarged-Plan Stamp Pass (Detail)
+
+The four enlarged quadrants exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The stamp pass is bay-precise: it matches by *which grid intersection the column lives at*, not by absolute mm, so drift between -00 and quadrant grid_info doesn't matter.
+
+```mermaid
+flowchart LR
+    Q["enlarged_results
+    -01..04 LabelledColumn lists
+    page-local grid-mm"]
+    Q --> OFF["compute_page_offset
+    one shared axis bubble per axis
+    Δ in mm = page offset"]
+    OFF --> XLATE["translate enlarged centres
+    → -00 grid-mm frame"]
+    XLATE --> BAY["bay-precise match
+    same grid intersection
+    as canonical -00 column"]
+    BAY --> HITS{"hits"}
+    HITS -->|0| MISS["flag label_missing
+    review.json entry"]
+    HITS -->|1| STAMP["stamp (label, shape,
+    dim_x, dim_y, diameter)"]
+    HITS -->|"≥2 agree"| STAMP
+    HITS -->|"≥2 disagree"| CONF["flag label_conflict
+    stamp closest as primary
+    dissenters → review.json"]
+    MISS --> PROMO["unbound enlarged columns
+    → promote to new -00 column
+    flag promoted_from_orphan"]
+```
+
+**Type-name verbatim rule.** The consultant's annotation order is preserved as-is, even when physical width-along-X doesn't match. `LabelledColumn` carries both `dim_x_mm` / `dim_y_mm` (physical, used for placement math) and `annot_dim_x_mm` / `annot_dim_y_mm` (consultant verbatim). `rect_type_name` in `geometry_generator.py` prefers the annotation pair when present, so a column annotated `"390x800"` becomes `"C1 390x800mm"` regardless of measured aspect.
+
+**Column-pair policy.** A back-to-back pair is two narrow rects sharing a face on a construction joint. The detector classifies each joint-straddling column into:
+
+- **Full pair** (two same-joint same-page same-dim candidates within `PAIR_TWIN_MAX_MM`): midpoint snaps to the nearest grid intersection; halves sit ±10 mm along the joint normal.
+- **On-grid half** (`d_CS_mm < D_CS_THRESHOLD_MM`): face sits 10 mm short of the perpendicular grid line at the intersection.
+- **Off-grid half**: face sits 10 mm short of the joint dashline along the joint normal. Operator confirms V/H deltas in the Edit Panel.
+
+Every output is a row in the review queue — the dataclass type itself signals the bucket.
+
+---
+
 ## Project Structure
 
 ```
-mcc-amplify-v4/
+mcc-amplify-v5/
 |-- run.sh                              <- Start Ubuntu backend + frontend
 |-- scripts/
 |   |-- setup.sh / setup.bat            <- One-time venv + pip install for the backend (Linux / Windows)
@@ -259,29 +364,40 @@ mcc-amplify-v4/
 |   |   |-- server.py                  <- MCP server for Revit agent
 |   |   └-- tools.py                   <- MCP tool definitions
 |   |-- services/
-|   |   |-- core/orchestrator.py       <- Main pipeline orchestrator (all stages)
-|   |   |-- pdf_processing/            <- VectorProcessor, StreamingProcessor
-|   |   |-- security/                  <- SecurePDFRenderer, ResourceMonitor
-|   |   |-- fusion/pipeline.py         <- HybridFusionPipeline (vector snapping)
-|   |   |-- grid_detector.py           <- Structural grid detection, pixel->mm conversion
-|   |   |-- yolo_runner.py             <- Tiling inference: CLAHE + 1280 px tiles / 200 px overlap + NMS
-|   |   |-- column_annotator.py        <- 5-pass column annotation parser (schedule, proximity, vision LLM, single-scheme, 800 mm default)
-|   |   |-- semantic_analyzer.py       <- Semantic AI (Ollama aisingapore/Gemma-SEA-LION-v4-4B-VL)
-|   |   |-- geometry_generator.py      <- 2D -> Revit 3D parameter builder
-|   |   |-- revit_client.py            <- HTTP client -> Windows Revit Add-in
-|   |   |-- job_store.py               <- SQLite-backed persistent job status (LRU eviction)
-|   |   |-- intelligence/              <- Post-detection middleware layer
-|   |   |   |-- type_resolver.py       <- Circular/rectangular/L-shape classification
-|   |   |   |-- cross_element_validator.py <- IoU, grid distance, isolation checks
-|   |   |   |-- validation_agent.py    <- DfMA rule enforcement (SS CP 65) + join-conflict detection
-|   |   |   |-- debug_overlay.py       <- PNG of beams rejected for join-conflict (data/debug/)
-|   |   |   |-- recipe_sanitizer.py    <- Pre-export cleanup: snap/filter beams, clamp column min size
-|   |   |   └-- bim_translator_enricher.py <- Append metadata to Revit recipe
+|   |   |-- core/orchestrator.py            <- Main pipeline orchestrator (all stages, incl. v5 stamp pass)
+|   |   |-- storey_filename.py              <- ⭐ v5 batch validator (<stem>-00..04.pdf)
+|   |   |-- enlarged_plan_extractor.py      <- ⭐ v5: per-quadrant labelled-column extraction
+|   |   |-- cross_page_mapper.py            <- ⭐ v5: grid-coord match enlarged → canonical
+|   |   |-- column_pair_policy.py           <- ⭐ v5: full pair / on-grid / off-grid half classifier
+|   |   |-- construction_joint_detector.py  <- ⭐ v5: dashline walker + cross-page stitching
+|   |   |-- pdf_processing/                 <- VectorProcessor, StreamingProcessor
+|   |   |-- security/                       <- SecurePDFRenderer, ResourceMonitor
+|   |   |-- fusion/pipeline.py              <- HybridFusionPipeline (vector snapping)
+|   |   |-- grid_detector.py                <- Structural grid detection, pixel->mm conversion
+|   |   |-- detection_agents/               <- GridDetectionAgent + YoloDetectionAgent wrappers
+|   |   |-- yolo_runner.py                  <- Tiling inference: CLAHE + 1280 px tiles / 200 px overlap + NMS
+|   |   |-- column_annotator.py             <- 5-pass column annotation parser (schedule, proximity, vision LLM, single-scheme, 800 mm default)
+|   |   |-- semantic_analyzer.py            <- Semantic AI (Ollama aisingapore/Gemma-SEA-LION-v4-4B-VL)
+|   |   |-- geometry_generator.py           <- 2D -> Revit 3D parameter builder; rect_type_name preserves annotation order
+|   |   |-- revit_client.py                 <- HTTP client -> Windows Revit Add-in
+|   |   |-- revit_warning_handler.py        <- Deterministic pattern handler for Revit warnings
+|   |   |-- job_store.py                    <- SQLite-backed persistent job status (LRU eviction)
+|   |   |-- intelligence/                   <- Post-detection middleware layer
+|   |   |   |-- type_resolver.py            <- Circular/rectangular/L-shape classification
+|   |   |   |-- cross_element_validator.py  <- IoU, grid distance, isolation checks
+|   |   |   |-- validation_agent.py         <- DfMA rule enforcement (SS CP 65) + join-conflict detection
+|   |   |   |-- admittance/                 <- Per-element admit / fix / reject scorer (legend, dashline, grid align)
+|   |   |   |-- grid_coords.py              <- ⭐ v5: page-mm <-> overall-mm helpers
+|   |   |   |-- debug_overlay.py            <- PNG of beams rejected for join-conflict (data/debug/)
+|   |   |   |-- family_inventory_validator.py <- Verify recipe families exist in Revit project
+|   |   |   |-- slab_thickness_parser.py    <- Parse slab thickness annotations
+|   |   |   |-- recipe_sanitizer.py         <- Pre-export cleanup: snap/filter beams, clamp column min size
+|   |   |   └-- bim_translator_enricher.py  <- Append metadata to Revit recipe
 |   |   |-- exporters/
-|   |   |   |-- rvt_exporter.py        <- Sends to Windows, receives .RVT
-|   |   |   └-- gltf_exporter.py       <- Writes .glb (Z-up to Y-up rotation)
-|   |   |-- corrections_logger.py      <- Logs human corrections for YOLO retraining
-|   |   └-- vision_comparator.py       <- Vision-based diff for Revit feedback
+|   |   |   |-- rvt_exporter.py             <- Sends to Windows, receives .RVT
+|   |   |   └-- gltf_exporter.py            <- Writes .glb (Z-up to Y-up rotation; renders construction joints)
+|   |   |-- corrections_logger.py           <- Logs human corrections for YOLO retraining
+|   |   └-- vision_comparator.py            <- Vision-based diff for Revit feedback
 |   |-- ml/weights/                     <- (user-supplied) place column-detect.pt, structural-framing-detect.pt and slab-detect.pt here; see Troubleshooting
 |   └-- utils/
 |       |-- api_keys.py                <- Key resolution (env var -> .txt file)
@@ -302,11 +418,12 @@ mcc-amplify-v4/
 |-- frontend/                          <- React + Three.js web UI
 |   └-- src/
 |       └-- components/
-|           |-- Layout.jsx             <- Root layout; wires upload/viewer/chat/edit + human-in-the-loop state
-|           |-- UploadPanel.jsx        <- PDF upload + processing trigger (includes real-time progress bar)
-|           |-- Viewer.jsx             <- 3D glTF viewer (Three.js)
-|           |-- ChatPanel.jsx          <- AI chat assistant
-|           └-- EditPanel.jsx          <- Element editing panel
+|           |-- Layout.jsx                 <- Root layout; wires upload/viewer/chat/edit + human-in-the-loop state
+|           |-- UploadPanel.jsx            <- ⭐ v5: 5-PDF batch upload (validates same-stem -00..04)
+|           |-- Viewer.jsx                 <- 3D glTF viewer (Three.js), shows construction-joint polylines
+|           |-- ChatPanel.jsx              <- AI chat assistant
+|           |-- ReviewQueueBanner.jsx      <- ⭐ v5: surfaces label_missing / label_conflict entries
+|           └-- EditPanel.jsx              <- Element editing panel
 |
 |-- data/                              <- Runtime data (created automatically)
 |   |-- uploads/
@@ -378,7 +495,7 @@ ALLOWED_EXTENSIONS=pdf
 On the **Windows machine**, open PowerShell as Administrator and run:
 
 ```powershell
-cd C:\path\to\mcc-amplify-v4\revit_server\RevitAddin
+cd C:\path\to\mcc-amplify-v5\revit_server\RevitAddin
 dotnet clean && dotnet build
 Copy-Item RevitModelBuilder.addin, bin\Debug\net48\RevitModelBuilderAddin.dll `
     -Destination "C:\ProgramData\Autodesk\Revit\Addins\2023\"
@@ -419,11 +536,12 @@ The script waits for the backend to be ready before starting the frontend. Press
 ### Step 4 -- Upload and process
 
 1. Open `http://localhost:5173` in a browser.
-2. Upload a **PDF** floor plan (max 50 MB).
-3. Watch the real-time progress bar advance through all pipeline stages.
+2. Upload a **5-PDF storey batch**: `<stem>-00.pdf` (overall) plus `<stem>-01.pdf` … `<stem>-04.pdf` (the four enlarged quadrants). All filenames must share the same `<stem>`; the UI and the backend both reject incomplete sets.
+3. Watch the real-time progress bar advance through all pipeline stages, including the v5 enlarged-quadrant stamp pass.
 4. When processing completes:
-   - Download the native **`.RVT`** file and open it in Revit -- all columns, structural framing, walls, and slabs will be editable native elements.
-   - View the **3D web preview** (glTF) directly in the browser.
+   - Download the native **`.RVT`** file and open it in Revit -- all columns, structural framing, walls, and slabs will be editable native elements with the consultant's exact type marks and dimensions.
+   - View the **3D web preview** (glTF) directly in the browser, with construction-joint polylines drawn as red lines on the floor plane.
+   - Inspect the **review queue** (`{job_id}_review.json`, surfaced in the Edit Panel via `ReviewQueueBanner`) for any `label_missing` / `label_conflict` rows the operator should confirm.
 
 ---
 
@@ -507,11 +625,12 @@ tail -50 logs/app.log
 
 | Metric | Value |
 |--------|-------|
-| Processing time | 30-90 s per floor plan |
-| Column detection accuracy | 75-90 % |
+| Processing time | 60-180 s per storey batch (5 PDFs) |
+| Column detection accuracy (-00 page) | 75-90 % |
+| Type-mark stamping (enlarged quadrants) | >95 % when grid affine residual < 1 px |
 | Structural framing (beam) detection | 75-90 % |
-| Wall / stair / lift / slab | stub agents — untrained |
-| Max file size | 50 MB |
+| Wall / stair / lift | stub agents — untrained |
+| Max file size | 50 MB per PDF (250 MB per batch) |
 
 ---
 
