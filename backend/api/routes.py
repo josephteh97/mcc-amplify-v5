@@ -26,7 +26,7 @@ from services.geometry_generator import FLAG_REVIEW_REQUIRED
 from services.corrections_logger import CorrectionsLogger
 from services.job_store import JobStore
 from services.revit_client import RevitClient
-from services.storey_filename import validate_batch
+from services.storey_filename import OVERALL_SUFFIX, validate_batch
 from utils.file_handler import save_storey_uploads, save_upload_file
 
 # Concurrency limiter — prevents resource exhaustion from parallel pipeline runs
@@ -52,12 +52,13 @@ class ProcessRequest(BaseModel):
 
 @router.post("/upload")
 async def upload_floor_plan(files: list[UploadFile] = File(...)):
-    """Accept a v5 storey batch (5 PDFs: -00 overall + -01..04 enlarged
-    quadrants) and create a single processing job for the storey.
+    """Accept a v5 storey batch and create a single processing job.
 
-    All five filenames must share the same `<stem>` and cover suffixes
-    -00..-04. Mismatched stems or any missing suffix is rejected loud
-    per the spec — the pipeline never proceeds with a partial set.
+    Required: `<stem>-00.pdf` (overall plan). Optional: any number of
+    `<stem>-NN.pdf` enlarged pages (N >= 1) that share the same stem.
+    Enlarged pages are dimension fallbacks — the pipeline runs whatever
+    is uploaded, falling back to -00 for any column the enlarged set
+    doesn't cover.
     """
     filenames = [f.filename for f in files]
     try:
@@ -113,11 +114,16 @@ async def process_floor_plan(
         raise HTTPException(404, "Storey batch metadata missing — re-upload required")
 
     job_dir = Path("data/uploads") / job_id
+    overall_key = str(OVERALL_SUFFIX)
     try:
-        overall_path = str(job_dir / suffix_map["0"])
-        enlarged_paths = [str(job_dir / suffix_map[str(k)]) for k in (1, 2, 3, 4)]
+        overall_path = str(job_dir / suffix_map[overall_key])
     except KeyError as e:
-        raise HTTPException(404, f"Missing required filename in batch metadata: {e}")
+        raise HTTPException(404, f"Missing overall plan in batch metadata: {e}")
+    enlarged_paths = [
+        str(job_dir / suffix_map[k])
+        for k in sorted(suffix_map.keys(), key=int)
+        if k != overall_key
+    ]
 
     for p in [overall_path, *enlarged_paths]:
         if not Path(p).exists():

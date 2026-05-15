@@ -35,7 +35,9 @@ from loguru import logger
 
 from backend.services.column_annotator import annotate_columns
 from backend.services.geometry_generator import (
+    FLAG_OVERALL_LABELLED,
     FLAG_REVIEW_REQUIRED,
+    mark_overall_labelled,
     RECT_COLUMN_FAMILY,
     format_column_symbol,
     mark_review,
@@ -1299,6 +1301,15 @@ class PipelineOrchestrator:
         if not cols:
             return []
 
+        # Snapshot pre-stamp self-sufficiency *before* the mapper mutates
+        # type_mark: a column the -00 column_annotator already labelled
+        # doesn't need an enlarged-page hit to be kept. Drop filter below
+        # honours this flag so partial-batch uploads don't discard real
+        # columns just because their quadrant page wasn't supplied.
+        for c in cols:
+            if c.get("type_mark"):
+                mark_overall_labelled(c)
+
         # v4's geometry_generator Y-flips column locations to Revit's Y-up
         # convention (line 449 of geometry_generator.py). The cross-page
         # mapper works in the image-down convention that GridDetector and
@@ -1400,22 +1411,16 @@ class PipelineOrchestrator:
                 "from nearest same-type sibling"
             )
 
-        # Drop canonical -00 YOLO detections that v5's cross-page mapper
-        # did NOT confirm. The discriminator is whether `Parameters.Symbol`
-        # has a v5 type-mark prefix (e.g. "C2 800x800mm") rather than the
-        # bare v4-default form ("800x800mm" / "Φ1130"). Every real column
-        # in the consultant's drawings carries a label on at least one
-        # quadrant page; a column reaching the recipe still without a v5
-        # prefix is either a YOLO false positive on -00 (logo, dimension
-        # bubble, schedule cell) or a v4-column_annotator mis-attribution
-        # — neither describes a real Revit column.
-        #
-        # Exception: an off-grid column survives without a v5 stamp if any
-        # annotation (v4 or v5) attached a `type_mark` — a real PDF label
-        # vouches for it. No label anywhere → YOLO false positive, dropped.
+        # Drop canonical -00 YOLO detections that no annotation source
+        # confirmed. Enlarged extraction is a *fallback*, so an -00 column
+        # already labelled by column_annotator is kept even without an
+        # enlarged-page hit. Anything reaching here with no v5 stamp and
+        # no overall-plan label is a YOLO false positive (logo, schedule
+        # cell, dimension bubble) or an unverified v4 attribution.
         kept = [
             c for c in cols
             if _has_v5_type_mark(c)
+            or FLAG_OVERALL_LABELLED in (c.get("flags") or [])
             or (FLAG_REVIEW_REQUIRED in (c.get("flags") or []) and c.get("type_mark"))
         ]
         dropped = len(cols) - len(kept)

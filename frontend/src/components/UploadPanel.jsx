@@ -1,26 +1,23 @@
 import React, { useState, useRef, useEffect } from 'react';
 
-// v5: every storey is uploaded as a 5-PDF batch.
-//   <stem>-00.pdf  overall plan
-//   <stem>-01.pdf  upper-left  enlarged quadrant
-//   <stem>-02.pdf  upper-right enlarged quadrant
-//   <stem>-03.pdf  lower-left  enlarged quadrant
-//   <stem>-04.pdf  lower-right enlarged quadrant
-const REQUIRED_SUFFIXES = ['00', '01', '02', '03', '04'];
+// v5 storey batch: -00 overall plan is required, any number of
+// -NN enlarged pages (N >= 1) optional. Enlarged pages are dimension
+// fallbacks; the overall plan already covers anything fully labelled.
+const OVERALL_SUFFIX = '00';
 const FILENAME_RE = /^(.+)-(\d{2})\.pdf$/i;
 
 function validateBatch(fileList) {
-  if (fileList.length !== REQUIRED_SUFFIXES.length) {
-    return { error: `Expected exactly 5 PDFs (one each for -00..-04), got ${fileList.length}.` };
+  if (!fileList.length) {
+    return { error: 'No PDFs selected.' };
   }
   const stems = new Set();
   const bySuffix = {};
   for (const f of fileList) {
     const m = f.name.match(FILENAME_RE);
-    if (!m || !REQUIRED_SUFFIXES.includes(m[2])) {
-      return { error: `${f.name} doesn't match the expected pattern <stem>-NN.pdf with NN in 00..04.` };
+    if (!m) {
+      return { error: `${f.name} doesn't match the expected pattern <stem>-NN.pdf.` };
     }
-    const [_, stem, suffix] = m;
+    const [, stem, suffix] = m;
     stems.add(stem);
     if (bySuffix[suffix]) {
       return { error: `Duplicate suffix -${suffix} between ${bySuffix[suffix].name} and ${f.name}.` };
@@ -28,17 +25,20 @@ function validateBatch(fileList) {
     bySuffix[suffix] = f;
   }
   if (stems.size !== 1) {
-    return { error: `All 5 files must share the same storey stem; got ${[...stems].join(', ')}.` };
+    return { error: `All files must share the same storey stem; got ${[...stems].join(', ')}.` };
   }
-  const missing = REQUIRED_SUFFIXES.filter((s) => !bySuffix[s]);
-  if (missing.length) {
-    return { error: `Missing suffix(es): ${missing.map((s) => `-${s}`).join(', ')}` };
+  if (!bySuffix[OVERALL_SUFFIX]) {
+    return { error: `Missing the overall plan -${OVERALL_SUFFIX}.pdf — it's the only required file.` };
   }
   return { stem: [...stems][0], bySuffix };
 }
 
+function orderBatch(bySuffix) {
+  return Object.keys(bySuffix).sort().map((s) => bySuffix[s]);
+}
+
 const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
-  const [files, setFiles] = useState([]);            // array of 5 File objects (or fewer while building)
+  const [files, setFiles] = useState([]);            // -00 + any -NN enlarged pages
   const [storey, setStorey] = useState(null);
   const [status, setStatus] = useState('idle');      // idle | uploading | processing | completed | error
   const [progress, setProgress] = useState(0);
@@ -73,7 +73,7 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
       setStatus('idle');
       return;
     }
-    setFiles(REQUIRED_SUFFIXES.map((s) => v.bySuffix[s]));
+    setFiles(orderBatch(v.bySuffix));
     setStorey(v.stem);
     setError(null);
     setStatus('idle');
@@ -89,7 +89,7 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
   };
 
   const handleUpload = async () => {
-    if (!storey || files.length !== 5) return;
+    if (!storey || !files.length) return;
     setStatus('uploading');
     setProgress(10);
     setError(null);
@@ -177,7 +177,8 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
   };
 
   const isProcessing = status === 'uploading' || status === 'processing';
-  const isReady = files.length === 5 && storey && !error;
+  const isReady = files.length > 0 && storey && !error;
+  const enlargedCount = Math.max(files.length - 1, 0);
 
   return (
     <div className="space-y-4">
@@ -205,7 +206,9 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
         {isReady ? (
           <>
             <span className="text-4xl mb-3">📄</span>
-            <p className="font-semibold text-slate-700">Storey: {storey}</p>
+            <p className="font-semibold text-slate-700">
+              Storey: {storey} · {enlargedCount} enlarged page{enlargedCount === 1 ? '' : 's'}
+            </p>
             <ul className="text-xs text-slate-500 mt-2 space-y-0.5">
               {files.map((f) => (
                 <li key={f.name}>· {f.name}  ({(f.size / 1024 / 1024).toFixed(2)} MB)</li>
@@ -216,9 +219,9 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
         ) : (
           <>
             <span className="text-4xl mb-3 text-blue-300">⬆️</span>
-            <p className="font-semibold text-slate-600">Drop the 5 storey PDFs here</p>
+            <p className="font-semibold text-slate-600">Drop the storey PDFs here</p>
             <p className="text-sm text-slate-400 mt-1">
-              <code>&lt;stem&gt;-00..04.pdf</code> · all sharing the same storey stem
+              <code>&lt;stem&gt;-00.pdf</code> (required) plus any <code>-NN</code> enlarged pages, same stem
             </p>
           </>
         )}
@@ -247,7 +250,7 @@ const UploadPanel = ({ onJobCreated, onProcessingComplete }) => {
             />
           </div>
           <p className="text-xs text-slate-400 text-center">
-            -00 pipeline + 4 enlarged-quadrant extractors · 60–180 seconds
+            -00 pipeline + {enlargedCount} enlarged-page extractor{enlargedCount === 1 ? '' : 's'} · 60–180 seconds
           </p>
         </div>
       )}

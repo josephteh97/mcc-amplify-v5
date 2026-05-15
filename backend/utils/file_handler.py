@@ -36,10 +36,11 @@ async def save_storey_uploads(
     files: list[UploadFile],
     job_id: str,
 ) -> dict[str, Path]:
-    """Save a 5-PDF v5 storey batch under data/uploads/{job_id}/.
+    """Save a v5 storey batch under data/uploads/{job_id}/.
 
-    Each file lands at its original basename so the storey-filename parser
-    can recover the -00..04 suffix downstream. On any failure mid-batch,
+    Files land at their original basename so the storey-filename parser
+    can recover the -NN suffix downstream. Batch size is variable —
+    -00 plus any number of enlarged pages. On any failure mid-batch,
     every already-saved file is removed and the job dir cleaned up.
     """
     job_dir = Path("data/uploads") / job_id

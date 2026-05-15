@@ -1,17 +1,19 @@
 # MCC Amplify v5 — Storey-Batch Floor Plan to BIM
 
-AI-powered system that converts a **per-storey batch of PDF floor plans** (one overall plan + four enlarged quadrants) into a native Revit (`.RVT`) BIM model and an interactive 3D web preview (glTF/GLB).
+AI-powered system that converts a **per-storey batch of PDF floor plans** (one overall plan plus any number of enlarged pages it needs) into a native Revit (`.RVT`) BIM model and an interactive 3D web preview (glTF/GLB).
 
 ---
 
 ## What v5 Adds Over v4
 
-v4 processed a single PDF. v5 ingests a structural set's worth of drawings per storey: the small overall plan supplies grid + global column positions, the four enlarged quadrants supply high-fidelity type marks, dimensions, and construction-joint geometry. v5's new stages stitch them back together. **Enlarged-quadrant processing is organised into element-typed blocks** (column block, construction-joint block today; beam / slab blocks next) so each structural type can be developed independently.
+v4 processed a single PDF. v5 ingests a same-storey batch of drawings: the small overall plan (`-00`) supplies grid + global column positions, plus any number of enlarged pages (`-NN`, `N ≥ 1`) that fill in high-fidelity type marks, dimensions, and construction-joint geometry where the overall plan can't. v5's new stages stitch them back together. **Enlarged-quadrant processing is organised into element-typed blocks** (column block, construction-joint block today; beam / slab blocks next) so each structural type can be developed independently.
+
+**Enlarged extraction is a dimension fallback, not a mandatory pass.** Whenever the overall plan already carries a verified type mark + dimensions for a structural element, the enlarged view is redundant for that element. The pipeline enforces this per-column: any column the `-00` column_annotator already labelled is flagged `overall_labelled` at the start of the stamp pass and survives the post-stamp filter without needing an enlarged-page hit. Upload as many or as few enlarged pages as the drawing set actually requires — the only required file is `-00`.
 
 | v5-only stage | Purpose | Module |
 |---------------|---------|--------|
-| **Storey batch validator** | Enforces `<stem>-00..04.pdf` naming and same-storey grouping at upload time. | `services/storey_filename.py` |
-| **Enlarged-plan extractor** | Per-quadrant: vector text + YOLO → labelled columns with annotation-verbatim dims, shape, type mark. Rejects pages whose grid affine residual > 1 px. | `services/enlarged_plan_extractor.py` |
+| **Storey batch validator** | Requires `<stem>-00.pdf` and accepts any number of same-stem `<stem>-NN.pdf` enlarged pages; rejects mixed stems and duplicate suffixes. | `services/storey_filename.py` |
+| **Enlarged-plan extractor** | Per `-NN` page: vector text + YOLO → labelled columns with annotation-verbatim dims, shape, type mark. Rejects pages whose grid affine residual > 1 px. | `services/enlarged_plan_extractor.py` |
 | **Cross-page mapper** | Bay-precise grid-coord match between canonical -00 columns and enlarged-page columns. Stamps `(label, shape, dim_x, dim_y, diameter)` onto the recipe; promotes orphan annotations to new columns when YOLO missed them on -00. | `services/cross_page_mapper.py` |
 | **Construction-joint detector** | Local-PCA dashline walker traces joint polylines across L/Z/U corners, stitches across page seams, dedups overlapping joints. Joints are rendered as red lines in the glTF. | `services/construction_joint_detector.py` |
 | **Column-pair policy** | Classifies columns that straddle construction joints into full back-to-back pairs (20 mm gap) vs on-grid / off-grid one-halves. Preserves consultant-verbatim type names (e.g. `"C1 390x800mm"` stays verbatim even when physical width-along-X is 800). | `services/column_pair_policy.py` |
@@ -21,11 +23,11 @@ Downstream, the v4 pipeline (security → vector/raster → detection → fusion
 
 ## What the System Does
 
-Upload a 5-PDF storey batch and receive a fully-formed, editable Revit file plus a 3D web preview. No manual re-drawing, no IFC round-trips. The system:
+Upload a storey batch (`<stem>-00.pdf` plus optional `<stem>-NN.pdf` enlarged pages) and receive a fully-formed, editable Revit file plus a 3D web preview. No manual re-drawing, no IFC round-trips. The system:
 
-1. **Validates the batch** — all five filenames must share the same `<stem>` and cover suffixes `-00..-04`; mismatches fail loud.
+1. **Validates the batch** — `<stem>-00.pdf` is required; any number of same-stem `<stem>-NN.pdf` enlarged pages may accompany it. Mixed stems, duplicate suffixes, and a missing `-00` fail loud.
 2. Runs **6 ML detection agents** (column, structural framing, core wall, stairs, lift, slab) **in parallel with an algorithmic `GridDetector`** on the **overall (-00)** plan — the grid detector derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
-3. **Stage 3b — element-typed enlarged blocks.** Once the -00 grid is in hand, the four enlarged quadrants are processed by per-element-type blocks: the **column block** (`extract_enlarged` × 4) produces `LabelledColumn`s with annotation-verbatim dims, and the **construction-joint block** traces dashed joint polylines via a local-PCA walker and stitches them across page seams. Future beam/slab blocks slot in here alongside.
+3. **Stage 3b — element-typed enlarged blocks.** Once the -00 grid is in hand, each uploaded `-NN` page is processed by per-element-type blocks: the **column block** (`extract_enlarged` × N) produces `LabelledColumn`s with annotation-verbatim dims, and the **construction-joint block** traces dashed joint polylines via a local-PCA walker and stitches them across page seams. The whole stage is skipped when no `-NN` pages were uploaded. Future beam/slab blocks slot in here alongside.
 4. Merges all -00 agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
 5. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), DfMA rule enforcement (SS CP 65), and an **admittance agent** that scores each element (dashline, legend tag, grid alignment, proximity) into admit / fix / reject.
 6. Enriches the Revit recipe with intelligence metadata, deduplicates columns at the same grid intersection, then runs the **v5 column-stamp pass** that consumes the Stage 3b enlarged columns and joints: bay-precise cross-page mapping onto the canonical -00 recipe and column-pair policy. Unresolved labels go to the review queue.
@@ -41,7 +43,7 @@ Ubuntu (Linux) Machine                                Windows Machine
 +----------------------------------------------+      +----------------------------------+
 |  FastAPI Backend (port 8000)                 |      |  Revit 2023                      |
 |  +----------------------------------------+  |      |  +----------------------------+  |
-|  |  Storey Batch Validator (5 PDFs)       |  |      |  |  C# Add-in (RevitAddin)    |  |
+|  |  Storey Batch Validator (-00 + N enl.) |  |      |  |  C# Add-in (RevitAddin)    |  |
 |  |  PDF Security (150 MP budget)          |  |      |  |  TcpListener TCP :5000     |  |
 |  |  Source: Vector + Raster (parallel)    |  |      |  |  Receives JSON recipe      |  |
 |  |  GridDetector (algorithmic, -00 page)  |  |      |  |  Builds columns/framing/   |  |
@@ -49,7 +51,7 @@ Ubuntu (Linux) Machine                                Windows Machine
 |  |   Col · Frame · Wall · Stairs ·        |  |      |  |                            |  |
 |  |   Lift · Slab                          |  |      |  |  WarningCollector          |  |
 |  |  v5 Stage 3b — Enlarged + Joints       |--+------+->|  auto-resolves join errors |  |
-|  |   Column Block: Enlarged Extractor × 4 |  |      |  |  Returns .RVT binary       |  |
+|  |   Column Block: Enlarged Extractor × N |  |      |  |  Returns .RVT binary       |  |
 |  |   Construction Joint Block (dashline)  |  |      |  +----------------------------+  |
 |  |  Detection Merger (grid align)         |  |      |                                  |
 |  |  Intelligence (TypeResolver →          |  |      +----------------------------------+
@@ -80,9 +82,9 @@ Both machines must be on the same local network (or VPN). The Ubuntu machine is 
 
 ```mermaid
 flowchart TB
-    PDF(["📄 5-PDF storey batch
-    &lt;stem&gt;-00.pdf  overall
-    &lt;stem&gt;-01..04.pdf  enlarged quadrants"])
+    PDF(["📄 storey batch
+    &lt;stem&gt;-00.pdf  overall  (required)
+    &lt;stem&gt;-NN.pdf  enlarged pages  (any count, optional)"])
     PDF --> val
 
     subgraph PIPE["🏗️ Pipeline"]
@@ -90,7 +92,7 @@ flowchart TB
 
         subgraph VALBOX["Stage 0 — Storey Batch Validator  (v5)"]
             val["storey_filename.validate_batch
-            same &lt;stem&gt; · suffixes -00..-04 · strict, no partial"]
+            -00 required · same &lt;stem&gt; · any number of -NN enlarged"]
         end
 
         subgraph SEC["Stage 1 — Security & Size Check  (-00 page)"]
@@ -127,9 +129,10 @@ flowchart TB
                     slab-detect.pt  ✅"]
                 end
             end
-            subgraph A3BBOX["⭐ Stage 3b — Enlarged quadrants (-01..04) · element-typed blocks"]
+            subgraph A3BBOX["⭐ Stage 3b — Enlarged pages (-NN) · element-typed blocks  ·  skipped entirely if no -NN uploaded"]
                 direction TB
-                EXT4["📐 <b>Column block</b> — extract_enlarged × 4
+                EXT4["📐 <b>Column block</b> — extract_enlarged × N
+                (N = number of -NN PDFs in this batch, 0..many)
                 asyncio.gather: vector text + 300 DPI render +
                 GridDetector + YOLO →
                 LabelledColumn with annotation-verbatim dims"]
@@ -177,7 +180,11 @@ flowchart TB
 
         subgraph V5BOX["⭐ Stage 6.6 — v5 Column-Stamp Pass  (column block, post-recipe)"]
             direction TB
-            PAIR["detect_column_pair_layouts
+            SNAP["snapshot self-sufficiency
+            mark_overall_labelled() on every column
+            whose -00 column_annotator already
+            supplied a real type_mark"]
+            SNAP --> PAIR["detect_column_pair_layouts
             consumes Stage 3b joints + enlarged columns
             full pair (±10mm gap) · on-grid half · off-grid half
             preserves consultant verbatim type names"]
@@ -186,7 +193,11 @@ flowchart TB
             stamp (label, shape, dim_x, dim_y, diameter)
             promote orphan annotations → new columns
             1 hit · ≥2 agree · conflict · missing"]
-            MAP --> REV["📝 Review queue
+            MAP --> DROP["drop filter — keep if any of:
+            ① v5 stamp set type-mark prefix
+            ② FLAG_OVERALL_LABELLED (skip-when-complete)
+            ③ review_required + type_mark (off-grid)"]
+            DROP --> REV["📝 Review queue
             {job_id}_review.json
             label_missing · label_conflict · pair-policy"]
         end
@@ -256,17 +267,17 @@ flowchart TB
 
 | # | Stage | Component | Notes |
 |---|-------|-----------|-------|
-| 0 | **Storey batch validator** ⭐ | `storey_filename.validate_batch` | v5 entry point — enforces `<stem>-00..04.pdf` naming, same-storey grouping, exactly five files. Mismatch → HTTP 400 |
+| 0 | **Storey batch validator** ⭐ | `storey_filename.validate_batch` | v5 entry point — `<stem>-00.pdf` required; any number of same-stem `<stem>-NN.pdf` enlarged pages accepted. Rejects mixed stems, duplicate suffixes, missing `-00`. Mismatch → HTTP 400 |
 | 1 | Security & size check | `SecurePDFRenderer` | Validates magic bytes; 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size. Runs on the -00 overall plan |
 | 2 | Source data (parallel I/O) | `VectorProcessor` + `StreamingProcessor` | PDF paths/text spans + 300 DPI raster render, run concurrently |
 | 3 | Parallel detection (-00) | `GridDetector` (algorithmic) + ML agents: Column · Structural Framing · Stairs · Lift · Wall · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
-| **3b** | **Enlarged quadrants + construction joints** ⭐ | `extract_enlarged` × 4 + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
+| **3b** | **Enlarged pages + construction joints** ⭐ | `extract_enlarged` × N + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Skipped entirely when the batch has no `-NN` pages** — enlarged extraction is a dimension fallback, not a gate. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
 | 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
 | 5 | Semantic AI | `SemanticAnalyzer` (Ollama) | `aisingapore/Gemma-SEA-LION-v4-4B-VL` — column annotation, materials, building type inference |
 | 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
 | 6.5 | BIM enrichment + dedup | `BIMTranslatorEnricher` | Merges intelligence metadata; deduplicates elements at same grid intersection (rounds to 0.1 mm) |
-| **6.6** | **v5 Column-Stamp Pass** ⭐ | `detect_column_pair_layouts` + `map_enlarged_to_canonical` | Consumes the Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
+| **6.6** | **v5 Column-Stamp Pass** ⭐ | `mark_overall_labelled` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` | First snapshots self-sufficiency: every recipe column already labelled by the -00 annotator gets `FLAG_OVERALL_LABELLED` *before* the mapper mutates `type_mark`. Then consumes Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; orphan annotations get promoted to new columns. Post-stamp drop filter keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, or (c) is off-grid with any `type_mark`; everything else is treated as a YOLO false positive. Writes `{job_id}_review.json` for the operator and surfaces construction joints on the recipe |
 | 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
 | 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
 | 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
@@ -306,12 +317,15 @@ No middleware, validator, or enricher may alter `cx_mm`, `cy_mm`, or `{x, y, z}`
 
 ## v5 Column-Stamp Pass (Detail)
 
-The four enlarged quadrants exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The Stage 3b column block produces `LabelledColumn`s; the Stage 6.6 stamp pass projects them onto the canonical recipe. The match is bay-precise — it keys by *which grid intersection the column lives at*, not by absolute mm — so drift between -00 and quadrant grid_info doesn't matter.
+The enlarged pages exist to give the consultant's type marks and dimensions to a recipe whose column **positions** were already fixed by the -00 overall plan. The Stage 3b column block produces `LabelledColumn`s; the Stage 6.6 stamp pass projects them onto the canonical recipe. The match is bay-precise — it keys by *which grid intersection the column lives at*, not by absolute mm — so drift between -00 and quadrant grid_info doesn't matter. **Enlarged extraction is a dimension fallback**: any column already labelled on -00 carries `FLAG_OVERALL_LABELLED` and survives the post-stamp drop filter without an enlarged-page hit.
 
 ```mermaid
 flowchart LR
-    Q["enlarged_results
-    -01..04 LabelledColumn lists
+    PRE["each recipe column with
+    type_mark from -00 annotator
+    → mark_overall_labelled()"]
+    PRE --> Q["enlarged_results
+    -NN LabelledColumn lists
     page-local grid-mm"]
     Q --> OFF["compute_page_offset
     one shared axis bubble per axis
@@ -333,6 +347,14 @@ flowchart LR
     MISS --> PROMO["unbound enlarged columns
     → promote to new -00 column
     flag promoted_from_orphan"]
+    STAMP --> DROP{"drop filter"}
+    CONF --> DROP
+    MISS --> DROP
+    DROP -->|"v5 stamp ✔"| KEEP["keep in recipe"]
+    DROP -->|"FLAG_OVERALL_LABELLED ✔"| KEEP
+    DROP -->|"review + type_mark ✔"| KEEP
+    DROP -->|"none of the above"| FP["drop as
+    YOLO false positive"]
 ```
 
 **Type-name verbatim rule.** The consultant's annotation order is preserved as-is, even when physical width-along-X doesn't match. `LabelledColumn` carries both `dim_x_mm` / `dim_y_mm` (physical, used for placement math) and `annot_dim_x_mm` / `annot_dim_y_mm` (consultant verbatim). `rect_type_name` in `geometry_generator.py` prefers the annotation pair when present, so a column annotated `"390x800"` becomes `"C1 390x800mm"` regardless of measured aspect.
@@ -377,8 +399,8 @@ mcc-amplify-v5/
 |   |   └-- tools.py                   <- MCP tool definitions
 |   |-- services/
 |   |   |-- core/orchestrator.py            <- Main pipeline orchestrator (all stages, incl. v5 stamp pass)
-|   |   |-- storey_filename.py              <- ⭐ v5 batch validator (<stem>-00..04.pdf)
-|   |   |-- enlarged_plan_extractor.py      <- ⭐ v5: per-quadrant labelled-column extraction
+|   |   |-- storey_filename.py              <- ⭐ v5 batch validator (-00 required, any number of -NN)
+|   |   |-- enlarged_plan_extractor.py      <- ⭐ v5: per -NN page labelled-column extraction
 |   |   |-- cross_page_mapper.py            <- ⭐ v5: grid-coord match enlarged → canonical
 |   |   |-- column_pair_policy.py           <- ⭐ v5: full pair / on-grid / off-grid half classifier
 |   |   |-- construction_joint_detector.py  <- ⭐ v5: dashline walker + cross-page stitching
@@ -431,7 +453,7 @@ mcc-amplify-v5/
 |   └-- src/
 |       └-- components/
 |           |-- Layout.jsx                 <- Root layout; wires upload/viewer/chat/edit + human-in-the-loop state
-|           |-- UploadPanel.jsx            <- ⭐ v5: 5-PDF batch upload (validates same-stem -00..04)
+|           |-- UploadPanel.jsx            <- ⭐ v5: variable-batch upload (validates same-stem; -00 required)
 |           |-- Viewer.jsx                 <- 3D glTF viewer (Three.js), shows construction-joint polylines
 |           |-- ChatPanel.jsx              <- AI chat assistant
 |           |-- ReviewQueueBanner.jsx      <- ⭐ v5: surfaces label_missing / label_conflict entries
@@ -548,8 +570,8 @@ The script waits for the backend to be ready before starting the frontend. Press
 ### Step 4 -- Upload and process
 
 1. Open `http://localhost:5173` in a browser.
-2. Upload a **5-PDF storey batch**: `<stem>-00.pdf` (overall) plus `<stem>-01.pdf` … `<stem>-04.pdf` (the four enlarged quadrants). All filenames must share the same `<stem>`; the UI and the backend both reject incomplete sets.
-3. Watch the real-time progress bar advance through all pipeline stages, including the v5 enlarged-quadrant stamp pass.
+2. Upload a **storey batch**: at minimum `<stem>-00.pdf` (overall plan); add as many `<stem>-NN.pdf` enlarged pages as the drawing set actually needs (typical: the four `-01..-04` quadrants, but any subset works). All filenames must share the same `<stem>`. The UI and backend both reject mixed stems and missing `-00`.
+3. Watch the real-time progress bar advance through all pipeline stages, including Stage 3b (enlarged-page extraction + construction joints) and the Stage 6.6 column-stamp pass.
 4. When processing completes:
    - Download the native **`.RVT`** file and open it in Revit -- all columns, structural framing, walls, and slabs will be editable native elements with the consultant's exact type marks and dimensions.
    - View the **3D web preview** (glTF) directly in the browser, with construction-joint polylines drawn as red lines on the floor plane.
@@ -637,7 +659,7 @@ tail -50 logs/app.log
 
 | Metric | Value |
 |--------|-------|
-| Processing time | 60-180 s per storey batch (5 PDFs) |
+| Processing time | 60-180 s per storey batch (1 + N PDFs; depends on N) |
 | Column detection accuracy (-00 page) | 75-90 % |
 | Type-mark stamping (enlarged quadrants) | >95 % when grid affine residual < 1 px |
 | Structural framing (beam) detection | 75-90 % |
