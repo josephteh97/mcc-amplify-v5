@@ -38,8 +38,10 @@ from backend.services.geometry_generator import (
     FLAG_DIM_FALLBACK,
     FLAG_OVERALL_LABELLED,
     FLAG_REVIEW_REQUIRED,
+    KEY_PLACEMENT_CONFIDENCE,
     mark_overall_labelled,
     unmark_dim_fallback,
+    placement_confidence,
     RECT_COLUMN_FAMILY,
     format_column_symbol,
     mark_review,
@@ -987,6 +989,17 @@ class PipelineOrchestrator:
                     vector_data=vector_data, image_data=image_data,
                 )
 
+            # No-enlarged-page fallback for placement_confidence: when
+            # _v5_stamp_columns didn't run, anchor-proximity is unavailable
+            # but the other four terms still are. Stamp here so review
+            # entries carry the score in every branch.
+            if not enlarged_paths:
+                for col in recipe.get("columns", []):
+                    if col.get("flags"):
+                        col[KEY_PLACEMENT_CONFIDENCE] = placement_confidence(
+                            col, nearest_mm=None,
+                        )
+
             # Unified dim-fallback review entries: any column whose dimension
             # came from column_annotator Pass 5 (safe default) and was not
             # rescued by a v5 stamp belongs in the review queue. Applies
@@ -1493,14 +1506,35 @@ class PipelineOrchestrator:
             f"slanted anchors across {len(enlarged_results)} enlarged pages, "
             f"bay_mm={bay_mm:.0f}, total_y_mm={total_y_mm:.0f}"
         )
-        # Precompute once; reused by the filter pass and the debug dump.
-        nearest_mm = [
-            _nearest_anchor_mm(c, anchors_overall_mm)
-            for c in recipe.get("columns", [])
-        ]
-        n_far = _annotation_filter_pass(
-            recipe["columns"], nearest_mm, bay_mm, dry_run=True,
-        )
+        # Precompute once; reused by the filter pass, the placement-
+        # confidence stamp below, and the debug dump.
+        cols = recipe["columns"]
+        nearest_mm = [_nearest_anchor_mm(c, anchors_overall_mm) for c in cols]
+
+        # Stamp placement_confidence on flagged columns only — clean columns
+        # are implicit 1.0, so we don't bloat transaction.json's 400+ healthy
+        # entries with a redundant field. Also enrich any cross-page-mapper
+        # review entry (label_missing / label_conflict) whose centre matches
+        # a flagged column, so the review.json carries the same score.
+        flagged_lookup: dict[tuple[float, float], float] = {}
+        for col, dist in zip(cols, nearest_mm):
+            if not col.get("flags"):
+                continue
+            pc = placement_confidence(col, nearest_mm=dist, bay_mm=bay_mm)
+            col[KEY_PLACEMENT_CONFIDENCE] = pc
+            loc = col.get("location") or {}
+            flagged_lookup[(round(float(loc.get("x", 0.0)), 1),
+                            round(float(loc.get("y", 0.0)), 1))] = pc
+        for r in review:
+            cx, cy = r.center_mm
+            pc = flagged_lookup.get((round(cx, 1), round(cy, 1)))
+            if pc is None:
+                continue
+            if r.details is None:
+                r.details = {}
+            r.details[KEY_PLACEMENT_CONFIDENCE] = pc
+
+        n_far = _annotation_filter_pass(cols, nearest_mm, bay_mm, dry_run=True)
         if n_far:
             logger.info(
                 f"v5 annotation filter (DRY RUN): {n_far} column(s) WOULD "
@@ -1557,6 +1591,7 @@ class PipelineOrchestrator:
                     "width":     c.get("width"),
                     "depth":     c.get("depth"),
                     "shape":     c.get("shape"),
+                    KEY_PLACEMENT_CONFIDENCE: c.get(KEY_PLACEMENT_CONFIDENCE),
                     "note":      "Dimension is a structural default (800×800). Confirm or correct in the Edit Panel.",
                 },
             )
