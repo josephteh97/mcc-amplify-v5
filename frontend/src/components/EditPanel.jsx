@@ -89,7 +89,13 @@ const EditPanel = ({
     });
     setFields(initial);
     setGridOffset(element.grid_offset ? { ...element.grid_offset } : null);
-    setPairSplit(element.pair_split ? { ...element.pair_split } : null);
+    // Display the per-half offset (distance from the shared grid line to
+    // this half's face) rather than the backend's full `gap_mm`. The
+    // PATCH handler only repositions the clicked half, so this number is
+    // what the reviewer actually measures on the drawing.
+    setPairSplit(element.pair_split
+      ? { ...element.pair_split, gap_mm: element.pair_split.gap_mm / 2 }
+      : null);
     setHalfSnap(element.half_snap   ? { ...element.half_snap   } : null);
   }, [element, elementType, elementIndex]);
 
@@ -137,7 +143,10 @@ const EditPanel = ({
     if (pairSplit) {
       const gap = parseFloat(pairSplit.gap_mm);
       if (!isNaN(gap) && gap >= 0) {
-        changes.pair_split = { ...pairSplit, gap_mm: gap };
+        // Field shows per-half offset; backend expects the full split
+        // value (column_pair_policy.gap_mm). Double on the way out so
+        // the recipe semantics stay unchanged.
+        changes.pair_split = { ...pairSplit, gap_mm: gap * 2 };
       }
     }
     if (halfSnap) {
@@ -282,8 +291,10 @@ const EditPanel = ({
       )}
 
       {/* Pair-split gap — full pair on a shared V/H grid line. The user
-          types the total gap (mm); backend splits it equally on each
-          side of the line and rewrites Location on PATCH. */}
+          types the per-half offset (the distance from the shared grid
+          line to this half's face — i.e. what they measure on the
+          drawing). Submit doubles it so the recipe's `pair_split.gap_mm`
+          still carries the full split value the backend expects. */}
       {pairSplit && (
         <div className="mx-4 mb-3 p-3 bg-red-950/30 border border-red-800/40 rounded-lg space-y-2">
           <div className="text-[10px] font-semibold text-red-300 uppercase tracking-widest">
@@ -292,7 +303,7 @@ const EditPanel = ({
           </div>
           <div>
             <label className="block text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-1">
-              Gap (mm) — split equally across the grid line
+              Gap (mm) — distance from the shared grid line to this half
             </label>
             <input
               type="number"
