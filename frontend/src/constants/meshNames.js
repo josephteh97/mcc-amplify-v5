@@ -4,4 +4,5 @@
 
 export const ELEMENT_NAME_RE = /^(column|structural_framing|wall|slab|staircase|lift|opening)_(\d+)$/;
 
-export const columnMeshName = (index) => `column_${index}`;
+export const meshName = (type, index) => `${type}_${index}`;
+export const columnMeshName = (index) => meshName('column', index);

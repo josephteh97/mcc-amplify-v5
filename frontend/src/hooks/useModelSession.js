@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { FLAG_REVIEW_REQUIRED, hasFlag } from '../constants/flags';
-import { columnMeshName } from '../constants/meshNames';
+import {
+  FLAG_REVIEW_REQUIRED, FLAG_DIM_FALLBACK,
+  SEVERITY_REVIEW, SEVERITY_DIM, hasFlag,
+} from '../constants/flags';
+import { meshName } from '../constants/meshNames';
 
 /**
  * useModelSession — consolidates the job / model / human-in-the-loop /
@@ -91,21 +94,27 @@ export function useModelSession() {
     return items.sort((a, b) => a.confidence - b.confidence);
   }, [recipe]);
 
-  // Columns the on/off-grid policy flagged for human review.
-  // Each entry carries enough to render the list AND to focus the camera
-  // on the corresponding mesh in the glTF (the mesh name is `column_${index}`).
+  // Columns the v5 pipeline flagged for human review. Each entry carries
+  // enough to render the list AND to focus the camera on the corresponding
+  // mesh in the glTF (the mesh name is `column_${index}`).
+  // `severity` mirrors the glTF colour precedence: review_required (red,
+  // wrong position) outranks dim_fallback (yellow, default 800×800), so
+  // a column carrying both shows up in the list as 'review'.
   const flaggedColumns = useMemo(() => {
     if (!recipe?.columns) return [];
     return recipe.columns.reduce((acc, c, index) => {
-      if (hasFlag(c, FLAG_REVIEW_REQUIRED)) {
-        acc.push({
-          index,
-          id:          c.id,
-          type_mark:   c.type_mark,
-          grid_offset: c.grid_offset,
-          pair_split:  c.pair_split,
-        });
-      }
+      const isReview = hasFlag(c, FLAG_REVIEW_REQUIRED);
+      const isDim    = hasFlag(c, FLAG_DIM_FALLBACK);
+      if (!isReview && !isDim) return acc;
+      acc.push({
+        index,
+        id:          c.id,
+        type_mark:   c.type_mark,
+        grid_offset: c.grid_offset,
+        pair_split:  c.pair_split,
+        severity:    isReview ? SEVERITY_REVIEW : SEVERITY_DIM,
+        placement_confidence: c.placement_confidence ?? null,
+      });
       return acc;
     }, []);
   }, [recipe]);
@@ -164,13 +173,20 @@ export function useModelSession() {
       .catch(() => setElementDefaults({}));
   }, [recipe]);
 
-  // Open a flagged column in the EditPanel AND ask the viewer to centre
-  // its camera on the corresponding mesh.
-  const focusFlagged = useCallback((index) => {
-    handleElementSelect('column', index);
-    setFocusElementName(columnMeshName(index));
+  // Open any element in the EditPanel AND ask the viewer to centre its
+  // camera on the corresponding mesh + apply the orange-glow highlight.
+  // Used by both the top review banner (columns only) and the left-
+  // sidebar low-confidence list (any element type).
+  const focusElement = useCallback((type, index) => {
+    handleElementSelect(type, index);
+    setFocusElementName(meshName(type, index));
     setFocusNonce(n => n + 1);
   }, [handleElementSelect]);
+
+  const focusFlagged = useCallback(
+    (index) => focusElement('column', index),
+    [focusElement],
+  );
 
   const handlePatch = useCallback(async (changes, del = false) => {
     if (!selectedElement || !jobId) return;
@@ -315,6 +331,7 @@ export function useModelSession() {
     handleProcessingComplete,
     handleReset,
     handleElementSelect,
+    focusElement,
     focusFlagged,
     handlePatch,
     requestRebuild,

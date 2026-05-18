@@ -121,7 +121,7 @@ const Layout = () => {
                 {s.lowConfidenceItems.map((item, i) => (
                   <button
                     key={i}
-                    onClick={() => s.handleElementSelect(item.type, item.index)}
+                    onClick={() => s.focusElement(item.type, item.index)}
                     className="w-full flex items-center justify-between bg-amber-900/20 border border-amber-800/40 hover:border-amber-600/60 hover:bg-amber-900/30 rounded-lg px-3 py-1.5 transition-colors text-left"
                   >
                     <span className="text-[10px] text-amber-200 capitalize">

@@ -118,6 +118,14 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     mat.needsUpdate = true;
   };
 
+  const selectMesh = (target) => {
+    if (prevRef.current && prevRef.current !== target) {
+      clearHighlight(prevRef.current);
+    }
+    applyHighlight(target);
+    prevRef.current = target;
+  };
+
   const handleClick = useCallback((e) => {
     e.stopPropagation();
     const target = resolveElementMesh(e.object);
@@ -125,14 +133,7 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     const match = ELEMENT_NAME_RE.exec(target.name);
     if (!match) return;
 
-    // Clear previous selection highlight
-    if (prevRef.current && prevRef.current !== target) {
-      clearHighlight(prevRef.current);
-    }
-
-    applyHighlight(target);
-    prevRef.current = target;
-
+    selectMesh(target);
     onElementSelect(match[1], parseInt(match[2], 10));
   }, [onElementSelect]);
 
@@ -144,14 +145,19 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     }
   }, [selectedMesh]);
 
-  // Centre the camera on a mesh by name (used by the review-queue list).
-  // Depends on `focusNonce` so a repeat click on the same column re-fires
-  // the effect; `focusElementName` alone wouldn't, since the value is
-  // unchanged.
+  // Centre the camera on a mesh by name AND apply the same orange-glow
+  // highlight a direct mesh click would. Used by the review-queue list so
+  // the reviewer can see where the flagged column is, not just have the
+  // camera land near it. Depends on `focusNonce` so a repeat click on the
+  // same column re-fires the effect; `focusElementName` alone wouldn't,
+  // since the value is unchanged.
   useEffect(() => {
     if (!focusElementName || !scene) return;
     const target = scene.getObjectByName(focusElementName);
     if (!target) return;
+
+    selectMesh(target);
+
     const center = new THREE.Box3().setFromObject(target).getCenter(new THREE.Vector3());
     if (controls?.target) {
       // Keep the camera's offset from the prior target so the user's
