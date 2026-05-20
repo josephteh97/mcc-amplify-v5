@@ -16,7 +16,7 @@ const Layout = () => {
       <header className="h-12 shrink-0 flex items-center justify-between px-5 bg-slate-100 border-b border-slate-800 z-10">
         <div className="flex items-center gap-2.5">
           {/* <span className="text-xl">🏗️</span> */}
-          <span className="text-sm font-bold text-white tracking-wide">MCC Singapore</span>
+          <span className="text-sm font-bold text-slate-900 tracking-wide">MCC Singapore</span>
           <img src="/mcc_logo.png" alt="MCC Logo" className="w-8 h-8 object-contain" />
           <span className="text-slate-600 text-xs font-light">· Floor Plan → 3D BIM</span>
         </div>
