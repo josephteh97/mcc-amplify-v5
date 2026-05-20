@@ -20,7 +20,7 @@ const Layout = () => {
           <img src="/mcc_logo.png" alt="MCC Logo" className="w-8 h-8 object-contain" />
           <span className="text-slate-600 text-xs font-light">· Floor Plan → 3D BIM</span>
         </div>
-        <span className="text-xs text-slate-500 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
+        <span className="text-xs text-slate-800 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
       </header>
 
       {/* ── Three-column workspace ──────────────────────────────────── */}
