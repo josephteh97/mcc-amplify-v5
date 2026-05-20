@@ -11,6 +11,8 @@ string like "[3] 0" (dashed) or "[]" / None (solid).
 """
 from __future__ import annotations
 
+from backend.services.intelligence.grid_coords import rect_xyxy
+
 
 def _is_dashed(dash_attr) -> bool:
     if dash_attr is None:
@@ -49,10 +51,10 @@ def classify_stroke_style(
 
     dashed = solid = 0
     for p in _iter_candidate_paths(ctx, bbox_px):
-        r = p.get("rect")
-        if r is None:
+        coerced = rect_xyxy(p.get("rect"))
+        if coerced is None:
             continue
-        px0, py0, px1, py1 = (r.x0, r.y0, r.x1, r.y1) if hasattr(r, "x0") else r
+        px0, py0, px1, py1 = coerced
         if px1 < x1p or px0 > x2p or py1 < y1p or py0 > y2p:
             continue
         if _is_dashed(p.get("dashes")):

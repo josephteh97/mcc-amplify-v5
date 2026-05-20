@@ -77,6 +77,69 @@ def interp_sorted(v: float, xs: list[float], ys: list[float]) -> float:
     return y0 + (y1 - y0) * (v - x0) / (x1 - x0)
 
 
+def rect_xyxy(rect) -> tuple[float, float, float, float] | None:
+    """Coerce a PyMuPDF Rect, 4-tuple, or 4-list into ``(x0, y0, x1, y1)``.
+    Returns ``None`` for missing or malformed input so callers can `continue`
+    on bad rows. Five+ call sites used to inline this with `hasattr` checks.
+    """
+    if rect is None:
+        return None
+    try:
+        x0 = float(getattr(rect, "x0", None) if hasattr(rect, "x0") else rect[0])
+        y0 = float(getattr(rect, "y0", None) if hasattr(rect, "y0") else rect[1])
+        x1 = float(getattr(rect, "x1", None) if hasattr(rect, "x1") else rect[2])
+        y1 = float(getattr(rect, "y1", None) if hasattr(rect, "y1") else rect[3])
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return None
+    return x0, y0, x1, y1
+
+
+def make_pt_to_mm(grid_info: dict, vector_data: dict, image_data: dict):
+    """Return a closure ``(x_pt, y_pt) → (x_mm, y_mm)`` that converts PDF
+    points to Revit-world mm. Y-flipped to match the recipe's Y-up convention.
+    Rotation-aware: branches once at construction time and picks the matching
+    rasterisation transform — the returned closure runs hundreds of thousands
+    of times on large plans so the per-call branch cost matters.
+    """
+    page_rect = vector_data.get("page_rect") or [0.0, 0.0, 0.0, 0.0]
+    rotation = int(vector_data.get("page_rotation", 0)) % 360
+    scale = float(image_data.get("dpi", 300)) / 72.0
+
+    page_x0 = float(page_rect[0])
+    page_y0 = float(page_rect[1])
+    page_w_pt = max(float(page_rect[2]) - page_x0, 1.0)
+    page_h_pt = max(float(page_rect[3]) - page_y0, 1.0)
+
+    if rotation == 90:
+        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
+            return (page_w_pt - (y_pt - page_y0)) * scale, (x_pt - page_x0) * scale
+    elif rotation == 180:
+        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
+            return (page_w_pt - (x_pt - page_x0)) * scale, (page_h_pt - (y_pt - page_y0)) * scale
+    elif rotation == 270:
+        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
+            return (y_pt - page_y0) * scale, (page_h_pt - (x_pt - page_x0)) * scale
+    else:
+        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
+            return (x_pt - page_x0) * scale, (y_pt - page_y0) * scale
+
+    x_lines_px = list(grid_info["x_lines_px"])
+    y_lines_px = list(grid_info["y_lines_px"])
+    x_sp = grid_info["x_spacings_mm"]
+    y_sp = grid_info["y_spacings_mm"]
+    x_world = [sum(x_sp[:i]) for i in range(len(x_lines_px))]
+    y_world_raw = [sum(y_sp[:i]) for i in range(len(y_lines_px))]
+    total_y = sum(y_sp)
+
+    def pt_to_mm(x_pt: float, y_pt: float) -> tuple[float, float]:
+        px, py = pt_to_px(x_pt, y_pt)
+        x_mm = interp_sorted(px, x_lines_px, x_world)
+        y_mm_raw = interp_sorted(py, y_lines_px, y_world_raw)
+        return x_mm, total_y - y_mm_raw
+
+    return pt_to_mm
+
+
 def grid_lines_world_mm(
     grid_info: dict | None,
 ) -> tuple[list[float], list[float], float, float]:

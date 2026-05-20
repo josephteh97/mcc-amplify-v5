@@ -487,19 +487,16 @@ class PipelineOrchestrator:
                 path_centroids_mm=path_centroids_mm,
             )
 
-            # ── Stages 6.5–6.7: column post-processing ────────────────────────
-            # ColumnPipeline owns: BIM enrichment, location-dedup, v5 stamp
-            # pass (when enlarged pages are present), placement_confidence
-            # fallback, and dim-fallback review collection. Beam/slab
-            # equivalents will be added as sibling pipelines.
+            # ColumnPipeline owns: BIM enrichment, location-dedup, v5
+            # stamp pass (when enlarged pages are present), placement-
+            # confidence fallback, and dim-fallback review collection.
+            # Mutates the recipe in place; returns merged review entries.
             progress(80, "Column post-processing (enrich + dedup + stamp + review)…")
-            column_result = await self.column_pipeline.run_post_processing(
+            review_entries = await self.column_pipeline.run_post_processing(
                 recipe, _column_dets, grid_info, enlarged_results, joints_00,
                 vector_data, image_data, job_id,
                 checkpoint=self._save_job_checkpoint,
             )
-            recipe = column_result.recipe
-            review_entries = column_result.review_entries
 
             write_review_file(job_id, pdf_filename, recipe, review_entries)
 

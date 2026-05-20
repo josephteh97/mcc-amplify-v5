@@ -25,7 +25,11 @@ from loguru import logger
 from backend.services.geometry_generator import (  # noqa: F401
     _nearest, _nearest_index, _x_label, _y_label,
 )
-from backend.services.intelligence.grid_coords import grid_lines_world_mm
+from backend.services.intelligence.grid_coords import (
+    grid_lines_world_mm,
+    make_pt_to_mm,
+    rect_xyxy,
+)
 from backend.services.columns.flags import FLAG_REVIEW_REQUIRED, mark_review
 
 
@@ -413,26 +417,17 @@ def compute_path_centroids_mm(
 
     Feeds `_no_vector_column_ids`: a YOLO column bbox that contains
     none of these centroids is a model hallucination (CAD-exported
-    columns always have some vector geometry vouching for them).
-
-    The conversion uses `intelligence.recipe_sanitizer._make_pt_to_mm`
-    — the same affine the sanitizer uses for beam-endpoint snapping —
-    so column drops and beam snaps share one source of truth.
+    columns always have some vector geometry vouching for them). Shares
+    `make_pt_to_mm` with the beam-endpoint snap so column drops and beam
+    snaps see the same affine.
     """
-    from backend.services.intelligence.recipe_sanitizer import _make_pt_to_mm
-    pt_to_mm = _make_pt_to_mm(grid_info, vector_data, image_data)
+    pt_to_mm = make_pt_to_mm(grid_info, vector_data, image_data)
     centroids: List[Tuple[float, float]] = []
     for path in vector_data.get("paths", []):
-        rect = path.get("rect")
-        if rect is None:
+        coerced = rect_xyxy(path.get("rect"))
+        if coerced is None:
             continue
-        try:
-            rx0 = float(rect.x0 if hasattr(rect, "x0") else rect[0])
-            ry0 = float(rect.y0 if hasattr(rect, "y0") else rect[1])
-            rx1 = float(rect.x1 if hasattr(rect, "x1") else rect[2])
-            ry1 = float(rect.y1 if hasattr(rect, "y1") else rect[3])
-        except (TypeError, ValueError, AttributeError, IndexError):
-            continue
+        rx0, ry0, rx1, ry1 = coerced
         if rx1 <= rx0 or ry1 <= ry0:
             continue
         ax_mm, ay_mm = pt_to_mm(rx0, ry0)

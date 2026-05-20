@@ -16,8 +16,9 @@ const Layout = () => {
       <header className="h-16 shrink-0 flex items-center justify-between px-5 bg-slate-100 border-b border-slate-800 z-10">
         <div className="flex items-center gap-2.5">
           {/* <span className="text-xl">🏗️</span> */}
+          {/* <span className="text-sm font-bold text-slate-900 tracking-wide">MCC Singapore</span> */}
+          <img src="/mcc_logo.png" alt="MCC Logo" className="w-12 h-auto object-contain mr-4 ml-4" />
           <span className="text-sm font-bold text-slate-900 tracking-wide">MCC Singapore</span>
-          <img src="/mcc_logo.png" alt="MCC Logo" className="w-12 h-auto object-contain" />
           <span className="text-slate-600 text-xs font-light">· Floor Plan → 3D BIM</span>
         </div>
         <span className="text-xs text-slate-800 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
@@ -268,7 +269,7 @@ const Layout = () => {
         {/* ── RIGHT: Chat agent ───────────────────────────────────── */}
         <aside className="w-80 shrink-0 flex flex-col bg-slate-900 border-l border-slate-800">
           <div className="px-4 pt-4 pb-2 shrink-0">
-            <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-widest">AI Supervisor</p>
+            <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-widest">AI Worker</p>
           </div>
           <div className="flex-1 min-h-0 px-3 pb-3">
             <div className="h-full">

@@ -38,7 +38,12 @@ from dataclasses import dataclass
 from loguru import logger
 
 from backend.services.intelligence.admittance.signals.dashline import _is_dashed
-from backend.services.intelligence.grid_coords import interp_sorted, grid_lines_world_mm
+from backend.services.intelligence.grid_coords import (
+    grid_lines_world_mm,
+    interp_sorted,
+    make_pt_to_mm,
+    rect_xyxy,
+)
 
 _MIN_BEAM_MM:           float = float(os.getenv("MIN_BEAM_MM",       "500"))
 # _COL_MIN_MM moved to columns/sanitize.py with `clamp_column_min_size` (Phase 5).
@@ -217,53 +222,6 @@ def _core_wall_polygons(recipe: dict) -> list[list[tuple[float, float]]]:
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# pt → mm conversion (rotation-aware, mirrors grid_detector._to_image_coords).
-# ──────────────────────────────────────────────────────────────────────────
-
-def _make_pt_to_mm(grid_info: dict, vector_data: dict, image_data: dict):
-    """Return a closure (x_pt, y_pt) → (x_mm, y_mm) Y-flipped to match recipe."""
-    page_rect = vector_data.get("page_rect") or [0.0, 0.0, 0.0, 0.0]
-    rotation = int(vector_data.get("page_rotation", 0)) % 360
-    scale = float(image_data.get("dpi", 300)) / 72.0
-
-    page_x0 = float(page_rect[0])
-    page_y0 = float(page_rect[1])
-    page_w_pt = max(float(page_rect[2]) - page_x0, 1.0)
-    page_h_pt = max(float(page_rect[3]) - page_y0, 1.0)
-
-    # Pick the rotation transform once — avoids re-branching on every call
-    # (this closure runs hundreds of thousands of times on big plans).
-    if rotation == 90:
-        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
-            return (page_w_pt - (y_pt - page_y0)) * scale, (x_pt - page_x0) * scale
-    elif rotation == 180:
-        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
-            return (page_w_pt - (x_pt - page_x0)) * scale, (page_h_pt - (y_pt - page_y0)) * scale
-    elif rotation == 270:
-        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
-            return (y_pt - page_y0) * scale, (page_h_pt - (x_pt - page_x0)) * scale
-    else:
-        def pt_to_px(x_pt: float, y_pt: float) -> tuple[float, float]:
-            return (x_pt - page_x0) * scale, (y_pt - page_y0) * scale
-
-    x_lines_px = list(grid_info["x_lines_px"])
-    y_lines_px = list(grid_info["y_lines_px"])
-    x_sp = grid_info["x_spacings_mm"]
-    y_sp = grid_info["y_spacings_mm"]
-    x_world = [sum(x_sp[:i]) for i in range(len(x_lines_px))]
-    y_world_raw = [sum(y_sp[:i]) for i in range(len(y_lines_px))]
-    total_y = sum(y_sp)
-
-    def pt_to_mm(x_pt: float, y_pt: float) -> tuple[float, float]:
-        px, py = pt_to_px(x_pt, y_pt)
-        x_mm = interp_sorted(px, x_lines_px, x_world)
-        y_mm_raw = interp_sorted(py, y_lines_px, y_world_raw)
-        return x_mm, total_y - y_mm_raw
-
-    return pt_to_mm
-
-
-# ──────────────────────────────────────────────────────────────────────────
 # Vector feature extraction: dashlines + column-shaped rectangles, in mm.
 # ──────────────────────────────────────────────────────────────────────────
 
@@ -285,7 +243,7 @@ def _extract_vector_features_mm(
       - closed rectangles sized like columns (200..1500 mm), in mm — used as
         anchor candidates when YOLO/annotator missed a column
     """
-    pt_to_mm = _make_pt_to_mm(grid_info, vector_data, image_data)
+    pt_to_mm = make_pt_to_mm(grid_info, vector_data, image_data)
     dashlines_x: list[tuple[float, float, float]] = []
     dashlines_y: list[tuple[float, float, float]] = []
     rects:       list[tuple[float, float, float, float]] = []
@@ -311,14 +269,9 @@ def _extract_vector_features_mm(
         is_dashed_path = _is_dashed(path.get("dashes"))
         rect_obj = path.get("rect")
 
-        if rect_obj is not None:
-            try:
-                rx0 = float(rect_obj.x0 if hasattr(rect_obj, "x0") else rect_obj[0])
-                ry0 = float(rect_obj.y0 if hasattr(rect_obj, "y0") else rect_obj[1])
-                rx1 = float(rect_obj.x1 if hasattr(rect_obj, "x1") else rect_obj[2])
-                ry1 = float(rect_obj.y1 if hasattr(rect_obj, "y1") else rect_obj[3])
-            except (AttributeError, IndexError, TypeError, ValueError):
-                rx0 = rx1 = ry0 = ry1 = 0.0
+        coerced = rect_xyxy(rect_obj)
+        if coerced is not None:
+            rx0, ry0, rx1, ry1 = coerced
             if rx1 > rx0 and ry1 > ry0:
                 w_pt = rx1 - rx0
                 h_pt = ry1 - ry0

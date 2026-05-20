@@ -14,7 +14,7 @@ from loguru import logger
 
 from backend.services.columns.flags import FLAG_DIM_FALLBACK
 from backend.services.columns.scoring import KEY_PLACEMENT_CONFIDENCE
-from backend.services.columns.stamp_pass import _has_v5_type_mark
+from backend.services.columns.stamp_pass import has_v5_type_mark
 from backend.services.columns.cross_page_mapper import (
     REASON_DIM_FALLBACK,
     REASON_LABEL_CONFLICT,
@@ -32,7 +32,7 @@ def collect_dim_fallback_review(recipe: dict) -> list[dict]:
     entries: list[dict] = []
     for idx, c in enumerate(recipe.get("columns", [])):
         flags = c.get("flags") or []
-        if FLAG_DIM_FALLBACK not in flags or _has_v5_type_mark(c):
+        if FLAG_DIM_FALLBACK not in flags or has_v5_type_mark(c):
             continue
         loc = c.get("location") or {}
         review = ReviewEntry(

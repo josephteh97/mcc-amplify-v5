@@ -21,6 +21,7 @@ from __future__ import annotations
 from loguru import logger
 
 from backend.services.intelligence.admittance.context import ElementContext
+from backend.services.intelligence.grid_coords import rect_xyxy
 from backend.services.intelligence.admittance.scoring import Decision, ADMIT, REJECT, ADMIT_WITH_FIX
 from backend.services.intelligence.admittance.rules import framing_rules, column_rules
 from backend.services.intelligence.admittance.signals.legend_tag import looks_like_tag
@@ -42,10 +43,10 @@ def _build_indices(context: ElementContext) -> None:
     # Paths bucketed by rect centre in px
     paths_bucketed: dict[tuple[int, int], list[dict]] = {}
     for p in context.vector_data.get("paths") or []:
-        r = p.get("rect")
-        if r is None:
+        coerced = rect_xyxy(p.get("rect"))
+        if coerced is None:
             continue
-        x0, y0, x1, y1 = (r.x0, r.y0, r.x1, r.y1) if hasattr(r, "x0") else r
+        x0, y0, x1, y1 = coerced
         cx_px = (x0 + x1) * 0.5 * pt_to_px
         cy_px = (y0 + y1) * 0.5 * pt_to_px
         paths_bucketed.setdefault((int(cx_px // bucket), int(cy_px // bucket)), []).append(p)

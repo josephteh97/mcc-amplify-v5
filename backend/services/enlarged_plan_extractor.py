@@ -43,6 +43,7 @@ from loguru import logger
 
 from backend.services.columns.annotator import _BEAM_MARK_PREFIX
 from backend.services.grid_detector import GridDetector
+from backend.services.intelligence.grid_coords import rect_xyxy
 from backend.services.intelligence.validation_agent import remove_outside_grid
 from backend.services.pdf_processing.processors import (
     StreamingProcessor,
@@ -278,16 +279,10 @@ def _extract_path_rects_px(
 
     out: list[tuple[float, float, float, float]] = []
     for path in vector_data.get("paths", []):
-        rect_obj = path.get("rect")
-        if rect_obj is None:
+        coerced = rect_xyxy(path.get("rect"))
+        if coerced is None:
             continue
-        try:
-            rx0 = float(getattr(rect_obj, "x0", rect_obj[0]))
-            ry0 = float(getattr(rect_obj, "y0", rect_obj[1]))
-            rx1 = float(getattr(rect_obj, "x1", rect_obj[2]))
-            ry1 = float(getattr(rect_obj, "y1", rect_obj[3]))
-        except (AttributeError, IndexError, TypeError, ValueError):
-            continue
+        rx0, ry0, rx1, ry1 = coerced
         w_pt = rx1 - rx0
         h_pt = ry1 - ry0
         if not (_RECT_PT_LO <= w_pt <= _RECT_PT_HI and _RECT_PT_LO <= h_pt <= _RECT_PT_HI):

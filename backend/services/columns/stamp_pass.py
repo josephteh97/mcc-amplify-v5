@@ -102,7 +102,7 @@ def _dataclass_to_jsonable(obj):
 
 # ── Type-mark + drop-filter predicates ────────────────────────────────────
 
-def _has_v5_type_mark(col: dict) -> bool:
+def has_v5_type_mark(col: dict) -> bool:
     """True when Parameters.Symbol carries a v5 type-mark prefix
     ("C2 800x800mm") rather than the bare v4-default form ("800x800mm").
     The space separator distinguishes the two."""
@@ -117,7 +117,7 @@ def _column_survives_drop_filter(col: dict) -> bool:
       ③ size is a Pass-5 default (FLAG_DIM_FALLBACK) — surfaced for review
       ④ off-grid with any type_mark (FLAG_REVIEW_REQUIRED + type_mark)"""
     flags = col.get("flags") or []
-    if _has_v5_type_mark(col):
+    if has_v5_type_mark(col):
         return True
     if FLAG_OVERALL_LABELLED in flags or FLAG_DIM_FALLBACK in flags:
         return True
@@ -381,7 +381,7 @@ def _correct_rectangular_orientation_via_paths(
 
     n_swapped = 0
     for col in cols:
-        if not _has_v5_type_mark(col) or col.get("shape") == "circular":
+        if not has_v5_type_mark(col) or col.get("shape") == "circular":
             continue
         w_mm = float(col.get("width") or 0.0)
         d_mm = float(col.get("depth") or 0.0)

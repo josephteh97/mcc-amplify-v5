@@ -13,9 +13,14 @@ const USER_ID = (() => {
 })();
 
 // Short label shown on the selector buttons
+// const MODEL_SHORT = {
+//   qwen3_vl:  'Qwen3-VL',
+//   gemma3_it: 'Gemma 3',
+// };
+
 const MODEL_SHORT = {
-  qwen3_vl:  'Qwen3-VL',
-  gemma3_it: 'Gemma 3',
+  gemma3_it: 'MCC LLM 3',
+  qwen3_vl: 'MCC VLM 3'
 };
 
 const ChatPanel = ({ jobId }) => {
@@ -125,7 +130,7 @@ const ChatPanel = ({ jobId }) => {
       <div className="bg-gradient-to-r from-indigo-600 to-blue-600 px-3 py-2.5 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <span className="text-base">🤖</span>
-          <h3 className="text-xs font-bold text-white">AI Supervisor</h3>
+          <h3 className="text-xs font-bold text-white">AI Worker</h3>
         </div>
 
         <div className="flex items-center gap-1.5">
