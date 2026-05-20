@@ -32,188 +32,30 @@ from backend.services.intelligence.slab_thickness_parser import resolve_code_thi
 # Default floor-to-floor height when no storey height annotation is present.
 DEFAULT_STOREY_HEIGHT_MM = 5000              # actual case: refer to arch drawing
 
-# Tolerance for the YOLO-bbox grid-intersection containment test that drives
-# the off-grid review flag. Pad absorbs minor YOLO bbox tightness drift +
-# grid-detection residual.
-_OFF_GRID_PAD_MM: float = 50.0
-
-# Stamped on column entries whose YOLO bbox does not inscribe the nearest
-# grid intersection — surfaces them for human review in the 3D viewer
-# (rendered in a distinct colour by the glTF exporter).
-FLAG_REVIEW_REQUIRED: str = "review_required"
-
-# Stamped on column entries whose -00 column_annotator already supplied a
-# real type_mark. Enlarged extraction is a dimension fallback, not a
-# gate — a column carrying this flag survives the post-stamp drop filter
-# in _v5_stamp_columns even when no enlarged page confirmed it.
-FLAG_OVERALL_LABELLED: str = "overall_labelled"
-
-# Stamped on column entries whose dimension came from the safe structural
-# default (Pass 5 of column_annotator: no nearby dim text, no schedule
-# match, vision LLM exhausted or empty). The column is placed at the
-# correct location but its size is a guess — the operator must confirm
-# it in the review queue before the Revit recipe is trusted.
-FLAG_DIM_FALLBACK: str = "dim_fallback"
-
-# Concrete-rectangular Revit family name. Single source of truth for the
-# stamp/apply paths that emit rectangular columns — the C# add-in's
-# GetOrDuplicateSizedType keys on Parameters.Family to pick the template.
-RECT_COLUMN_FAMILY: str = "CJY_Concrete-Rectangular-Column"
+# Column flag taxonomy + mark/unmark helpers moved to columns/flags.py during
+# the column-consolidation refactor (see ~/.claude/plans/rosy-shimmying-lecun.md).
+# Re-exported here so existing callers (exporters/gltf_exporter, orchestrator,
+# semantic_analyzer, ...) keep working unchanged. Remove these re-exports in
+# Phase 6 after all callers point at the new home.
+from backend.services.columns.flags import (  # noqa: E402,F401
+    FLAG_REVIEW_REQUIRED,
+    FLAG_OVERALL_LABELLED,
+    FLAG_DIM_FALLBACK,
+    _mark_flag,
+    _unmark_flag,
+    mark_review,
+    mark_overall_labelled,
+    mark_dim_fallback,
+    unmark_dim_fallback,
+)
 
 
-def _mark_flag(col: dict, flag: str) -> None:
-    """Idempotently append `flag` to a recipe column's flag list."""
-    flags = col.setdefault("flags", [])
-    if flag not in flags:
-        flags.append(flag)
-
-
-def _unmark_flag(col: dict, flag: str) -> None:
-    """Idempotently remove `flag` from a recipe column's flag list."""
-    flags = col.get("flags")
-    if flags and flag in flags:
-        col["flags"] = [f for f in flags if f != flag]
-
-
-def mark_review(col: dict) -> None:
-    _mark_flag(col, FLAG_REVIEW_REQUIRED)
-
-
-def mark_overall_labelled(col: dict) -> None:
-    _mark_flag(col, FLAG_OVERALL_LABELLED)
-
-
-def mark_dim_fallback(col: dict) -> None:
-    _mark_flag(col, FLAG_DIM_FALLBACK)
-
-
-def unmark_dim_fallback(col: dict) -> None:
-    _unmark_flag(col, FLAG_DIM_FALLBACK)
-
-
-# Key under which placement_confidence is stamped on flagged column dicts,
-# emitted into review.json entries, and (later) sorted on in the EditPanel.
-KEY_PLACEMENT_CONFIDENCE: str = "placement_confidence"
-
-# Weights for the five-term placement_confidence formula. Promoted out of
-# the function body so retuning is a single-line diff with a clear audit
-# trail. They sum to 1.0; YOLO dominates because detector confidence is
-# the strongest single discriminator between real columns and graphic
-# misreads on the test fixtures.
-_PC_WEIGHT_YOLO:   float = 0.35
-_PC_WEIGHT_SNAP:   float = 0.20
-_PC_WEIGHT_ANCHOR: float = 0.20
-_PC_WEIGHT_DIM:    float = 0.15
-_PC_WEIGHT_LABEL:  float = 0.10
-# YOLO confidence is missing for cross-page-mapper-promoted orphans (YOLO
-# never saw them); 0.5 is the neutral prior so they're not penalised below
-# nor credited above what the other four terms say.
-_PC_DEFAULT_YOLO:  float = 0.5
-
-
-def placement_confidence(
-    col: dict,
-    *,
-    nearest_mm: float | None,
-    bay_mm:     float = 8400.0,
-) -> float:
-    """0..1 score for "how much should the reviewer trust this column's
-    placement?". Computed only for flagged columns; the clean rest are
-    implicit 1.0. Blends five signals already on the recipe column:
-
-      • YOLO detector confidence (primary signal)
-      • silhouette snap to grid (review_required absent → 1, else 0)
-      • proximity to nearest slanted column-callout anchor,
-        linearly fading 1→0 across one bay
-      • has a real dimension (FLAG_DIM_FALLBACK absent → 1, else 0)
-      • has a type_mark label
-    """
-    flags = set(col.get("flags") or [])
-
-    yolo = col.get("confidence")
-    yolo_s = float(yolo) if isinstance(yolo, (int, float)) else _PC_DEFAULT_YOLO
-
-    snap_s  = 0.0 if FLAG_REVIEW_REQUIRED in flags else 1.0
-    dim_s   = 0.0 if FLAG_DIM_FALLBACK    in flags else 1.0
-    label_s = 1.0 if col.get("type_mark")          else 0.0
-
-    if nearest_mm is None:
-        anchor_s = 0.0
-    else:
-        anchor_s = max(0.0, 1.0 - float(nearest_mm) / max(bay_mm, 1.0))
-
-    score = (
-        _PC_WEIGHT_YOLO   * yolo_s
-        + _PC_WEIGHT_SNAP   * snap_s
-        + _PC_WEIGHT_ANCHOR * anchor_s
-        + _PC_WEIGHT_DIM    * dim_s
-        + _PC_WEIGHT_LABEL  * label_s
-    )
-    return round(max(0.0, min(1.0, score)), 3)
-
-# Step 2 of the on/off-grid column policy: pad the outermost-grid-line
-# pixel rectangle by this fraction before dropping YOLO detections that
-# fall outside it. Catches sheet borders, schedule rows, title-block
-# glyphs without losing columns that sit just past the printed grid.
-_MAT_PAD_PCT: float = 0.035
-
-# Standard SQUARE column section sizes (mm).
-# Used as snap targets when no PDF annotation is found for square sections —
-# structural engineers specify these standard sizes, so snapping eliminates
-# family proliferation caused by YOLO bbox jitter (e.g. 298 → 300 mm).
-STANDARD_SQUARE_COLUMN_SIZES = [200, 250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1200]
-
-# Standard CIRCULAR column diameters (mm).
-STANDARD_CIRCULAR_COLUMN_DIAMETERS = [300, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1200]
-
-
-def format_column_symbol(
-    shape: str,
-    width_mm: float,
-    depth_mm: float,
-    type_mark: str = "",
-) -> str:
-    """Build the Revit Type name for a column from its shape and dims.
-
-    Single source of truth for the column FamilySymbol naming used by both
-    v4's geometry_generator and v5's stamp pass — the format must match
-    the C# add-in's GetOrDuplicateSizedType (revit_server/RevitAddin/App.cs)
-    or the type lookup will miss and the add-in will keep duplicating.
-
-    Width and depth are written in *annotation order* (not normalised to
-    big-first) so the type name encodes the column's orientation: a
-    "565x800mm" type sits 565 along X / 800 along Y; "800x565mm" is the
-    rotated equivalent. The C# add-in's `GetOrDuplicateSizedType` honours
-    the same convention when it sets the Revit type's b/h parameters from
-    the recipe's `width`/`depth`.
-
-    `type_mark` (e.g. "C2", "H-C9") prefixes the size when set so two
-    columns with identical sections but different structural labels
-    produce *distinct* Revit types.
-    """
-    prefix = f"{type_mark} " if type_mark else ""
-    if shape == "circular":
-        return f"{prefix}Φ{int(width_mm)}"
-    return f"{prefix}{int(width_mm)}x{int(depth_mm)}mm"
-
-
-def rect_type_name(
-    width_mm: float,
-    depth_mm: float,
-    type_mark: str,
-    annot_x: float | None = None,
-    annot_y: float | None = None,
-) -> str:
-    """Rectangular type name with consultant annotation order preferred —
-    "C1 390x800mm" stays verbatim even when physical width-along-X is 800.
-    Falls back to physical width × depth when no annotation is captured."""
-    tx = float(annot_x) if annot_x is not None else float(width_mm)
-    ty = float(annot_y) if annot_y is not None else float(depth_mm)
-    return format_column_symbol("rectangular", tx, ty, type_mark)
-
-# Columns with aspect ratio within this fractional threshold are treated as square.
-# 20% absorbs YOLO bbox noise (e.g. 720×880 reported for a true 800×800).
-SQUARE_ASPECT_THRESHOLD = 0.20  # 20%
+# placement_confidence formula moved to columns/scoring.py. Re-exported
+# here so existing callers (orchestrator) keep working unchanged.
+from backend.services.columns.scoring import (  # noqa: E402,F401
+    KEY_PLACEMENT_CONFIDENCE,
+    placement_confidence,
+)
 
 
 def _nearest(v: float, candidates: List[float]) -> float:
@@ -262,92 +104,25 @@ def level_elevation(levels: List[Dict], name: str, default: float = 0.0) -> floa
     )
 
 
-def normalize_column_dimensions(
-    width_mm: float,
-    depth_mm: float,
-    column_shape: str = "rectangular",
-    annotated_dimensions: Optional[Tuple[float, float]] = None,
-) -> Tuple[float, float, str]:
-    """Normalize column dimensions with shape-specific validation.
-
-    Returns:
-        (width_mm, depth_mm, family_suffix)
-    """
-    # print(f"[NORM] w={width_mm:.0f} d={depth_mm:.0f} shape={column_shape} ann={annotated_dimensions}")
-
-    # ── Shape-specific validation of annotations ─────────────────────────────
-    if annotated_dimensions is not None:
-        ann_w, ann_d = annotated_dimensions
-
-        if column_shape == "circular":
-            diameter = max(ann_w, ann_d)
-            nearest = _nearest(diameter, STANDARD_CIRCULAR_COLUMN_DIAMETERS)
-            annotated_dimensions = (float(nearest), float(nearest))
-            if nearest != diameter:
-                logger.debug(f"[CIRCULAR] diameter={diameter} → snapped to {nearest}")
-
-        elif column_shape == "square":
-            if ann_w != ann_d:
-                avg = (ann_w + ann_d) / 2
-                nearest = _nearest(avg, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                logger.debug(f"[SQUARE] {ann_w}x{ann_d} mismatch → corrected to {nearest}x{nearest}")
-            else:
-                nearest = _nearest(ann_w, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-
-        elif column_shape == "rectangular":
-            diff = abs(ann_w - ann_d)
-            if diff == 0:
-                nearest = _nearest(ann_w, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                if nearest != ann_w:
-                    logger.debug(f"[RECT→SQUARE] {ann_w}x{ann_d} → {nearest}x{nearest}")
-            elif diff <= 100:
-                avg = (ann_w + ann_d) / 2
-                nearest = _nearest(avg, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                logger.debug(f"[RECT→SQUARE] {ann_w}x{ann_d} diff={diff}mm → {nearest}x{nearest}")
-            else:
-                w_rounded = round(ann_w / 50) * 50
-                d_rounded = round(ann_d / 50) * 50
-                annotated_dimensions = (float(w_rounded), float(d_rounded))
-                if w_rounded != ann_w or d_rounded != ann_d:
-                    logger.debug(f"[RECTANGULAR] {ann_w}x{ann_d} → {w_rounded}x{d_rounded}")
-
-    # Priority 1: validated annotated dimensions
-    if annotated_dimensions is not None:
-        ann_w, ann_d = annotated_dimensions
-        if ann_w > 0 and ann_d > 0:
-            if abs(ann_w - ann_d) < 10:
-                size = max(ann_w, ann_d)
-                return float(size), float(size), f"RECT{int(size)}x{int(size)}mm"
-            return float(ann_w), float(ann_d), f"RECT{int(min(ann_w, ann_d))}x{int(max(ann_w, ann_d))}mm"
-
-    # Priority 2: circular
-    if column_shape == "circular":
-        diameter = max(width_mm, depth_mm)
-        nearest = _nearest(diameter, STANDARD_CIRCULAR_COLUMN_DIAMETERS)
-        return float(nearest), float(nearest), f"CIRC{int(nearest)}"
-
-    # Priority 3: square by aspect ratio
-    if width_mm > 0 and depth_mm > 0:
-        aspect = min(width_mm, depth_mm) / max(width_mm, depth_mm)
-    else:
-        aspect = 1.0
-    if column_shape == "square" or (1.0 - aspect) <= SQUARE_ASPECT_THRESHOLD:
-        avg = (width_mm + depth_mm) / 2
-        nearest = _nearest(avg, STANDARD_SQUARE_COLUMN_SIZES)
-        return float(nearest), float(nearest), f"RECT{int(nearest)}x{int(nearest)}mm"
-
-    # Priority 4: rectangular — round to nearest 50 mm
-    w_rounded = round(width_mm / 50) * 50
-    d_rounded = round(depth_mm / 50) * 50
-    return (
-        float(w_rounded),
-        float(d_rounded),
-        f"RECT{int(min(w_rounded, d_rounded))}x{int(max(w_rounded, d_rounded))}mm",
-    )
+# Column geometry constants and pure helpers moved to columns/geometry.py.
+# Re-exported here so the class methods on `GeometryGenerator`
+# (`_snap_or_flag_off_grid`, `_build_pair_entries`, `_build_column_parameters`)
+# keep working unchanged for Phase 2a. Phase 2b will convert those class
+# methods to module-level functions in columns/geometry.py.
+from backend.services.columns.geometry import (  # noqa: E402,F401
+    RECT_COLUMN_FAMILY,
+    _OFF_GRID_PAD_MM,
+    _MAT_PAD_PCT,
+    STANDARD_SQUARE_COLUMN_SIZES,
+    STANDARD_CIRCULAR_COLUMN_DIAMETERS,
+    SQUARE_ASPECT_THRESHOLD,
+    format_column_symbol,
+    rect_type_name,
+    normalize_column_dimensions,
+)
+# `_PAIR_DEFAULT_GAP_MM` is still consumed via `self._PAIR_DEFAULT_GAP_MM`
+# inside `GeometryGenerator._build_pair_entries` (the class attribute on
+# line ~640). Phase 2b will collapse the two values.
 
 
 class GeometryGenerator:
