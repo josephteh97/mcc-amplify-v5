@@ -41,7 +41,7 @@ from backend.services.intelligence.admittance.signals.dashline import _is_dashed
 from backend.services.intelligence.grid_coords import interp_sorted, grid_lines_world_mm
 
 _MIN_BEAM_MM:           float = float(os.getenv("MIN_BEAM_MM",       "500"))
-_COL_MIN_MM:            float = float(os.getenv("COL_MIN_MM",        "200"))
+# _COL_MIN_MM moved to columns/sanitize.py with `clamp_column_min_size` (Phase 5).
 _AXIS_TOLERANCE_MM:     float = float(os.getenv("AXIS_TOLERANCE_MM", "50"))
 _PERP_SNAP_FRACTION:    float = float(os.getenv("PERP_SNAP_FRACTION", "0.5"))
 _ALONG_ANCHOR_FRACTION: float = float(os.getenv("ALONG_ANCHOR_FRACTION", "0.5"))
@@ -92,7 +92,7 @@ def sanitize_recipe(
     ctx = _build_context(recipe, grid_info, vector_data, image_data)
 
     recipe, a1, drop_reasons, rejected = _snap_and_filter_framing(recipe, ctx)
-    recipe, a2 = _clamp_column_min_size(recipe)
+    recipe, a2 = clamp_column_min_size(recipe)
 
     actions = a1 + a2
     if actions:
@@ -878,15 +878,6 @@ def _snap_and_filter_framing(
     return recipe, actions, drops, rejected
 
 
-def _clamp_column_min_size(recipe: dict) -> tuple[dict, list[str]]:
-    """Clamp column width/depth to _COL_MIN_MM (Revit rejects families below 200 mm)."""
-    actions: list[str] = []
-    for i, col in enumerate(recipe.get("columns", [])):
-        for field_name in ("width", "depth"):
-            v = float(col.get(field_name, 800.0))
-            if v < _COL_MIN_MM:
-                col[field_name] = _COL_MIN_MM
-                actions.append(
-                    f"column[{i}].{field_name} clamped {v:.0f} → {_COL_MIN_MM:.0f} mm"
-                )
-    return recipe, actions
+# `_clamp_column_min_size` moved to columns/sanitize.py (Phase 5);
+# imported from there at the top of this file.
+from backend.services.columns.sanitize import clamp_column_min_size  # noqa: E402,F401

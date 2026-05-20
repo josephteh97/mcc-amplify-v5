@@ -16,12 +16,10 @@ import trimesh
 from pathlib import Path
 from loguru import logger
 
-from backend.services.geometry_generator import FLAG_DIM_FALLBACK, FLAG_REVIEW_REQUIRED
+from backend.services.columns.mesh import add_column_meshes_to_scene
 
-# RGBA face colours.
-_COLUMN_OK_RGBA            = (150, 150, 150, 255)
-_COLUMN_REVIEW_RGBA        = (220,  60,  60, 255)   # paired with FLAG_REVIEW_REQUIRED
-_COLUMN_DIM_FALLBACK_RGBA  = (240, 200,  40, 255)   # paired with FLAG_DIM_FALLBACK
+# Column mesh + 3-state palette moved to columns/mesh.py (Phase 5).
+# RGBA face colours for non-column geometry.
 _GRID_LINE_RGBA          = (120, 140, 200, 200)   # muted blue
 _GRID_LINE_THICKNESS_MM  = 50.0
 # Construction joints on the floor plane — bright red so they stand out
@@ -55,25 +53,9 @@ class GltfExporter:
                 m.visual.face_colors = [200, 200, 200, 255]
                 scene.add_geometry(m, geom_name=f"wall_{idx}")
 
-        n_review = 0
-        n_dim_fallback = 0
-        for idx, col in enumerate(geometry_data.get("columns", [])):
-            m = self._column_mesh(col, level_elev)
-            if m is not None:
-                # Flagged columns render in distinct colours so the human
-                # inspector can spot-check them in the viewer. Review-required
-                # (off-grid / pair-split) wins over dim-fallback when both
-                # are present, since position correction is the bigger fix.
-                col_flags = col.get("flags") or []
-                if FLAG_REVIEW_REQUIRED in col_flags:
-                    n_review += 1
-                    m.visual.face_colors = _COLUMN_REVIEW_RGBA
-                elif FLAG_DIM_FALLBACK in col_flags:
-                    n_dim_fallback += 1
-                    m.visual.face_colors = _COLUMN_DIM_FALLBACK_RGBA
-                else:
-                    m.visual.face_colors = _COLUMN_OK_RGBA
-                scene.add_geometry(m, geom_name=f"column_{idx}")
+        n_review, n_dim_fallback = add_column_meshes_to_scene(
+            scene, geometry_data.get("columns", []), level_elev,
+        )
 
         for idx, door in enumerate(geometry_data.get("doors", [])):
             m = self._opening_mesh(door, depth=100.0)
@@ -196,34 +178,7 @@ class GltfExporter:
             logger.debug(f"Wall mesh skipped: {exc}")
             return None
 
-    def _column_mesh(self, col: dict, level_elev: dict):
-        try:
-            loc   = col["location"]
-            width = float(col.get("width",  300))
-            depth = float(col.get("depth",  300))
-
-            # Prefer base/top-level elevations (match Revit) over standalone
-            # `height` — latter is a room ceiling metric that undershoots the
-            # storey. Fall back to `height` only when levels aren't provided.
-            base_elev = level_elev.get(col.get("level", "Level 0"), 0.0)
-            top_elev  = level_elev.get(col.get("top_level", "Level 1"))
-            if top_elev is None:
-                top_elev = base_elev + float(col.get("height", 2800))
-            height = top_elev - base_elev
-            if height <= 0:
-                return None
-
-            if col.get("shape") == "circular":
-                mesh = trimesh.creation.cylinder(radius=width / 2, height=height)
-            else:
-                mesh = trimesh.creation.box(extents=[width, depth, height])
-            T = trimesh.transformations.translation_matrix(
-                [loc["x"], loc["y"], base_elev + height / 2])
-            mesh.apply_transform(T)
-            return mesh
-        except Exception as exc:
-            logger.debug(f"Column mesh skipped: {exc}")
-            return None
+    # `_column_mesh` moved to columns/mesh.py (Phase 5).
 
     def _opening_mesh(self, opening: dict, depth: float = 100.0):
         """Door or window — thin box placed at the given location."""
