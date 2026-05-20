@@ -417,11 +417,13 @@ mcc-amplify-v5/
 |   |   |   |-- pair_policy.py              <- full pair / on-grid / off-grid one-half classifier
 |   |   |   |-- cross_page_mapper.py        <- grid-coord match enlarged → canonical -00 columns
 |   |   |   |-- enlarged.py                 <- column-specific enlarged-page parsers (label, orientation, back-to-back pair)
-|   |   |   |-- geometry.py                 <- build_column_parameters + drop filters + standard sizes + rect_type_name
+|   |   |   |-- geometry.py                 <- build_column_parameters + drop filters + standard sizes + rect_type_name + compute_path_centroids_mm
 |   |   |   |-- flags.py                    <- FLAG_REVIEW_REQUIRED / FLAG_DIM_FALLBACK / FLAG_OVERALL_LABELLED + mark_* / unmark_* helpers
 |   |   |   |-- scoring.py                  <- placement_confidence formula (5-term weighted)
 |   |   |   |-- stamp_pass.py               <- apply_stamp_pass (v5 Stage 6.6 — pair policy + cross-page mapper + drop filter + annotation filter)
-|   |   |   |-- review.py                   <- collect_dim_fallback_review (review.json entries)
+|   |   |   |-- enricher.py                 <- enrich_columns (merges detection metadata into recipe column entries)
+|   |   |   |-- review.py                   <- collect_dim_fallback_review + write_review_file ({job_id}_review.json writer)
+|   |   |   |-- family_inventory.py         <- detect_decorative_param_types + verify_placed_geometry (Revit family inventory checks)
 |   |   |   |-- sanitize.py                 <- clamp_column_min_size (Revit 200 mm floor)
 |   |   |   └-- mesh.py                     <- glTF column mesh builder + 3-state RGBA palette
 |   |   |-- pdf_processing/                 <- VectorProcessor, StreamingProcessor
@@ -442,10 +444,8 @@ mcc-amplify-v5/
 |   |   |   |-- admittance/                 <- Per-element admit / fix / reject scorer (legend, dashline, grid align)
 |   |   |   |-- grid_coords.py              <- ⭐ v5: page-mm <-> overall-mm helpers
 |   |   |   |-- debug_overlay.py            <- PNG of beams rejected for join-conflict (data/debug/)
-|   |   |   |-- family_inventory_validator.py <- Verify recipe families exist in Revit project
 |   |   |   |-- slab_thickness_parser.py    <- Parse slab thickness annotations
-|   |   |   |-- recipe_sanitizer.py         <- Pre-export cleanup: snap/filter beams, clamp column min size
-|   |   |   └-- bim_translator_enricher.py  <- Append metadata to Revit recipe
+|   |   |   └-- recipe_sanitizer.py         <- Pre-export cleanup: snap/filter beams, clamp column min size (delegates the clamp to columns/sanitize.py)
 |   |   |-- exporters/
 |   |   |   |-- rvt_exporter.py             <- Sends to Windows, receives .RVT
 |   |   |   └-- gltf_exporter.py            <- Writes .glb (Z-up to Y-up rotation; renders construction joints)

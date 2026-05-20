@@ -26,13 +26,13 @@ from typing import Callable, Optional
 
 from loguru import logger
 
+from backend.services.columns.enricher import enrich_columns
 from backend.services.columns.scoring import (
     KEY_PLACEMENT_CONFIDENCE,
     placement_confidence,
 )
 from backend.services.columns.stamp_pass import apply_stamp_pass
 from backend.services.columns.review import collect_dim_fallback_review
-from backend.services.intelligence.bim_translator_enricher import enrich_recipe
 
 
 @dataclass
@@ -61,9 +61,9 @@ class ColumnPipeline:
     ) -> ColumnPostProcessingResult:
         """Run Stages 6.5 → 6.7 on the recipe's column slice."""
 
-        # ── Stage 6.5: BIM Translator Enrichment ──────────────────────
+        # ── Stage 6.5: column metadata enrichment ─────────────────────
         if column_dets:
-            recipe = enrich_recipe(recipe, column_dets)
+            recipe = enrich_columns(recipe, column_dets)
 
         # ── Stage 6.5b: dedupe identical-location columns ────────────
         # Done AFTER enrich_recipe so intelligence metadata is already

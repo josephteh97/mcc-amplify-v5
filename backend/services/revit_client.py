@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TypedDict
 from loguru import logger
 
-from backend.services.intelligence.family_inventory_validator import (
+from backend.services.columns.family_inventory import (
     detect_decorative_param_types,
 )
 

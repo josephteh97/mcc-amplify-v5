@@ -34,12 +34,8 @@ from typing import Callable, Optional
 from loguru import logger
 
 from backend.services.columns.annotator import annotate_columns
-from backend.services.columns.cross_page_mapper import (
-    REASON_DIM_FALLBACK,
-    REASON_LABEL_CONFLICT,
-    REASON_LABEL_MISSING,
-)
 from backend.services.columns.pipeline import ColumnPipeline
+from backend.services.columns.review import write_review_file
 from backend.services.yolo_runner import load_yolo
 from backend.services.enlarged_plan_extractor import extract_enlarged
 from backend.services.construction_joint_detector import detect_construction_joints
@@ -474,32 +470,15 @@ class PipelineOrchestrator:
                 (code, *self.geometry_gen.pt_to_world(x, y, grid_info, dpi))
                 for (code, x, y) in vector_data.get("zone_labels", [])
             ]
-            # On/off-grid column policy step 3: precompute every PDF vector
-            # path's centroid in absolute Revit-Y-up mm. geometry_generator
-            # flags YOLO column bboxes that contain none of these (model
-            # hallucinations). Grid lines are rendered into the glTF, so
-            # human reviewers can locate flagged columns visually without
-            # needing this internal frame to be grid-relative.
-            from backend.services.intelligence.recipe_sanitizer import _make_pt_to_mm
-            pt_to_mm = _make_pt_to_mm(grid_info, vector_data, image_data)
-            path_centroids_mm: List[Tuple[float, float]] = []
-            for path in vector_data.get("paths", []):
-                rect = path.get("rect")
-                if rect is None:
-                    continue
-                try:
-                    rx0 = float(rect.x0 if hasattr(rect, "x0") else rect[0])
-                    ry0 = float(rect.y0 if hasattr(rect, "y0") else rect[1])
-                    rx1 = float(rect.x1 if hasattr(rect, "x1") else rect[2])
-                    ry1 = float(rect.y1 if hasattr(rect, "y1") else rect[3])
-                except (TypeError, ValueError, AttributeError, IndexError):
-                    continue
-                if rx1 <= rx0 or ry1 <= ry0:
-                    continue
-                ax_mm, ay_mm = pt_to_mm(rx0, ry0)
-                bx_mm, by_mm = pt_to_mm(rx1, ry1)
-                path_centroids_mm.append(((ax_mm + bx_mm) / 2,
-                                          (ay_mm + by_mm) / 2))
+            # Column-specific no-vector drop filter input — feeds
+            # `columns.geometry.build_column_parameters` so YOLO column
+            # bboxes with no underlying PDF vector geometry can be
+            # culled as hallucinations. Helper lives in `columns/` so
+            # the orchestrator stays element-agnostic.
+            from backend.services.columns.geometry import compute_path_centroids_mm
+            path_centroids_mm = compute_path_centroids_mm(
+                vector_data, grid_info, image_data,
+            )
 
             recipe = await self.geometry_gen.build(
                 enriched_data, grid_info,
@@ -522,27 +501,7 @@ class PipelineOrchestrator:
             recipe = column_result.recipe
             review_entries = column_result.review_entries
 
-            if review_entries:
-                from backend.services.storey_filename import parse_filename
-                parsed_overall = parse_filename(pdf_filename) if pdf_filename else None
-                storey_stem = parsed_overall.stem if parsed_overall else job_id
-                review_path = Path(f"data/models/rvt/{job_id}_review.json")
-                review_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(review_path, "w") as f:
-                    json.dump({
-                        "storey":          storey_stem,
-                        "canonical_count":  len(recipe.get("columns", [])),
-                        "labelled_count":   sum(1 for c in recipe.get("columns", [])
-                                                if c.get("type_mark")),
-                        "missing_count":    sum(1 for r in review_entries
-                                                if r["reason"] == REASON_LABEL_MISSING),
-                        "conflict_count":   sum(1 for r in review_entries
-                                                if r["reason"] == REASON_LABEL_CONFLICT),
-                        "dim_fallback_count": sum(1 for r in review_entries
-                                                  if r["reason"] == REASON_DIM_FALLBACK),
-                        "entries":          review_entries,
-                    }, f, indent=2, default=str)
-                logger.info(f"v5 review written → {review_path}")
+            write_review_file(job_id, pdf_filename, recipe, review_entries)
 
             # ── Pre-clash validation ───────────────────────────────────────────
             validation_warnings = self._validate_recipe(recipe)

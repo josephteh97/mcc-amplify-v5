@@ -1,9 +1,9 @@
-"""
-BIM Translator Enricher — post-geometry, pre-RVT export.
+"""Column metadata enricher — Stage 6.5 of `ColumnPipeline`.
 
-Takes the Revit recipe dict (built by GeometryGenerator) and the enriched
-detection list (from Validation Agent), and merges type + validation metadata
-into the recipe's column entries by matching on element index.
+Takes the Revit recipe dict (built by `GeometryGenerator`) and the
+enriched detection list (from `validation_agent`), and merges type +
+validation metadata into the recipe's column entries by matching on the
+per-detection id.
 
 Appended fields per column in the Revit recipe:
   resolved_type:       str    ("circular" | "rectangular" | "L-shape" | "unknown")
@@ -16,6 +16,9 @@ Appended fields per column in the Revit recipe:
 
 Never modifies: x, y, z, level, family, type_name, or any geometry field.
 The Revit C# Add-in ignores unknown fields in the JSON — safe to add freely.
+
+The function is called once per job from `ColumnPipeline.run_post_processing`.
+Beam/slab equivalents will live in `beams/enricher.py`, `slabs/enricher.py`.
 """
 from __future__ import annotations
 
@@ -27,23 +30,20 @@ _METADATA_KEYS = (
 )
 
 
-def enrich_recipe(recipe: dict, detections: list[dict]) -> dict:
-    """
-    Merge detection metadata into the Revit recipe's column entries.
+def enrich_columns(recipe: dict, detections: list[dict]) -> dict:
+    """Merge column-detection metadata into the recipe's column entries.
 
-    recipe:     the dict returned by GeometryGenerator (keys: walls, columns, etc.)
-    detections: the enriched list[dict] from ValidationAgent.enforce_rules()
-
-    Matches by `id` rather than position — geometry_generator drops off-mat /
-    no-vector / off-grid-no-annotation columns from the recipe while the
-    detection list still carries them, so positional zip would misalign.
+    Matches by `id` rather than position — `build_column_parameters`
+    drops off-mat / no-vector / off-grid-no-annotation columns from the
+    recipe while the detection list still carries them, so positional
+    zip would misalign.
 
     Returns the mutated recipe dict (same object, safe to chain).
     """
     columns_in_recipe: list[dict] = recipe.get("columns", [])
 
     if not columns_in_recipe:
-        logger.debug("BIMTranslatorEnricher: no columns in recipe to enrich")
+        logger.debug("ColumnEnricher: no columns in recipe to enrich")
         return recipe
 
     dets_by_id = {d.get("id"): d for d in detections if d.get("id")}
@@ -59,12 +59,12 @@ def enrich_recipe(recipe: dict, detections: list[dict]) -> dict:
 
     if unmatched:
         logger.warning(
-            "BIMTranslatorEnricher: {}/{} column(s) had no matching detection id "
+            "ColumnEnricher: {}/{} column(s) had no matching detection id "
             "— metadata left empty",
             unmatched, len(columns_in_recipe),
         )
     logger.info(
-        "BIMTranslatorEnricher: enriched {} column entries in Revit recipe",
+        "ColumnEnricher: enriched {} column entries in Revit recipe",
         matched,
     )
     return recipe

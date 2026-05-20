@@ -404,6 +404,43 @@ def _off_mat_column_ids(
     return dropped
 
 
+def compute_path_centroids_mm(
+    vector_data: Dict,
+    grid_info:   Dict,
+    image_data:  Dict,
+) -> List[Tuple[float, float]]:
+    """Precompute every PDF vector path's centroid in Revit-Y-up mm.
+
+    Feeds `_no_vector_column_ids`: a YOLO column bbox that contains
+    none of these centroids is a model hallucination (CAD-exported
+    columns always have some vector geometry vouching for them).
+
+    The conversion uses `intelligence.recipe_sanitizer._make_pt_to_mm`
+    — the same affine the sanitizer uses for beam-endpoint snapping —
+    so column drops and beam snaps share one source of truth.
+    """
+    from backend.services.intelligence.recipe_sanitizer import _make_pt_to_mm
+    pt_to_mm = _make_pt_to_mm(grid_info, vector_data, image_data)
+    centroids: List[Tuple[float, float]] = []
+    for path in vector_data.get("paths", []):
+        rect = path.get("rect")
+        if rect is None:
+            continue
+        try:
+            rx0 = float(rect.x0 if hasattr(rect, "x0") else rect[0])
+            ry0 = float(rect.y0 if hasattr(rect, "y0") else rect[1])
+            rx1 = float(rect.x1 if hasattr(rect, "x1") else rect[2])
+            ry1 = float(rect.y1 if hasattr(rect, "y1") else rect[3])
+        except (TypeError, ValueError, AttributeError, IndexError):
+            continue
+        if rx1 <= rx0 or ry1 <= ry0:
+            continue
+        ax_mm, ay_mm = pt_to_mm(rx0, ry0)
+        bx_mm, by_mm = pt_to_mm(rx1, ry1)
+        centroids.append(((ax_mm + bx_mm) / 2, (ay_mm + by_mm) / 2))
+    return centroids
+
+
 def _no_vector_column_ids(
     columns_2d: List[Dict],
     grid_info: Dict,
