@@ -14,10 +14,11 @@ v4 processed a single PDF. v5 ingests a same-storey batch of drawings: the small
 |---------------|---------|--------|
 | **Storey batch validator** | Requires `<stem>-00.pdf` and accepts any number of same-stem `<stem>-NN.pdf` enlarged pages; rejects mixed stems and duplicate suffixes. | `services/storey_filename.py` |
 | **Enlarged-plan extractor** | Per `-NN` page: vector text + YOLO → labelled columns with annotation-verbatim dims, shape, type mark. Rejects pages whose grid affine residual > 1 px. | `services/enlarged_plan_extractor.py` |
-| **Cross-page mapper** | Bay-precise grid-coord match between canonical -00 columns and enlarged-page columns. Stamps `(label, shape, dim_x, dim_y, diameter)` onto the recipe; promotes orphan annotations to new columns when YOLO missed them on -00. | `services/cross_page_mapper.py` |
-| **Construction-joint detector** | Local-PCA dashline walker traces joint polylines across L/Z/U corners, stitches across page seams, dedups overlapping joints. Joints are rendered as red lines in the glTF. | `services/construction_joint_detector.py` |
-| **Column-pair policy** | Classifies columns that straddle construction joints into full back-to-back pairs (20 mm gap) vs on-grid / off-grid one-halves. Preserves consultant-verbatim type names (e.g. `"C1 390x800mm"` stays verbatim even when physical width-along-X is 800). | `services/column_pair_policy.py` |
-| **Review queue** | Writes `{job_id}_review.json` with `label_missing`, `label_conflict`, and pair-policy entries for the operator to confirm in the Edit Panel. | orchestrator `_v5_stamp_columns` |
+| **Cross-page mapper** | Bay-precise grid-coord match between canonical -00 columns and enlarged-page columns. Stamps `(label, shape, dim_x, dim_y, diameter)` onto the recipe; promotes orphan annotations to new columns when YOLO missed them on -00. | `services/columns/cross_page_mapper.py` |
+| **Construction-joint detector** | Local-PCA dashline walker traces joint polylines across L/Z/U corners, stitches across page seams, dedups overlapping joints. Joints are rendered as red lines in the glTF. Lives at top-level (cross-cutting, not column-specific). | `services/construction_joint_detector.py` |
+| **Column-pair policy** | Classifies columns that straddle construction joints into full back-to-back pairs (20 mm gap) vs on-grid / off-grid one-halves. Preserves consultant-verbatim type names (e.g. `"C1 390x800mm"` stays verbatim even when physical width-along-X is 800). | `services/columns/pair_policy.py` |
+| **Column pipeline** | One public entrypoint (`ColumnPipeline.run_post_processing`) drives the entire column post-build chain: BIM enrichment → location dedup → v5 stamp pass → placement-confidence fallback → dim-fallback review collection. Mirror packages will land as `services/beams/`, `/slabs/`, `/lifts/`, `/stairs/`. | `services/columns/pipeline.py` |
+| **Review queue** | Writes `{job_id}_review.json` with `label_missing`, `label_conflict`, and pair-policy entries for the operator to confirm in the Edit Panel. | `services/columns/stamp_pass.py` + `services/columns/review.py` |
 
 Downstream, the v4 pipeline (security → vector/raster → detection → fusion → intelligence → semantic AI → geometry → sanitizer → RVT/glTF export) is unchanged.
 
@@ -161,7 +162,7 @@ flowchart TB
             grid align · proximity) → admit / fix / reject"]
         end
 
-        subgraph SEMBOX["Stage 5 — Semantic AI  (Ollama)  ·  column_annotator 5-pass"]
+        subgraph SEMBOX["Stage 5 — Semantic AI  (Ollama)  ·  columns.annotator 5-pass"]
             SEM["Column annotation · SemanticAnalyzer
             aisingapore/Gemma-SEA-LION-v4-4B-VL
             5 passes: schedule → proximity → vision LLM
@@ -171,17 +172,18 @@ flowchart TB
         end
 
         GEO["Stage 6 — Geometry Generation
-        _px_to_world · _snap_to_nearest_grid
+        _px_to_world → columns.geometry.build_column_parameters
         Beam Z = Level 0 (beam top and slab top both flush with Level 0)
         Admittance-rejected elements skipped; material tag → family name"]
 
-        subgraph BTEBOX["Stage 6.5 — BIM Enrichment + Dedup"]
-            BTE["BIMTranslatorEnricher
-            Merge intelligence metadata into recipe
-            Deduplicate columns at same grid point (0.1 mm)"]
+        subgraph BTEBOX["Stage 6.5 — ColumnPipeline.run_post_processing"]
+            BTE["columns/pipeline.py orchestrates the column chain:
+            enrich_recipe → dedup-by-location → apply_stamp_pass →
+            placement_confidence fallback → collect_dim_fallback_review
+            (one call from the orchestrator; beam/slab mirrors will follow)"]
         end
 
-        subgraph V5BOX["⭐ Stage 6.6 — v5 Column-Stamp Pass  (column block, post-recipe)"]
+        subgraph V5BOX["⭐ Stage 6.6 — v5 Column-Stamp Pass  (inside ColumnPipeline; runs when -NN pages present)"]
             direction TB
             SNAP["snapshot self-sufficiency
             mark_overall_labelled() on every column
@@ -279,10 +281,9 @@ flowchart TB
 | **3b** | **Enlarged pages + construction joints** ⭐ | `extract_enlarged` × N + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Skipped entirely when the batch has no `-NN` pages** — enlarged extraction is a dimension fallback, not a gate. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
 | 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
-| 5 | Semantic AI + column annotation | `SemanticAnalyzer` (Ollama) + `column_annotator` (5 passes) | `aisingapore/Gemma-SEA-LION-v4-4B-VL`. Column annotation runs 5 passes — schedule scan, proximity match, vision-LLM crop (`VISION_ANNOTATION_MAX_CALLS` cap, default 10), single-scheme fallback, then a safe 800 mm structural default. Any column reaching Pass 5 gets `FLAG_DIM_FALLBACK` so the operator can spot the guess in the glTF preview / review queue (the flag is cleared in Stage 6.6 if the enlarged-page stamp supplies a real dim) |
-| 6 | Geometry generation | `GeometryGenerator` | `_px_to_world` → `_snap_to_nearest_grid` → Revit recipe; beam insertion Z = `Level0` so the beam top sits on the Level 0 line, flush with the slab top. Skips admittance-rejected elements; reads `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
-| 6.5 | BIM enrichment + dedup | `BIMTranslatorEnricher` | Merges intelligence metadata; deduplicates elements at same grid intersection (rounds to 0.1 mm) |
-| **6.6** | **v5 Column-Stamp Pass** ⭐ | `mark_overall_labelled` + `detect_column_pair_layouts` + `map_enlarged_to_canonical` + `unmark_dim_fallback` | First snapshots self-sufficiency: every recipe column already labelled by the -00 annotator gets `FLAG_OVERALL_LABELLED` *before* the mapper mutates `type_mark`. Then consumes Stage 3b enlarged columns + joints. Column pair policy classifies joint-straddling columns into full pair (±10mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; when a real dim lands the stamp calls `unmark_dim_fallback()` so the Pass-5 safe-default flag drops (glTF stops colouring the column yellow). Orphan annotations are promoted to new columns. Post-stamp drop filter (`_column_survives_drop_filter`) keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, (c) carries `FLAG_DIM_FALLBACK` (surfaced for review, not dropped), or (d) is off-grid with any `type_mark`; everything else is treated as a YOLO false positive. Writes `{job_id}_review.json` (`label_missing` / `label_conflict` / `dim_fallback`) for the operator and surfaces construction joints on the recipe |
+| 5 | Semantic AI + column annotation | `SemanticAnalyzer` (Ollama) + `columns.annotator` (5 passes) | `aisingapore/Gemma-SEA-LION-v4-4B-VL`. Column annotation runs 5 passes — schedule scan, proximity match, vision-LLM crop (`VISION_ANNOTATION_MAX_CALLS` cap, default 10), single-scheme fallback, then a safe 800 mm structural default. Any column reaching Pass 5 gets `FLAG_DIM_FALLBACK` so the operator can spot the guess in the glTF preview / review queue (the flag is cleared in Stage 6.6 if the enlarged-page stamp supplies a real dim) |
+| 6 | Geometry generation | `GeometryGenerator` + `columns.geometry.build_column_parameters` | `_px_to_world` → snap to grid → Revit recipe. The column slice is built by `columns.geometry.build_column_parameters` (off-mat / no-vector drop filters, pair-split pass, silhouette-aware snap, dimension priority, grid-offset payload); `GeometryGenerator._build_column_parameters` is a 5-line delegate threading instance state through. Beams skip admittance-rejected elements; read `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
+| **6.5** | **`ColumnPipeline.run_post_processing`** ⭐ | `columns/pipeline.py` (calls `enrich_recipe` + dedup + `apply_stamp_pass` + `collect_dim_fallback_review`) | Single public entrypoint owning the entire column post-build chain. **6.5** merges intelligence metadata; **6.5b** dedupes columns at the same grid intersection (rounds to 0.1 mm). **6.6 — v5 Column-Stamp Pass**: snapshots self-sufficiency by stamping `FLAG_OVERALL_LABELLED` on every -00-annotator-labelled column *before* the mapper mutates `type_mark`, then consumes Stage 3b enlarged columns + joints. Column pair policy (`columns/pair_policy.py`) classifies joint-straddling columns into full pair (±10 mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper (`columns/cross_page_mapper.py`) does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; when a real dim lands the stamp calls `unmark_dim_fallback()` so the Pass-5 safe-default flag drops (glTF stops colouring the column yellow). Orphan annotations are promoted to new columns. Post-stamp drop filter keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, (c) carries `FLAG_DIM_FALLBACK` (surfaced for review, not dropped), or (d) is off-grid with any `type_mark`. **6.6b**: when no enlarged pages were uploaded, the stamp pass is skipped — `placement_confidence` is computed on flagged columns from the four remaining terms (YOLO conf + snap + dim + label). **6.7**: `collect_dim_fallback_review` rounds up any column still carrying `FLAG_DIM_FALLBACK` for the review queue. Writes `{job_id}_review.json` (`label_missing` / `label_conflict` / `dim_fallback`) and surfaces construction joints on the recipe. **The whole block is one method call from the orchestrator.** |
 | 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
 | 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
 | 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
@@ -406,21 +407,31 @@ mcc-amplify-v5/
 |   |   |-- server.py                  <- MCP server for Revit agent
 |   |   └-- tools.py                   <- MCP tool definitions
 |   |-- services/
-|   |   |-- core/orchestrator.py            <- Main pipeline orchestrator (all stages, incl. v5 stamp pass)
+|   |   |-- core/orchestrator.py            <- Main pipeline orchestrator (all stages; calls ColumnPipeline once for column post-processing)
 |   |   |-- storey_filename.py              <- ⭐ v5 batch validator (-00 required, any number of -NN)
-|   |   |-- enlarged_plan_extractor.py      <- ⭐ v5: per -NN page labelled-column extraction
-|   |   |-- cross_page_mapper.py            <- ⭐ v5: grid-coord match enlarged → canonical
-|   |   |-- column_pair_policy.py           <- ⭐ v5: full pair / on-grid / off-grid half classifier
-|   |   |-- construction_joint_detector.py  <- ⭐ v5: dashline walker + cross-page stitching
+|   |   |-- enlarged_plan_extractor.py      <- ⭐ v5: per -NN page extraction FRAMEWORK (PDF render, YOLO, grid affine). Element-specific parsers live in <element>/enlarged.py
+|   |   |-- construction_joint_detector.py  <- ⭐ v5: dashline walker + cross-page stitching (top-level peer of grid_detector, cross-cutting)
+|   |   |-- columns/                        <- ⭐ v5: ALL column post-processing lives here. Public API: ColumnPipeline.run_post_processing
+|   |   |   |-- pipeline.py                 <- ColumnPipeline — orchestrates Stages 6.5 → 6.7 (enrich, dedup, v5 stamp pass, dim-fallback review)
+|   |   |   |-- annotator.py                <- 5-pass column annotation parser (schedule, proximity, vision LLM, single-scheme, 800 mm default)
+|   |   |   |-- pair_policy.py              <- full pair / on-grid / off-grid one-half classifier
+|   |   |   |-- cross_page_mapper.py        <- grid-coord match enlarged → canonical -00 columns
+|   |   |   |-- enlarged.py                 <- column-specific enlarged-page parsers (label, orientation, back-to-back pair)
+|   |   |   |-- geometry.py                 <- build_column_parameters + drop filters + standard sizes + rect_type_name
+|   |   |   |-- flags.py                    <- FLAG_REVIEW_REQUIRED / FLAG_DIM_FALLBACK / FLAG_OVERALL_LABELLED + mark_* / unmark_* helpers
+|   |   |   |-- scoring.py                  <- placement_confidence formula (5-term weighted)
+|   |   |   |-- stamp_pass.py               <- apply_stamp_pass (v5 Stage 6.6 — pair policy + cross-page mapper + drop filter + annotation filter)
+|   |   |   |-- review.py                   <- collect_dim_fallback_review (review.json entries)
+|   |   |   |-- sanitize.py                 <- clamp_column_min_size (Revit 200 mm floor)
+|   |   |   └-- mesh.py                     <- glTF column mesh builder + 3-state RGBA palette
 |   |   |-- pdf_processing/                 <- VectorProcessor, StreamingProcessor
 |   |   |-- security/                       <- SecurePDFRenderer, ResourceMonitor
 |   |   |-- fusion/pipeline.py              <- HybridFusionPipeline (vector snapping)
-|   |   |-- grid_detector.py                <- Structural grid detection, pixel->mm conversion
+|   |   |-- grid_detector.py                <- Structural grid detection, pixel->mm conversion (cross-cutting, top-level)
 |   |   |-- detection_agents/               <- GridDetectionAgent + YoloDetectionAgent wrappers
 |   |   |-- yolo_runner.py                  <- Tiling inference: CLAHE + 1280 px tiles / 200 px overlap + NMS
-|   |   |-- column_annotator.py             <- 5-pass column annotation parser (schedule, proximity, vision LLM, single-scheme, 800 mm default)
 |   |   |-- semantic_analyzer.py            <- Semantic AI (Ollama aisingapore/Gemma-SEA-LION-v4-4B-VL)
-|   |   |-- geometry_generator.py           <- 2D -> Revit 3D parameter builder; rect_type_name preserves annotation order
+|   |   |-- geometry_generator.py           <- 2D -> Revit 3D parameter builder; delegates _build_column_parameters to columns.geometry
 |   |   |-- revit_client.py                 <- HTTP client -> Windows Revit Add-in
 |   |   |-- revit_warning_handler.py        <- Deterministic pattern handler for Revit warnings
 |   |   |-- job_store.py                    <- SQLite-backed persistent job status (LRU eviction)
