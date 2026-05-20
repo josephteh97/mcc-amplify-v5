@@ -19,7 +19,7 @@ import time
 import threading
 from typing import Dict, List, Optional
 from pathlib import Path
-from backend.services.geometry_generator import (
+from backend.services.columns.geometry import (
     STANDARD_SQUARE_COLUMN_SIZES,
     STANDARD_CIRCULAR_COLUMN_DIAMETERS,
 )

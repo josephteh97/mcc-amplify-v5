@@ -20,9 +20,9 @@ from loguru import logger
 from pydantic import BaseModel
 
 from api.websocket import manager as ws_manager
-from services.column_pair_policy import HalfSnap
+from services.columns.pair_policy import HalfSnap
+from services.columns.flags import FLAG_REVIEW_REQUIRED
 from services.core.orchestrator import PipelineOrchestrator
-from services.geometry_generator import FLAG_REVIEW_REQUIRED
 from services.corrections_logger import CorrectionsLogger
 from services.job_store import JobStore
 from services.revit_client import RevitClient

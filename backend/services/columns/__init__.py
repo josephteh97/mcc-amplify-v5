@@ -12,3 +12,23 @@ The same module-layout (`annotator.py`, `pair_policy.py`,
 `pipeline.py`) will be replicated under `backend/services/beams/`,
 `/slabs/`, `/lifts/`, `/stairs/` as those element pipelines come online.
 """
+
+from backend.services.columns.flags import (
+    FLAG_DIM_FALLBACK,
+    FLAG_OVERALL_LABELLED,
+    FLAG_REVIEW_REQUIRED,
+)
+from backend.services.columns.pipeline import (
+    ColumnPipeline,
+    ColumnPostProcessingResult,
+)
+from backend.services.columns.scoring import KEY_PLACEMENT_CONFIDENCE
+
+__all__ = [
+    "ColumnPipeline",
+    "ColumnPostProcessingResult",
+    "FLAG_DIM_FALLBACK",
+    "FLAG_OVERALL_LABELLED",
+    "FLAG_REVIEW_REQUIRED",
+    "KEY_PLACEMENT_CONFIDENCE",
+]

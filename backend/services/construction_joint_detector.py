@@ -52,7 +52,7 @@ except ImportError:
 # which the standard tesseract-ocr package installs.
 _OCR_CONFIG: str = "--psm 12 -l eng"
 
-from backend.services.cross_page_mapper import compute_page_offset
+from backend.services.columns.cross_page_mapper import compute_page_offset
 from backend.services.enlarged_plan_extractor import EnlargedExtractionResult
 from backend.services.grid_detector import GridDetector
 from backend.services.intelligence.grid_coords import (

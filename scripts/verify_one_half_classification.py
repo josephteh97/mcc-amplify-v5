@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from backend.services.column_pair_policy import (
+from backend.services.columns.pair_policy import (
     D_CS_THRESHOLD_MM,
     GridAxes,
     GridAxis,

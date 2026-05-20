@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from loguru import logger
 
-from backend.services.column_annotator import _BEAM_MARK_PREFIX
+from backend.services.columns.annotator import _BEAM_MARK_PREFIX
 from backend.services.grid_detector import GridDetector
 from backend.services.intelligence.validation_agent import remove_outside_grid
 from backend.services.pdf_processing.processors import (

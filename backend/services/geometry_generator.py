@@ -20,42 +20,16 @@ are always created.  Grid lines are placed at Level 0.
 import os
 
 import numpy as np
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 from loguru import logger
 
 from backend.services.grid_detector import GridDetector
 from backend.services.intelligence.admittance import REJECT
-from backend.services.intelligence.grid_coords import grid_lines_world_mm
 from backend.services.intelligence.slab_thickness_parser import resolve_code_thickness
 
 
 # Default floor-to-floor height when no storey height annotation is present.
 DEFAULT_STOREY_HEIGHT_MM = 5000              # actual case: refer to arch drawing
-
-# Column flag taxonomy + mark/unmark helpers moved to columns/flags.py during
-# the column-consolidation refactor (see ~/.claude/plans/rosy-shimmying-lecun.md).
-# Re-exported here so existing callers (exporters/gltf_exporter, orchestrator,
-# semantic_analyzer, ...) keep working unchanged. Remove these re-exports in
-# Phase 6 after all callers point at the new home.
-from backend.services.columns.flags import (  # noqa: E402,F401
-    FLAG_REVIEW_REQUIRED,
-    FLAG_OVERALL_LABELLED,
-    FLAG_DIM_FALLBACK,
-    _mark_flag,
-    _unmark_flag,
-    mark_review,
-    mark_overall_labelled,
-    mark_dim_fallback,
-    unmark_dim_fallback,
-)
-
-
-# placement_confidence formula moved to columns/scoring.py. Re-exported
-# here so existing callers (orchestrator) keep working unchanged.
-from backend.services.columns.scoring import (  # noqa: E402,F401
-    KEY_PLACEMENT_CONFIDENCE,
-    placement_confidence,
-)
 
 
 def _nearest(v: float, candidates: List[float]) -> float:
@@ -102,27 +76,6 @@ def level_elevation(levels: List[Dict], name: str, default: float = 0.0) -> floa
         (float(l["elevation"]) for l in levels if l.get("name") == name),
         float(default),
     )
-
-
-# Column geometry constants and pure helpers moved to columns/geometry.py.
-# Re-exported here so the class methods on `GeometryGenerator`
-# (`_snap_or_flag_off_grid`, `_build_pair_entries`, `_build_column_parameters`)
-# keep working unchanged for Phase 2a. Phase 2b will convert those class
-# methods to module-level functions in columns/geometry.py.
-from backend.services.columns.geometry import (  # noqa: E402,F401
-    RECT_COLUMN_FAMILY,
-    _OFF_GRID_PAD_MM,
-    _MAT_PAD_PCT,
-    STANDARD_SQUARE_COLUMN_SIZES,
-    STANDARD_CIRCULAR_COLUMN_DIAMETERS,
-    SQUARE_ASPECT_THRESHOLD,
-    format_column_symbol,
-    rect_type_name,
-    normalize_column_dimensions,
-)
-# `_PAIR_DEFAULT_GAP_MM` is still consumed via `self._PAIR_DEFAULT_GAP_MM`
-# inside `GeometryGenerator._build_pair_entries` (the class attribute on
-# line ~640). Phase 2b will collapse the two values.
 
 
 class GeometryGenerator:
@@ -385,145 +338,6 @@ class GeometryGenerator:
         s = image_dpi / 72.0
         return self._px_to_world(x_pt * s, y_pt * s, grid_info)
 
-    def _snap_to_nearest_grid(
-        self, x_mm: float, y_mm: float, grid_info: Dict
-    ) -> Tuple[float, float]:
-        """
-        Snap world coordinates to the nearest structural grid intersection.
-
-        YOLO detects column symbols by their visual bbox, which often includes
-        nearby label text.  For a /Rotate 90 PDF this creates a systematic
-        sub-bay offset between the detected centre and the true grid intersection.
-        Snapping to the nearest intersection is safe for structural floor plans
-        where every column sits at a grid crossing.
-
-        A half-bay tolerance gate prevents accidentally snapping genuinely
-        off-grid elements (e.g. transfer columns in complex structures).
-        """
-        x_grid, y_grid, _, _ = grid_lines_world_mm(grid_info)
-        if not x_grid or not y_grid:
-            return x_mm, y_mm
-
-        x_sp = grid_info.get("x_spacings_mm", []) or []
-        y_sp = grid_info.get("y_spacings_mm", []) or []
-        all_sp = x_sp + y_sp
-        min_bay = min(all_sp) if all_sp else DEFAULT_STOREY_HEIGHT_MM
-        tol = min_bay / 2.0
-
-        snapped_x = _nearest(x_mm, x_grid)
-        snapped_y = _nearest(y_mm, y_grid)
-
-        new_x = snapped_x if abs(snapped_x - x_mm) <= tol else x_mm
-        new_y = snapped_y if abs(snapped_y - y_mm) <= tol else y_mm
-
-        if new_x != x_mm or new_y != y_mm:
-            logger.debug(
-                f"Column grid snap: ({x_mm:.0f}, {y_mm:.0f}) → ({new_x:.0f}, {new_y:.0f}) mm"
-            )
-
-        return new_x, new_y
-
-    def _off_mat_column_ids(
-        self, columns_2d: List[Dict], grid_info: Dict,
-    ) -> Set[Optional[str]]:
-        """Ids of YOLO bboxes outside the outermost-grid-line pixel
-        rectangle (padded by `_MAT_PAD_PCT`). Caller drops these — sheet
-        borders, schedule rows, and title-block glyphs are not columns."""
-        x_lines_px = grid_info.get("x_lines_px") or []
-        y_lines_px = grid_info.get("y_lines_px") or []
-        if not x_lines_px or not y_lines_px:
-            return set()
-        x0, x1 = min(x_lines_px), max(x_lines_px)
-        y0, y1 = min(y_lines_px), max(y_lines_px)
-        px = (x1 - x0) * _MAT_PAD_PCT
-        py = (y1 - y0) * _MAT_PAD_PCT
-        mat_x0, mat_x1 = x0 - px, x1 + px
-        mat_y0, mat_y1 = y0 - py, y1 + py
-
-        dropped = set()
-        for col in columns_2d:
-            bbox = col.get("bbox")
-            if not bbox or len(bbox) < 4:
-                continue
-            bx0, by0, bx1, by1 = bbox[0], bbox[1], bbox[2], bbox[3]
-            if not (mat_x0 <= bx0 and bx1 <= mat_x1
-                    and mat_y0 <= by0 and by1 <= mat_y1):
-                dropped.add(col.get("id"))
-        if dropped:
-            logger.info(
-                f"Column drop (off-mat, +{_MAT_PAD_PCT*100:.1f}% pad): "
-                f"{len(dropped)} dropped"
-            )
-        return dropped
-
-    def _no_vector_column_ids(
-        self,
-        columns_2d: List[Dict],
-        grid_info: Dict,
-        path_centroids_mm: List[Tuple[float, float]],
-    ) -> Set[Optional[str]]:
-        """Ids of YOLO bboxes that contain no PDF vector path centroid.
-        Caller drops these — CAD-exported columns always have some vector
-        geometry; a bbox enclosing zero paths is a YOLO hallucination."""
-        dropped = set()
-        for col in columns_2d:
-            bbox = col.get("bbox")
-            if not bbox or len(bbox) < 4:
-                continue
-            ax, ay = self._px_to_world(bbox[0], bbox[1], grid_info)
-            bx, by = self._px_to_world(bbox[2], bbox[3], grid_info)
-            yx0, yx1 = min(ax, bx), max(ax, bx)
-            yy0, yy1 = min(ay, by), max(ay, by)
-            if not any(yx0 <= cx <= yx1 and yy0 <= cy <= yy1
-                       for cx, cy in path_centroids_mm):
-                dropped.add(col.get("id"))
-        if dropped:
-            logger.info(
-                f"Column drop (no-vector hallucination): "
-                f"{len(dropped)} dropped"
-            )
-        return dropped
-
-    # Thin delegate to columns.geometry.snap_or_flag_off_grid; the pure
-    # implementation lives in the columns package so future ColumnPipeline
-    # can call it without instantiating GeometryGenerator.
-    def _snap_or_flag_off_grid(
-        self,
-        cx_mm:   float,
-        cy_mm:   float,
-        bbox_mm: Tuple[float, float, float, float],
-        x_grid:  List[float],
-        y_grid:  List[float],
-    ) -> Tuple[float, float, bool]:
-        from backend.services.columns.geometry import snap_or_flag_off_grid
-        return snap_or_flag_off_grid(cx_mm, cy_mm, bbox_mm, x_grid, y_grid)
-
-    # Kept as a class attribute so legacy references (e.g. inside this
-    # file's own methods) still resolve. The module-level constant in
-    # columns/geometry.py is the future single source; the two will be
-    # collapsed in Phase 2c.
-    _PAIR_DEFAULT_GAP_MM: float = 20.0
-
-    # Thin delegate to columns.geometry.build_pair_entries; threads
-    # GeometryGenerator's instance state through as explicit kwargs.
-    def _build_pair_entries(
-        self,
-        col:        Dict,
-        grid_info:  Dict,
-        x_grid_mm:  List[float],
-        y_grid_mm:  List[float],
-        x_labels:   List[str],
-        y_labels:   List[str],
-    ) -> List[Dict]:
-        from backend.services.columns.geometry import build_pair_entries
-        return build_pair_entries(
-            col, grid_info, x_grid_mm, y_grid_mm, x_labels, y_labels,
-            px_to_world=self._px_to_world,
-            min_column_mm=self._min_column_mm,
-            default_wall_height=self.default_wall_height,
-            pair_gap_mm=self._PAIR_DEFAULT_GAP_MM,
-        )
-
     def _build_wall_parameters(
         self, walls_2d: List[Dict], grid_info: Dict
     ) -> List[Dict]:
@@ -597,179 +411,19 @@ class GeometryGenerator:
         grid_info: Dict,
         path_centroids_mm: Optional[List[Tuple[float, float]]] = None,
     ) -> List[Dict]:
-        """Generate parameters for Revit Column creation at grid intersections."""
-        # ── On/off-grid column policy steps 2 & 3 — drop ───────────────────
-        # Off-mat YOLO bboxes are sheet-border / schedule-row / title-block
-        # false positives; no-vector bboxes are YOLO hallucinations with no
-        # PDF geometry vouching for them. Neither merits human review.
-        drop_ids = self._off_mat_column_ids(columns_2d, grid_info) | (
-            self._no_vector_column_ids(columns_2d, grid_info, path_centroids_mm)
-            if path_centroids_mm else set()
+        """Thin delegate to `columns.geometry.build_column_parameters`.
+
+        Threads `GeometryGenerator` instance state (px_to_world, the
+        minimum column section floor, default wall height) through as
+        explicit kwargs so the column package can be unit-tested without
+        instantiating this whole class."""
+        from backend.services.columns.geometry import build_column_parameters
+        return build_column_parameters(
+            columns_2d, grid_info, path_centroids_mm,
+            px_to_world=self._px_to_world,
+            min_column_mm=self._min_column_mm,
+            default_wall_height=self.default_wall_height,
         )
-        columns_2d = [c for c in columns_2d if c.get("id") not in drop_ids]
-
-        column_params = []
-        # Compute grid line positions once — shared by every off-grid check
-        # below, avoids per-column O(n²) cumsum recomputation.
-        x_grid_mm, y_grid_mm, _, _ = grid_lines_world_mm(grid_info)
-        x_labels = grid_info.get("x_labels") or []
-        y_labels = grid_info.get("y_labels") or []
-
-        # ── Pair-split pass ───────────────────────────────────────────────
-        # Columns flagged by column_annotator with `pair_annotations` are
-        # two abutting columns on the same grid line that YOLO collapsed
-        # into one bbox. Emit two entries straddling the shared grid line,
-        # each FLAG_REVIEW_REQUIRED so the reviewer can adjust the gap.
-        # Non-paired columns flow through the regular loop unchanged.
-        regular: List[Dict] = []
-        for col in columns_2d:
-            if col.get("pair_annotations"):
-                entries = self._build_pair_entries(
-                    col, grid_info, x_grid_mm, y_grid_mm, x_labels, y_labels,
-                )
-                column_params.extend(entries)
-            else:
-                regular.append(col)
-        columns_2d = regular
-
-        for col in columns_2d:
-            center = col.get("center")
-            if not center or (center[0] == 0.0 and center[1] == 0.0):
-                logger.warning(
-                    f"Column {col.get('id', '?')}: 'center' field missing or at origin — "
-                    "placing at (0, 0). Check YOLO detection or fusion output."
-                )
-                center = center or [0.0, 0.0]
-            cx_mm, cy_mm = self._px_to_world(center[0], center[1], grid_info)
-
-            # _px_to_world Y-flips, so y0/y1 invert; min/max re-canonicalises.
-            bbox_px = col.get("bbox")
-            if bbox_px and len(bbox_px) >= 4:
-                ax, ay = self._px_to_world(bbox_px[0], bbox_px[1], grid_info)
-                bx, by = self._px_to_world(bbox_px[2], bbox_px[3], grid_info)
-                bbox_mm = (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
-                cx_mm, cy_mm, is_off_grid = self._snap_or_flag_off_grid(
-                    cx_mm, cy_mm, bbox_mm, x_grid_mm, y_grid_mm,
-                )
-            else:
-                # No bbox available — fall back to legacy half-bay snap.
-                cx_mm, cy_mm = self._snap_to_nearest_grid(cx_mm, cy_mm, grid_info)
-                is_off_grid = False
-
-            # NB: off-grid YOLO columns are not dropped here even when
-            # `type_mark` is missing — the orchestrator's v5 stamp pass
-            # runs the cross-page mapper, which may attach an
-            # enlarged-quadrant label. The final "flagged + no label
-            # anywhere → drop" decision is enforced in orchestrator
-            # _v5_stamp_columns alongside the v5-type-mark filter.
-
-            # Prefer annotation-extractor key ("column_shape") over LLM key ("shape") so
-            # precise PDF text reads aren't overridden by vaguer visual classification.
-            shape = (
-                "circular" if col.get("is_circular")
-                else col.get("column_shape") or col.get("shape", "rectangular")
-            )
-
-            # ── Dimension source priority ──────────────────────────────────────
-            # 1. Circular annotation  (Ø200 → diameter_mm)
-            # 2. Rectangular/square annotation  (C1 800×800 → width_mm/depth_mm)
-            # 3. No annotation → safe structural default (_min_column_mm)
-            # Circular columns always snap to STANDARD_CIRCULAR_COLUMN_DIAMETERS
-            # regardless of annotated value; annotated_dims stays None so Priority 2
-            # fires inside normalize_column_dimensions.
-            annotated_dims: Optional[Tuple[float, float]] = None
-            has_rect_annotation = False
-            if col.get("is_circular") and col.get("diameter_mm"):
-                diam     = float(col["diameter_mm"])
-                width_mm = diam
-                depth_mm = diam
-            elif col.get("width_mm") and col.get("depth_mm"):
-                width_mm = float(col["width_mm"])
-                depth_mm = float(col["depth_mm"])
-                has_rect_annotation = True
-            else:
-                # No PDF annotation found — use safe structural default.
-                # YOLO pixel bboxes are too noisy for dimension extraction on
-                # structural drawings.
-                width_mm = self._min_column_mm
-                depth_mm = self._min_column_mm
-
-            # Enforce minimum — prevents Revit family extrusion errors
-            width_mm = max(width_mm, self._min_column_mm)
-            depth_mm = max(depth_mm, self._min_column_mm)
-
-            if has_rect_annotation:
-                annotated_dims = (width_mm, depth_mm)
-
-            width_mm, depth_mm, family_suffix = normalize_column_dimensions(
-                width_mm, depth_mm,
-                column_shape=shape,
-                annotated_dimensions=annotated_dims,
-            )
-
-            family_name = ("CJY_RC Round Column" if shape == "circular"
-                           else "CJY_Concrete-Rectangular-Column")
-            symbol_name = format_column_symbol(shape, width_mm, depth_mm)
-
-            width_r   = round(width_mm, 1)
-            depth_r   = round(depth_mm, 1)
-            material  = col.get("material", "Concrete")
-
-            # Propagate annotator-level flags (e.g. FLAG_DIM_FALLBACK from
-            # Pass 5) so the operator sees them downstream. Fresh list so
-            # later mutations on `entry["flags"]` don't leak back into `col`.
-            entry_flags = list(col.get("flags", []))
-
-            entry = {
-                "id":          col.get("id"),
-                "confidence":  col.get("confidence"),
-                "type_mark":   col.get("type_mark"),
-                # Consultant-annotation-ordered Revit type name (e.g.
-                # "H-C9 1150x800mm"); the C# add-in uses it verbatim
-                # when present. Falls back to width × depth otherwise.
-                "type_name":   col.get("type_name") or symbol_name,
-                "Parameters": {
-                    "Family":   family_name,
-                    "Symbol":   symbol_name,
-                    "Location": {"X": cx_mm, "Y": cy_mm, "Z": 0.0},
-                    "Level":    "Level 0",
-                    "TopLevel": "Level 1",
-                },
-                "Properties": {
-                    "Width":    width_r,
-                    "Depth":    depth_r,
-                    "Material": material,
-                },
-                "family_type": family_suffix,
-                "location":    {"x": cx_mm, "y": cy_mm, "z": 0.0},
-                "width":       width_r,
-                "depth":       depth_r,
-                "height":      col.get("ceiling_height", self.default_wall_height),
-                "shape":       shape,
-                "material":    material,
-                "level":       "Level 0",
-                "top_level":   "Level 1",
-            }
-            if entry_flags:
-                entry["flags"] = entry_flags
-            if is_off_grid:
-                mark_review(entry)
-                # Payload the EditPanel reads so the reviewer can dimension
-                # the column's position by typing signed offsets from the
-                # nearest V/H grid line, rather than guessing absolute mm.
-                x_idx = _nearest_index(cx_mm, x_grid_mm)
-                y_idx = _nearest_index(cy_mm, y_grid_mm)
-                x_labels = grid_info.get("x_labels") or []
-                y_labels = grid_info.get("y_labels") or []
-                entry["grid_offset"] = {
-                    "x_line":      _x_label(x_idx, x_labels),
-                    "x_offset_mm": round(cx_mm - x_grid_mm[x_idx], 1),
-                    "y_line":      _y_label(y_idx, y_labels),
-                    "y_offset_mm": round(cy_mm - y_grid_mm[y_idx], 1),
-                }
-            column_params.append(entry)
-
-        return column_params
 
     # ------------------------------------------------------------------
     # Structural element stubs — populated once detection agents are trained

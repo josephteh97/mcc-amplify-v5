@@ -19,7 +19,7 @@ import os
 import re
 from loguru import logger
 
-from backend.services.geometry_generator import mark_dim_fallback
+from backend.services.columns.flags import mark_dim_fallback
 
 # ── Column annotation regex patterns ─────────────────────────────────────────
 # Matches: "800x800", "800X800", "800×800", "800*800"

@@ -46,7 +46,7 @@ from typing import Literal
 
 from loguru import logger
 
-from backend.services.cross_page_mapper import compute_page_offset
+from backend.services.columns.cross_page_mapper import compute_page_offset
 from backend.services.enlarged_plan_extractor import (
     FLAG_ORPHAN_ANNOTATION,
     FLAG_PAIR_HALF,

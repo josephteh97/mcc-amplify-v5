@@ -33,22 +33,16 @@ from pathlib import Path
 from typing import Callable, Optional
 from loguru import logger
 
-from backend.services.column_annotator import annotate_columns
-from backend.services.columns.scoring import (
-    KEY_PLACEMENT_CONFIDENCE,
-    placement_confidence,
-)
-from backend.services.yolo_runner import load_yolo
-from backend.services.enlarged_plan_extractor import extract_enlarged
-from backend.services.construction_joint_detector import detect_construction_joints
-from backend.services.cross_page_mapper import (
+from backend.services.columns.annotator import annotate_columns
+from backend.services.columns.cross_page_mapper import (
     REASON_DIM_FALLBACK,
     REASON_LABEL_CONFLICT,
     REASON_LABEL_MISSING,
 )
-# Phase 3: column stamp-pass + dim-fallback review moved to columns/.
-from backend.services.columns.stamp_pass import apply_stamp_pass
-from backend.services.columns.review import collect_dim_fallback_review
+from backend.services.columns.pipeline import ColumnPipeline
+from backend.services.yolo_runner import load_yolo
+from backend.services.enlarged_plan_extractor import extract_enlarged
+from backend.services.construction_joint_detector import detect_construction_joints
 
 from backend.services.security.secure_renderer import SecurePDFRenderer, ResourceMonitor
 from backend.services.pdf_processing.processors import VectorProcessor, StreamingProcessor
@@ -80,7 +74,6 @@ from backend.services.intelligence.debug_overlay import (
 from backend.services.intelligence.admittance import judge as admittance_judge
 from backend.services.intelligence.admittance import ElementContext, REJECT
 from backend.services.intelligence.admittance.legend_parser import parse_legend, enrich_with_vision
-from backend.services.intelligence.bim_translator_enricher import enrich_recipe
 from backend.services.intelligence.recipe_sanitizer import sanitize_recipe
 from backend.services.revit_warning_handler import handle_warnings as handle_revit_warnings
 
@@ -132,6 +125,7 @@ class PipelineOrchestrator:
         self.rvt_exporter     = RvtExporter()
         self.gltf_exporter    = GltfExporter()
         self.vision_cmp       = VisionComparator()
+        self.column_pipeline  = ColumnPipeline()
 
         weights = Path(__file__).parent.parent.parent / "ml" / "weights"
 
@@ -514,57 +508,19 @@ class PipelineOrchestrator:
                 path_centroids_mm=path_centroids_mm,
             )
 
-            # ── Stage 6.5: BIM Translator Enrichment ─────────────────────────
-            if _column_dets:
-                recipe = enrich_recipe(recipe, _column_dets)
-
-            # ── Deduplicate columns that snapped to the same grid intersection ─
-            # Done AFTER enrich_recipe so intelligence metadata is already merged.
-            # Revit rejects identical-location instances ("identical instances in
-            # the same place" warning). Round to 1 dp to handle float near-equals.
-            _cols = recipe.get("columns", [])
-            if _cols:
-                _seen: set = set()
-                _unique = []
-                for _c in _cols:
-                    _loc = _c.get("location", {})
-                    _key = (round(_loc.get("x", 0), 1), round(_loc.get("y", 0), 1))
-                    if _key not in _seen:
-                        _seen.add(_key)
-                        _unique.append(_c)
-                if len(_unique) < len(_cols):
-                    logger.info(
-                        f"Deduplicated {len(_cols)} → {len(_unique)} columns after grid snap"
-                    )
-                    recipe["columns"] = _unique
-
-            # ── v5 Stage 6.6: enlarged-plan stamp pass ─────────────────────────
-            review_entries: list[dict] = []
-            if enlarged_paths:
-                progress(80, "v5 enlarged-quadrant stamp pass…")
-                review_entries = await apply_stamp_pass(
-                    recipe, grid_info, enlarged_results, joints_00, job_id,
-                    checkpoint=self._save_job_checkpoint,
-                    vector_data=vector_data, image_data=image_data,
-                )
-
-            # No-enlarged-page fallback for placement_confidence: when
-            # _v5_stamp_columns didn't run, anchor-proximity is unavailable
-            # but the other four terms still are. Stamp here so review
-            # entries carry the score in every branch.
-            if not enlarged_paths:
-                for col in recipe.get("columns", []):
-                    if col.get("flags"):
-                        col[KEY_PLACEMENT_CONFIDENCE] = placement_confidence(
-                            col, nearest_mm=None,
-                        )
-
-            # Unified dim-fallback review entries: any column whose dimension
-            # came from column_annotator Pass 5 (safe default) and was not
-            # rescued by a v5 stamp belongs in the review queue. Applies
-            # whether enlarged pages were uploaded or not — operator must
-            # confirm guessed dims before trusting the Revit recipe.
-            review_entries.extend(collect_dim_fallback_review(recipe))
+            # ── Stages 6.5–6.7: column post-processing ────────────────────────
+            # ColumnPipeline owns: BIM enrichment, location-dedup, v5 stamp
+            # pass (when enlarged pages are present), placement_confidence
+            # fallback, and dim-fallback review collection. Beam/slab
+            # equivalents will be added as sibling pipelines.
+            progress(80, "Column post-processing (enrich + dedup + stamp + review)…")
+            column_result = await self.column_pipeline.run_post_processing(
+                recipe, _column_dets, grid_info, enlarged_results, joints_00,
+                vector_data, image_data, job_id,
+                checkpoint=self._save_job_checkpoint,
+            )
+            recipe = column_result.recipe
+            review_entries = column_result.review_entries
 
             if review_entries:
                 from backend.services.storey_filename import parse_filename
