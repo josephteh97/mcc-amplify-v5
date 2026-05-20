@@ -20,14 +20,15 @@ column code. They stay as cross-cutting helpers in geometry_generator
 and are imported into this module.
 """
 
-from typing import List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
 # Cross-cutting helpers — single source of truth in geometry_generator.
 # Importing here so column code can call them by short names while keeping
 # the grid-building / wall code unchanged.
-from backend.services.geometry_generator import _nearest  # noqa: F401
+from backend.services.geometry_generator import _nearest, _nearest_index  # noqa: F401
+from backend.services.columns.flags import FLAG_REVIEW_REQUIRED
 
 
 # ── Constants ────────────────────────────────────────────────────────────
@@ -199,3 +200,171 @@ def normalize_column_dimensions(
         float(d_rounded),
         f"RECT{int(min(w_rounded, d_rounded))}x{int(max(w_rounded, d_rounded))}mm",
     )
+
+
+# ── Stateless column builders (called by GeometryGenerator delegate methods) ─
+
+def snap_or_flag_off_grid(
+    cx_mm:   float,
+    cy_mm:   float,
+    bbox_mm: Tuple[float, float, float, float],
+    x_grid:  List[float],
+    y_grid:  List[float],
+) -> Tuple[float, float, bool]:
+    """Silhouette-aware snap. Tests whether the YOLO bbox (Revit-Y-up
+    mm) inscribes the nearest grid intersection with `_OFF_GRID_PAD_MM`
+    tolerance.
+
+      • Inscribes → on-grid: snap to that intersection.
+      • Doesn't  → off-grid: keep YOLO position, return off_grid=True
+                             so the recipe can flag for human review.
+    """
+    if not x_grid or not y_grid:
+        return cx_mm, cy_mm, False
+
+    gx = _nearest(cx_mm, x_grid)
+    gy = _nearest(cy_mm, y_grid)
+
+    xmin, ymin, xmax, ymax = bbox_mm
+    contains = (xmin - _OFF_GRID_PAD_MM <= gx <= xmax + _OFF_GRID_PAD_MM
+                and ymin - _OFF_GRID_PAD_MM <= gy <= ymax + _OFF_GRID_PAD_MM)
+    if contains:
+        return gx, gy, False
+    logger.debug(
+        f"Off-grid column kept at YOLO mm ({cx_mm:.0f}, {cy_mm:.0f}); "
+        f"nearest grid ({gx:.0f}, {gy:.0f}) not inside bbox "
+        f"[{xmin:.0f}..{xmax:.0f}, {ymin:.0f}..{ymax:.0f}]"
+    )
+    return cx_mm, cy_mm, True
+
+
+def build_pair_entries(
+    col:        Dict,
+    grid_info:  Dict,
+    x_grid_mm:  List[float],
+    y_grid_mm:  List[float],
+    x_labels:   List[str],
+    y_labels:   List[str],
+    *,
+    px_to_world:         Callable[[float, float, Dict], Tuple[float, float]],
+    min_column_mm:       float,
+    default_wall_height: float,
+    pair_gap_mm:         float = _PAIR_DEFAULT_GAP_MM,
+) -> List[Dict]:
+    """Split a paired YOLO bbox into two recipe column entries straddling
+    the shared grid line. The shared line is the V- or H-line nearest the
+    bbox centre on the *pair_axis* — `_attach_pair_annotations` already
+    sorted the two annotations in increasing position along that axis.
+
+    Each entry uses ONLY its own annotation's dimensions; the bbox is
+    consulted just for centre position and which side of the shared
+    grid line the column sits on. Returns a list of two recipe entries
+    ready to append to `column_params`.
+    """
+    annotations = col.get("pair_annotations") or []
+    if len(annotations) < 2:
+        return []
+
+    center = col.get("center") or [0.0, 0.0]
+    cx_mm, cy_mm = px_to_world(center[0], center[1], grid_info)
+    gap = pair_gap_mm
+    pair_axis = col.get("pair_axis", "x")
+
+    # The shared grid line bisects the gap. For an x-axis pair the
+    # bbox spans horizontally, so a V-line (constant x) sits between
+    # the two columns; the pair's Y is snapped to the nearest H-line.
+    if pair_axis == "x":
+        shared_x = _nearest(cx_mm, x_grid_mm) if x_grid_mm else cx_mm
+        shared_y = _nearest(cy_mm, y_grid_mm) if y_grid_mm else cy_mm
+        shared_line_label = (
+            x_labels[_nearest_index(cx_mm, x_grid_mm)]
+            if x_grid_mm and _nearest_index(cx_mm, x_grid_mm) < len(x_labels)
+            else None
+        )
+    else:
+        shared_x = _nearest(cx_mm, x_grid_mm) if x_grid_mm else cx_mm
+        shared_y = _nearest(cy_mm, y_grid_mm) if y_grid_mm else cy_mm
+        shared_line_label = (
+            y_labels[_nearest_index(cy_mm, y_grid_mm)]
+            if y_grid_mm and _nearest_index(cy_mm, y_grid_mm) < len(y_labels)
+            else None
+        )
+
+    entries = []
+    for side_idx, ann in enumerate(annotations[:2]):
+        # side 0 = lower coord (west / south of the shared line);
+        # side 1 = higher coord. annotation order already matches.
+        a_mm = float(ann.get("width_mm")  or min_column_mm)
+        b_mm = float(ann.get("depth_mm")  or min_column_mm)
+        is_circ = bool(ann.get("is_circular"))
+        mark = ann.get("type_mark")
+
+        # Consultants can type "565x800" or "800x565" — neither order
+        # tells us which axis is which. For a circular column the
+        # two numbers agree. For a rectangular pair the dim along the
+        # pair axis is needed to compute the per-column offset, so we
+        # assign the SMALLER number along the pair axis (it's the
+        # face that abuts the gap) and the LARGER as the depth that
+        # extends away from the grid line. Reviewer can swap via the
+        # EditPanel width/depth fields if a project ever inverts this.
+        along, across = (a_mm, b_mm) if a_mm <= b_mm else (b_mm, a_mm)
+        if is_circ:
+            along = across = a_mm
+        offset = gap / 2.0 + along / 2.0
+        sign   = -1.0 if side_idx == 0 else 1.0
+
+        if pair_axis == "x":
+            col_cx = shared_x + sign * offset
+            col_cy = shared_y
+            width_mm, depth_mm = along, across
+        else:
+            col_cx = shared_x
+            col_cy = shared_y + sign * offset
+            width_mm, depth_mm = across, along
+
+        shape = "circular" if is_circ else "rectangular"
+        width_n, depth_n, family_suffix = normalize_column_dimensions(
+            width_mm, depth_mm, column_shape=shape,
+            annotated_dimensions=(width_mm, depth_mm),
+        )
+        family_name = ("CJY_RC Round Column" if shape == "circular"
+                       else RECT_COLUMN_FAMILY)
+        symbol_name = format_column_symbol(shape, width_n, depth_n, mark or "")
+        width_r = round(width_n, 1)
+        depth_r = round(depth_n, 1)
+
+        entry = {
+            "id":          f"{col.get('id', 'pair')}_p{side_idx}",
+            "type_mark":   mark,
+            "type_name":   symbol_name,
+            "Parameters": {
+                "Family":   family_name,
+                "Symbol":   symbol_name,
+                "Location": {"X": col_cx, "Y": col_cy, "Z": 0.0},
+                "Level":    "Level 0",
+                "TopLevel": "Level 1",
+            },
+            "Properties": {
+                "Width":    width_r,
+                "Depth":    depth_r,
+                "Material": col.get("material", "Concrete"),
+            },
+            "family_type": family_suffix,
+            "location":    {"x": col_cx, "y": col_cy, "z": 0.0},
+            "width":       width_r,
+            "depth":       depth_r,
+            "height":      col.get("ceiling_height", default_wall_height),
+            "shape":       shape,
+            "material":    col.get("material", "Concrete"),
+            "level":       "Level 0",
+            "top_level":   "Level 1",
+            "flags":       [FLAG_REVIEW_REQUIRED],
+            "pair_split": {
+                "axis":         pair_axis,          # "x" → straddles V-line
+                "side":         "neg" if sign < 0 else "pos",
+                "shared_line":  shared_line_label,
+                "gap_mm":       gap,
+            },
+        }
+        entries.append(entry)
+    return entries
