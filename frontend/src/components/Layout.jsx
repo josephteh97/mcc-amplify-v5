@@ -13,14 +13,14 @@ const Layout = () => {
     <div className="w-screen h-screen flex flex-col bg-slate-950 overflow-hidden">
 
       {/* ── Top header bar ─────────────────────────────────────────── */}
-      <header className="h-12 shrink-0 flex items-center justify-between px-5 bg-slate-900 border-b border-slate-800 z-10">
+      <header className="h-12 shrink-0 flex items-center justify-between px-5 bg-slate-100 border-b border-slate-800 z-10">
         <div className="flex items-center gap-2.5">
           {/* <span className="text-xl">🏗️</span> */}
           <span className="text-sm font-bold text-white tracking-wide">MCC Singapore</span>
-          <img src="/mcc_logo.png" alt="MCC Logo" className="w-6 h-6 object-contain" />
+          <img src="/mcc_logo.png" alt="MCC Logo" className="w-8 h-8 object-contain" />
           <span className="text-slate-600 text-xs font-light">· Floor Plan → 3D BIM</span>
         </div>
-        <span className="text-xs text-slate-500 font-medium">MCC Construction</span>
+        <span className="text-xs text-slate-500 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
       </header>
 
       {/* ── Three-column workspace ──────────────────────────────────── */}
