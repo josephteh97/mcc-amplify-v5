@@ -98,10 +98,10 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     mesh.userData._origEmissive = mat.emissive?.clone?.() ?? null;
     mesh.userData._origEI       = mat.emissiveIntensity ?? 0;
     if (mat.emissive !== undefined) {
-      mat.emissive.set(0xffaa00);
+      mat.emissive.set(0x3399ff);
       mat.emissiveIntensity = 0.7;
     } else if (mat.color) {
-      mat.color.set(0xffdd55);
+      mat.color.set(0x88bbff);
     }
     mat.needsUpdate = true;
   };
@@ -145,7 +145,7 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     }
   }, [selectedMesh]);
 
-  // Centre the camera on a mesh by name AND apply the same orange-glow
+  // Centre the camera on a mesh by name AND apply the same blue-glow
   // highlight a direct mesh click would. Used by the review-queue list so
   // the reviewer can see where the flagged column is, not just have the
   // camera land near it. Depends on `focusNonce` so a repeat click on the

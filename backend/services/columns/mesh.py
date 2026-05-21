@@ -1,24 +1,28 @@
 """Column glTF mesh builder.
 
-Builds the trimesh primitives the glTF exporter writes for column entries,
-and applies the three-state flag-based colour palette (grey clean / red
-review-required / amber dim-fallback). Review-required wins over
-dim-fallback when both flags are present — position correction is the
-bigger fix and the colour-precedence rule matches the EditPanel banner.
+Builds the trimesh primitives the glTF exporter writes for column entries
+and routes their face colour through `placement_bucket()` — so the viewer
+shows urgency on a continuous scale (red < 0.80 ≤ yellow < 0.98 ≤ grey)
+rather than collapsing every flagged column into a binary red/amber.
 """
 
 import trimesh
 from loguru import logger
 
-from backend.services.columns.flags import FLAG_DIM_FALLBACK, FLAG_REVIEW_REQUIRED
+from backend.services.columns.scoring import (
+    KEY_PLACEMENT_CONFIDENCE,
+    placement_bucket,
+)
 
 
-# RGBA face colours. Match the mirror in `frontend/src/constants/flags.js`
-# severity-to-colour mapping (red ↔ FLAG_REVIEW_REQUIRED, amber ↔
-# FLAG_DIM_FALLBACK, grey clean).
-_COLUMN_OK_RGBA            = (150, 150, 150, 255)
-_COLUMN_REVIEW_RGBA        = (220,  60,  60, 255)
-_COLUMN_DIM_FALLBACK_RGBA  = (240, 200,  40, 255)
+# RGBA face colours, keyed by the bucket name returned from
+# `placement_bucket`. Mirrored on the frontend at
+# `frontend/src/constants/flags.js` (`placementBucket` helper).
+_BUCKET_RGBA = {
+    "red":    (220,  60,  60, 255),
+    "yellow": (240, 200,  40, 255),
+    "grey":   (150, 150, 150, 255),
+}
 
 
 def _column_mesh(col: dict, level_elev: dict):
@@ -60,28 +64,22 @@ def add_column_meshes_to_scene(
     columns: list[dict],
     level_elev: dict,
 ) -> tuple[int, int]:
-    """Build a mesh per column and add it to *scene* with a flag-based
-    colour. Returns ``(n_review, n_dim_fallback)`` so the exporter can
-    log the breakdown.
-    """
-    n_review = 0
-    n_dim_fallback = 0
+    """Build a mesh per column and add it to *scene*, colouring by
+    `placement_confidence` bucket. Returns ``(n_red, n_yellow)`` so the
+    exporter can log the breakdown; grey columns are the implicit rest.
+    Columns missing the score default to 1.0 (grey)."""
+    n_red    = 0
+    n_yellow = 0
     for idx, col in enumerate(columns):
         m = _column_mesh(col, level_elev)
         if m is None:
             continue
-        # Flagged columns render in distinct colours so the human
-        # inspector can spot-check them in the viewer. Review-required
-        # (off-grid / pair-split) wins over dim-fallback when both
-        # are present, since position correction is the bigger fix.
-        col_flags = col.get("flags") or []
-        if FLAG_REVIEW_REQUIRED in col_flags:
-            n_review += 1
-            m.visual.face_colors = _COLUMN_REVIEW_RGBA
-        elif FLAG_DIM_FALLBACK in col_flags:
-            n_dim_fallback += 1
-            m.visual.face_colors = _COLUMN_DIM_FALLBACK_RGBA
-        else:
-            m.visual.face_colors = _COLUMN_OK_RGBA
+        pc = float(col.get(KEY_PLACEMENT_CONFIDENCE, 1.0))
+        bucket = placement_bucket(pc)
+        m.visual.face_colors = _BUCKET_RGBA[bucket]
+        if bucket == "red":
+            n_red += 1
+        elif bucket == "yellow":
+            n_yellow += 1
         scene.add_geometry(m, geom_name=f"column_{idx}")
-    return n_review, n_dim_fallback
+    return n_red, n_yellow

@@ -53,7 +53,7 @@ class GltfExporter:
                 m.visual.face_colors = [200, 200, 200, 255]
                 scene.add_geometry(m, geom_name=f"wall_{idx}")
 
-        n_review, n_dim_fallback = add_column_meshes_to_scene(
+        n_red, n_yellow = add_column_meshes_to_scene(
             scene, geometry_data.get("columns", []), level_elev,
         )
 
@@ -139,7 +139,7 @@ class GltfExporter:
         logger.info(
             f"glTF export complete — "
             f"columns:{len(geometry_data.get('columns', []))} "
-            f"(flagged-for-review:{n_review}, dim-fallback:{n_dim_fallback}) "
+            f"(red:{n_red}, yellow:{n_yellow}) "
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
             f"slabs:{len(geometry_data.get('slabs', []))} "

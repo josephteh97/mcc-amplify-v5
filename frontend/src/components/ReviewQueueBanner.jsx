@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { SEVERITY_REVIEW, SEVERITY_DIM } from '../constants/flags';
 
 // Top-of-viewport banner that lists every column the v5 pipeline flagged
 // for human review. Clicking a row centres the viewer on that column,
@@ -7,27 +6,36 @@ import { SEVERITY_REVIEW, SEVERITY_DIM } from '../constants/flags';
 // selections; the reviewer collapses it via the chevron when the list is
 // in the way.
 
-// Severity colour mirrors the glTF palette: review_required (wrong
-// position) is red, dim_fallback (default 800×800 size) is amber.
+// Row colour mirrors the glTF column colour, which is now driven by
+// `placement_confidence` bucket (see scoring.placement_bucket) rather
+// than by flag precedence — so each row reads as red / yellow / grey
+// matching exactly what the operator sees in the viewer.
 const ROW_STYLE = {
-  [SEVERITY_REVIEW]: {
+  red: {
     pill: 'bg-red-900/40 text-red-200',
     hover: 'hover:bg-red-900/30',
     text: 'text-red-100',
     idx: 'text-red-300',
     hint: 'text-red-300/70',
   },
-  [SEVERITY_DIM]: {
+  yellow: {
     pill: 'bg-amber-900/40 text-amber-200',
     hover: 'hover:bg-amber-900/30',
     text: 'text-amber-100',
     idx: 'text-amber-300',
     hint: 'text-amber-300/70',
   },
+  grey: {
+    pill: 'bg-zinc-800/60 text-zinc-200',
+    hover: 'hover:bg-zinc-800/40',
+    text: 'text-zinc-100',
+    idx: 'text-zinc-300',
+    hint: 'text-zinc-300/70',
+  },
 };
 
 const Row = ({ col, onFocus }) => {
-  const style = ROW_STYLE[col.severity] || ROW_STYLE[SEVERITY_REVIEW];
+  const style = ROW_STYLE[col.severity] || ROW_STYLE.red;
   const go = col.grid_offset;
   const ps = col.pair_split;
   const hint = ps
@@ -67,8 +75,8 @@ const Row = ({ col, onFocus }) => {
 
 const ReviewQueueBanner = ({ columns, isRebuilding, onSend, onFocus }) => {
   const [collapsed, setCollapsed] = useState(false);
-  const nReview = columns.filter(c => c.severity === 'review').length;
-  const nDim    = columns.length - nReview;
+  const nRed    = columns.filter(c => c.severity === 'red').length;
+  const nYellow = columns.filter(c => c.severity === 'yellow').length;
   return (
     <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 w-[420px] max-w-[80vw]">
       <div className="bg-red-950/80 backdrop-blur-sm border border-red-700/60 rounded-xl shadow-lg overflow-hidden">
@@ -77,8 +85,8 @@ const ReviewQueueBanner = ({ columns, isRebuilding, onSend, onFocus }) => {
           <span className="text-xs text-red-100 flex-1">
             <span className="font-semibold">{columns.length}</span>{' '}
             column{columns.length > 1 ? 's' : ''} need review
-            {nReview > 0 && nDim > 0 && (
-              <span className="text-red-300/80"> ({nReview} position · {nDim} size)</span>
+            {(nRed > 0 || nYellow > 0) && (
+              <span className="text-red-300/80"> ({nRed} urgent · {nYellow} soft)</span>
             )}
           </span>
           <button

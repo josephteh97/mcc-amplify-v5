@@ -16,6 +16,24 @@ from backend.services.columns.flags import (
 # emitted into review.json entries, and (later) sorted on in the EditPanel.
 KEY_PLACEMENT_CONFIDENCE: str = "placement_confidence"
 
+# Colour-bucket thresholds. Drive the glTF column colour and the review-
+# banner row tint (mirrored on the frontend at `constants/flags.js`).
+# Boundary at 0.98 (not 1.0) lets a near-perfect score read as clean even
+# when one minor signal is absent.
+PC_BUCKET_RED_MAX:    float = 0.80
+PC_BUCKET_YELLOW_MAX: float = 0.98
+
+
+def placement_bucket(pc: float) -> str:
+    """Map a 0..1 placement_confidence to a colour bucket name
+    ("red" / "yellow" / "grey"). Single source of truth for the policy
+    in both the glTF mesh builder and the frontend review banner."""
+    if pc < PC_BUCKET_RED_MAX:
+        return "red"
+    if pc < PC_BUCKET_YELLOW_MAX:
+        return "yellow"
+    return "grey"
+
 # Weights for the five-term placement_confidence formula. Promoted out of
 # the function body so retuning is a single-line diff with a clear audit
 # trail. They sum to 1.0; YOLO dominates because detector confidence is

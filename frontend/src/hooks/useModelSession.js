@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   FLAG_REVIEW_REQUIRED, FLAG_DIM_FALLBACK,
-  SEVERITY_REVIEW, SEVERITY_DIM, hasFlag,
+  hasFlag, placementBucket,
 } from '../constants/flags';
 import { meshName } from '../constants/meshNames';
 
@@ -97,9 +97,11 @@ export function useModelSession() {
   // Columns the v5 pipeline flagged for human review. Each entry carries
   // enough to render the list AND to focus the camera on the corresponding
   // mesh in the glTF (the mesh name is `column_${index}`).
-  // `severity` mirrors the glTF colour precedence: review_required (red,
-  // wrong position) outranks dim_fallback (yellow, default 800×800), so
-  // a column carrying both shows up in the list as 'review'.
+  // Membership in the review queue still keys on FLAGs (queue routing
+  // hasn't changed), but the colour shown on each row now derives from
+  // `placement_confidence` via the bucket helper — matching the glTF
+  // mesh colour exactly. A flagged column with pc ≥ 0.98 will render
+  // grey, telling the reviewer "in the queue but low urgency".
   const flaggedColumns = useMemo(() => {
     if (!recipe?.columns) return [];
     return recipe.columns.reduce((acc, c, index) => {
@@ -112,7 +114,7 @@ export function useModelSession() {
         type_mark:   c.type_mark,
         grid_offset: c.grid_offset,
         pair_split:  c.pair_split,
-        severity:    isReview ? SEVERITY_REVIEW : SEVERITY_DIM,
+        severity:    placementBucket(c.placement_confidence),
         placement_confidence: c.placement_confidence ?? null,
       });
       return acc;
@@ -174,7 +176,7 @@ export function useModelSession() {
   }, [recipe]);
 
   // Open any element in the EditPanel AND ask the viewer to centre its
-  // camera on the corresponding mesh + apply the orange-glow highlight.
+  // camera on the corresponding mesh + apply the blue-glow highlight.
   // Used by both the top review banner (columns only) and the left-
   // sidebar low-confidence list (any element type).
   const focusElement = useCallback((type, index) => {

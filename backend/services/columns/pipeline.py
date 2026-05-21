@@ -79,6 +79,13 @@ class ColumnPipeline:
                     )
 
         review_entries.extend(collect_dim_fallback_review(recipe))
+
+        # Every column carries a placement_confidence so the glTF mesh
+        # builder + frontend can colour by score without defaulting.
+        # Unflagged columns are implicit 1.0; only fill the gap.
+        for col in recipe.get("columns", []):
+            col.setdefault(KEY_PLACEMENT_CONFIDENCE, 1.0)
+
         return review_entries
 
 
