@@ -250,7 +250,7 @@ class ChatAgent:
     async def on_connect(self, user_id: str, websocket: WebSocket):
         self._sessions[user_id] = websocket
         await self._send(user_id, (
-            f"Hi! I'm your Amplify AI assistant powered by {_MODEL_DISPLAY}. "
+            f"Hi! I'm your MCC AI assistant powered by {_MODEL_DISPLAY}. "
             "I'll keep you updated as your floor plan processes. "
             "Feel free to ask me anything!"
         ), auto=True)
