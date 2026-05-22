@@ -1,6 +1,9 @@
 import React, { Suspense, useRef, useCallback, useEffect } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
-import { OrbitControls, Stage, useGLTF, Environment } from '@react-three/drei';
+import {
+  OrbitControls, Stage, useGLTF, Environment,
+  GizmoHelper, GizmoViewcube, GizmoViewport,
+} from '@react-three/drei';
 import * as THREE from 'three';
 import { ELEMENT_NAME_RE } from '../constants/meshNames';
 
@@ -56,32 +59,75 @@ function resolveElementMesh(object) {
   return null;
 }
 
-const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName, focusNonce }) => {
+// LEFT stays unbound so element click-pick on the <primitive> keeps working.
+const NavControls = () => {
+  const ref = useRef(null);
+  useEffect(() => {
+    const onShift = (e) => {
+      if (e.key !== 'Shift' || !ref.current) return;
+      ref.current.mouseButtons.MIDDLE = e.type === 'keydown'
+        ? THREE.MOUSE.ROTATE
+        : THREE.MOUSE.PAN;
+    };
+    window.addEventListener('keydown', onShift);
+    window.addEventListener('keyup',   onShift);
+    return () => {
+      window.removeEventListener('keydown', onShift);
+      window.removeEventListener('keyup',   onShift);
+    };
+  }, []);
+  return (
+    <OrbitControls
+      ref={ref}
+      makeDefault
+      enableDamping
+      mouseButtons={{
+        LEFT:   undefined,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT:  THREE.MOUSE.ROTATE,
+      }}
+    />
+  );
+};
+
+const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName, focusNonce, frameModelRef }) => {
   const { scene } = useGLTF(url);
   const { camera, controls } = useThree();
   const prevRef = useRef(null);
 
-  // Zoom-to-fit: frame the entire model after it loads
   useEffect(() => {
-    if (!scene) return;
-    const box = new THREE.Box3().setFromObject(scene);
-    if (box.isEmpty()) return;
+    // Wait for `controls` so the initial auto-frame fires once with the target
+    // already wired up — otherwise the effect re-runs when controls mount.
+    if (!scene || !controls) return;
+    const frame = ({ iso = false } = {}) => {
+      const box = new THREE.Box3().setFromObject(scene);
+      if (box.isEmpty()) return;
 
-    const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z);
-    const fov = camera.fov * (Math.PI / 180);
-    // Distance to fit object in view, with 1.5x padding
-    const distance = (maxDim / (2 * Math.tan(fov / 2))) * 1.5;
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z);
+      const fov = camera.fov * (Math.PI / 180);
+      const distance = (maxDim / (2 * Math.tan(fov / 2))) * 1.5;
 
-    camera.position.set(
-      center.x + distance * 0.5,
-      center.y + distance * 0.6,
-      center.z + distance * 0.7
-    );
-    camera.lookAt(center);
-    camera.updateProjectionMatrix();
-  }, [scene, camera]);
+      // Iso: equal X/Y/Z offsets so the projection lines are 45° (true iso
+      // under an ortho camera, near-iso under perspective — matches Revit's
+      // Default 3D View). Default uses a slightly elevated 3/4 angle.
+      const [dx, dy, dz] = iso
+        ? [distance / Math.sqrt(3), distance / Math.sqrt(3), distance / Math.sqrt(3)]
+        : [distance * 0.5, distance * 0.6, distance * 0.7];
+
+      camera.position.set(center.x + dx, center.y + dy, center.z + dz);
+      camera.lookAt(center);
+      camera.updateProjectionMatrix();
+      if (controls?.target) {
+        controls.target.copy(center);
+        controls.update?.();
+      }
+    };
+    frameModelRef.current = frame;
+    frame();
+    return () => { if (frameModelRef.current === frame) frameModelRef.current = null; };
+  }, [scene, camera, controls]);
 
   const applyHighlight = (mesh) => {
     if (!mesh?.material) return;
@@ -175,6 +221,30 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
 };
 
 const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, focusNonce }) => {
+  const frameModelRef = useRef(null);
+  const lastMmbTs = useRef(0);
+
+  const handlePointerDown = (e) => {
+    if (e.button !== 1) return;
+    const now = performance.now();
+    if (now - lastMmbTs.current < 300) frameModelRef.current?.();
+    lastMmbTs.current = now;
+  };
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key.toLowerCase() !== 'f') return;
+      // Don't steal Ctrl+F / Cmd+F (browser find) or Alt+F (browser menus).
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Don't fire while the user is typing into an EditPanel field.
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return;
+      frameModelRef.current?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   if (!modelUrl) {
     return (
       <div className="w-full h-full bg-slate-900 flex items-center justify-center">
@@ -188,9 +258,30 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
   }
 
   return (
-    <div className="w-full h-full bg-slate-900">
+    <div className="relative w-full h-full bg-slate-900">
+      <div className="absolute top-3 left-3 z-10 flex gap-2">
+        <button
+          onClick={() => frameModelRef.current?.()}
+          className="bg-slate-800/70 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-md backdrop-blur transition"
+          title="Reset view (F)"
+        >
+          ⌂ Reset view
+        </button>
+        <button
+          onClick={() => frameModelRef.current?.({ iso: true })}
+          className="bg-slate-800/70 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-md backdrop-blur transition"
+          title="Snap to isometric view"
+        >
+          🏠 Home
+        </button>
+      </div>
       <ViewerErrorBoundary>
-        <Canvas shadows dpr={[1, 2]} camera={{ fov: 50, position: [10, 10, 10] }}>
+        <Canvas
+          shadows
+          dpr={[1, 2]}
+          camera={{ fov: 50, position: [10, 10, 10] }}
+          onPointerDown={handlePointerDown}
+        >
           <Suspense fallback={null}>
             <Stage environment="city" intensity={0.6}>
               <SelectableModel
@@ -199,10 +290,19 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
                 selectedMesh={selectedMesh}
                 focusElementName={focusElementName}
                 focusNonce={focusNonce}
+                frameModelRef={frameModelRef}
               />
             </Stage>
           </Suspense>
-          <OrbitControls makeDefault />
+          <NavControls />
+          <GizmoHelper alignment="top-right" margin={[80, 80]}>
+            <GizmoViewcube />
+          </GizmoHelper>
+          {/* renderPriority={2} so this helper skips the main-scene re-render
+              that renderPriority=1 (ViewCube) already pays for each frame. */}
+          <GizmoHelper alignment="top-right" margin={[80, 190]} renderPriority={2}>
+            <GizmoViewport axisColors={['#ff5252', '#7cb342', '#42a5f5']} labelColor="white" />
+          </GizmoHelper>
           <Environment preset="city" />
         </Canvas>
       </ViewerErrorBoundary>
