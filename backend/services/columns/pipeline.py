@@ -68,23 +68,25 @@ class ColumnPipeline:
                 checkpoint=checkpoint,
                 vector_data=vector_data, image_data=image_data,
             )
-        else:
-            # No-stamp-pass fallback: anchor proximity is unavailable
-            # but the other four terms of placement_confidence still are.
-            # Stamp here so review rows carry a score in every branch.
-            for col in recipe.get("columns", []):
-                if col.get("flags"):
-                    col[KEY_PLACEMENT_CONFIDENCE] = placement_confidence(
-                        col, nearest_mm=None,
-                    )
 
         review_entries.extend(collect_dim_fallback_review(recipe))
 
-        # Every column carries a placement_confidence so the glTF mesh
-        # builder + frontend can colour by score without defaulting.
-        # Unflagged columns are implicit 1.0; only fill the gap.
+        # Guarantee every column carries a numeric placement_confidence
+        # so transaction.json and the EditPanel chip round-trip the value.
+        # Flagged columns that the stamp pass missed (or that ran without
+        # enlarged pages — anchor unavailable) get scored here from the
+        # remaining four signals; clean columns are the implicit 1.0.
+        # Without this scoring step a flagged col could silently land as
+        # 1.0 via setdefault and render grey despite being in the queue.
         for col in recipe.get("columns", []):
-            col.setdefault(KEY_PLACEMENT_CONFIDENCE, 1.0)
+            if KEY_PLACEMENT_CONFIDENCE in col:
+                continue
+            if col.get("flags"):
+                col[KEY_PLACEMENT_CONFIDENCE] = placement_confidence(
+                    col, nearest_mm=None,
+                )
+            else:
+                col[KEY_PLACEMENT_CONFIDENCE] = 1.0
 
         return review_entries
 

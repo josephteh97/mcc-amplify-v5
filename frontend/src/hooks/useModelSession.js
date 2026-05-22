@@ -94,20 +94,15 @@ export function useModelSession() {
     return items.sort((a, b) => a.confidence - b.confidence);
   }, [recipe]);
 
-  // Columns the v5 pipeline flagged for human review. Each entry carries
-  // enough to render the list AND to focus the camera on the corresponding
-  // mesh in the glTF (the mesh name is `column_${index}`).
-  // Membership in the review queue still keys on FLAGs (queue routing
-  // hasn't changed), but the colour shown on each row now derives from
-  // `placement_confidence` via the bucket helper — matching the glTF
-  // mesh colour exactly. A flagged column with pc ≥ 0.98 will render
-  // grey, telling the reviewer "in the queue but low urgency".
+  // Columns the v5 pipeline flagged for human review. Queue membership
+  // keys on FLAGs; row colour derives from placement_confidence so the
+  // banner row matches its glTF mesh exactly.
   const flaggedColumns = useMemo(() => {
     if (!recipe?.columns) return [];
     return recipe.columns.reduce((acc, c, index) => {
-      const isReview = hasFlag(c, FLAG_REVIEW_REQUIRED);
-      const isDim    = hasFlag(c, FLAG_DIM_FALLBACK);
-      if (!isReview && !isDim) return acc;
+      if (!hasFlag(c, FLAG_REVIEW_REQUIRED) && !hasFlag(c, FLAG_DIM_FALLBACK)) {
+        return acc;
+      }
       acc.push({
         index,
         id:          c.id,

@@ -1,9 +1,8 @@
 """Column glTF mesh builder.
 
 Builds the trimesh primitives the glTF exporter writes for column entries
-and routes their face colour through `placement_bucket()` — so the viewer
-shows urgency on a continuous scale (red < 0.80 ≤ yellow < 0.98 ≤ grey)
-rather than collapsing every flagged column into a binary red/amber.
+and routes their face colour through `placement_bucket()` — viewer shows
+urgency on a continuous scale (red < 0.80 ≤ yellow < 0.98 ≤ grey).
 """
 
 import trimesh
@@ -11,17 +10,18 @@ from loguru import logger
 
 from backend.services.columns.scoring import (
     KEY_PLACEMENT_CONFIDENCE,
+    PC_BUCKET_GREY,
+    PC_BUCKET_RED,
+    PC_BUCKET_YELLOW,
     placement_bucket,
 )
 
 
-# RGBA face colours, keyed by the bucket name returned from
-# `placement_bucket`. Mirrored on the frontend at
-# `frontend/src/constants/flags.js` (`placementBucket` helper).
+# RGBA face colours keyed by `placement_bucket` return value.
 _BUCKET_RGBA = {
-    "red":    (220,  60,  60, 255),
-    "yellow": (240, 200,  40, 255),
-    "grey":   (150, 150, 150, 255),
+    PC_BUCKET_RED:    (220,  60,  60, 255),
+    PC_BUCKET_YELLOW: (240, 200,  40, 255),
+    PC_BUCKET_GREY:   (150, 150, 150, 255),
 }
 
 
@@ -63,23 +63,18 @@ def add_column_meshes_to_scene(
     scene: trimesh.Scene,
     columns: list[dict],
     level_elev: dict,
-) -> tuple[int, int]:
+) -> dict[str, int]:
     """Build a mesh per column and add it to *scene*, colouring by
-    `placement_confidence` bucket. Returns ``(n_red, n_yellow)`` so the
-    exporter can log the breakdown; grey columns are the implicit rest.
-    Columns missing the score default to 1.0 (grey)."""
-    n_red    = 0
-    n_yellow = 0
+    `placement_confidence` bucket. Returns a count per bucket name so the
+    exporter can log the breakdown. `ColumnPipeline.run_post_processing`
+    guarantees every column carries the score before export."""
+    counts = {PC_BUCKET_RED: 0, PC_BUCKET_YELLOW: 0, PC_BUCKET_GREY: 0}
     for idx, col in enumerate(columns):
         m = _column_mesh(col, level_elev)
         if m is None:
             continue
-        pc = float(col.get(KEY_PLACEMENT_CONFIDENCE, 1.0))
-        bucket = placement_bucket(pc)
+        bucket = placement_bucket(col.get(KEY_PLACEMENT_CONFIDENCE))
         m.visual.face_colors = _BUCKET_RGBA[bucket]
-        if bucket == "red":
-            n_red += 1
-        elif bucket == "yellow":
-            n_yellow += 1
+        counts[bucket] += 1
         scene.add_geometry(m, geom_name=f"column_{idx}")
-    return n_red, n_yellow
+    return counts

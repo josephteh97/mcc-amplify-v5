@@ -1,4 +1,16 @@
 import React, { useState, useEffect } from 'react';
+import {
+  PC_BUCKET_GREY, PC_BUCKET_RED, PC_BUCKET_YELLOW,
+  formatPc, placementBucket,
+} from '../constants/flags';
+
+// Tailwind classes per bucket — same palette family as the review-banner
+// row pill so the EditPanel chip and the queue row read as the same colour.
+const PC_CHIP_STYLE = {
+  [PC_BUCKET_RED]:    'bg-red-900/40 text-red-200',
+  [PC_BUCKET_YELLOW]: 'bg-amber-900/40 text-amber-200',
+  [PC_BUCKET_GREY]:   'bg-zinc-800/60 text-zinc-300',
+};
 
 // Editable fields per element type
 const FIELD_DEFS = {
@@ -185,19 +197,33 @@ const EditPanel = ({
         </button>
       </div>
 
-      {/* Current element ID chip (read-only) */}
-      {element.id !== undefined && (
-        <div className="px-4 pt-3">
-          <span className="inline-block bg-slate-800 text-slate-400 text-[9px] font-mono px-2 py-0.5 rounded">
-            id: {element.id}
-          </span>
-          {element.type_mark && (
-            <span className="ml-1.5 inline-block bg-indigo-900/50 text-indigo-300 text-[9px] font-mono px-2 py-0.5 rounded">
-              {element.type_mark}
+      {/* pc chip colour mirrors the glTF mesh so EditPanel + viewer give
+          the reviewer the same urgency cue. */}
+      {element.id !== undefined && (() => {
+        const pcDisplay = elementType === 'column'
+          ? formatPc(element.placement_confidence)
+          : null;
+        return (
+          <div className="px-4 pt-3 flex items-center flex-wrap gap-1.5">
+            <span className="inline-block bg-slate-800 text-slate-400 text-[9px] font-mono px-2 py-0.5 rounded">
+              id: {element.id}
             </span>
-          )}
-        </div>
-      )}
+            {element.type_mark && (
+              <span className="inline-block bg-indigo-900/50 text-indigo-300 text-[9px] font-mono px-2 py-0.5 rounded">
+                {element.type_mark}
+              </span>
+            )}
+            {pcDisplay && (
+              <span
+                className={`inline-block text-[9px] font-mono px-2 py-0.5 rounded ${PC_CHIP_STYLE[placementBucket(element.placement_confidence)]}`}
+                title="placement confidence (0..1)"
+              >
+                pc: {pcDisplay}
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Low-confidence warning */}
       {element.confidence !== undefined && element.confidence < 0.6 && (

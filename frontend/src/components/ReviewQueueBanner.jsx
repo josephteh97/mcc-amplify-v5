@@ -1,31 +1,31 @@
 import { useState } from 'react';
+import {
+  PC_BUCKET_GREY, PC_BUCKET_RED, PC_BUCKET_YELLOW, formatPc,
+} from '../constants/flags';
 
 // Top-of-viewport banner that lists every column the v5 pipeline flagged
 // for human review. Clicking a row centres the viewer on that column,
-// highlights its mesh, and opens the EditPanel. Persistent across
-// selections; the reviewer collapses it via the chevron when the list is
-// in the way.
+// highlights its mesh, and opens the EditPanel.
 
-// Row colour mirrors the glTF column colour, which is now driven by
-// `placement_confidence` bucket (see scoring.placement_bucket) rather
-// than by flag precedence — so each row reads as red / yellow / grey
-// matching exactly what the operator sees in the viewer.
+// Row colour mirrors the glTF column mesh colour: both routed through
+// scoring.placement_bucket on the backend, mirrored on the frontend at
+// constants/flags.js.
 const ROW_STYLE = {
-  red: {
+  [PC_BUCKET_RED]: {
     pill: 'bg-red-900/40 text-red-200',
     hover: 'hover:bg-red-900/30',
     text: 'text-red-100',
     idx: 'text-red-300',
     hint: 'text-red-300/70',
   },
-  yellow: {
+  [PC_BUCKET_YELLOW]: {
     pill: 'bg-amber-900/40 text-amber-200',
     hover: 'hover:bg-amber-900/30',
     text: 'text-amber-100',
     idx: 'text-amber-300',
     hint: 'text-amber-300/70',
   },
-  grey: {
+  [PC_BUCKET_GREY]: {
     pill: 'bg-zinc-800/60 text-zinc-200',
     hover: 'hover:bg-zinc-800/40',
     text: 'text-zinc-100',
@@ -35,7 +35,7 @@ const ROW_STYLE = {
 };
 
 const Row = ({ col, onFocus }) => {
-  const style = ROW_STYLE[col.severity] || ROW_STYLE.red;
+  const style = ROW_STYLE[col.severity];
   const go = col.grid_offset;
   const ps = col.pair_split;
   const hint = ps
@@ -43,7 +43,7 @@ const Row = ({ col, onFocus }) => {
     : go
       ? `near V${go.x_line} · H-${go.y_line}`
       : null;
-  const pc = col.placement_confidence;
+  const pcDisplay = formatPc(col.placement_confidence);
   return (
     <li>
       <button
@@ -58,9 +58,9 @@ const Row = ({ col, onFocus }) => {
             {col.type_mark}
           </span>
         )}
-        {pc != null && (
+        {pcDisplay && (
           <span className={`font-mono ${style.hint}`} title="placement confidence (0..1)">
-            {pc.toFixed(2)}
+            {pcDisplay}
           </span>
         )}
         {hint && (
@@ -75,8 +75,11 @@ const Row = ({ col, onFocus }) => {
 
 const ReviewQueueBanner = ({ columns, isRebuilding, onSend, onFocus }) => {
   const [collapsed, setCollapsed] = useState(false);
-  const nRed    = columns.filter(c => c.severity === 'red').length;
-  const nYellow = columns.filter(c => c.severity === 'yellow').length;
+  let nRed = 0, nYellow = 0;
+  for (const c of columns) {
+    if      (c.severity === PC_BUCKET_RED)    nRed++;
+    else if (c.severity === PC_BUCKET_YELLOW) nYellow++;
+  }
   return (
     <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 w-[420px] max-w-[80vw]">
       <div className="bg-red-950/80 backdrop-blur-sm border border-red-700/60 rounded-xl shadow-lg overflow-hidden">

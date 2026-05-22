@@ -16,23 +16,34 @@ from backend.services.columns.flags import (
 # emitted into review.json entries, and (later) sorted on in the EditPanel.
 KEY_PLACEMENT_CONFIDENCE: str = "placement_confidence"
 
-# Colour-bucket thresholds. Drive the glTF column colour and the review-
-# banner row tint (mirrored on the frontend at `constants/flags.js`).
+# Colour-bucket thresholds + names. Drive the glTF column colour and the
+# review-banner row tint (mirrored on the frontend at `constants/flags.js`).
 # Boundary at 0.98 (not 1.0) lets a near-perfect score read as clean even
 # when one minor signal is absent.
 PC_BUCKET_RED_MAX:    float = 0.80
 PC_BUCKET_YELLOW_MAX: float = 0.98
 
+# Bucket name strings are the cross-language contract: they key
+# `_BUCKET_RGBA` in mesh.py and `ROW_STYLE` on the frontend. Rename here
+# → rename `frontend/src/constants/flags.js` in the same diff.
+PC_BUCKET_RED:    str = "red"
+PC_BUCKET_YELLOW: str = "yellow"
+PC_BUCKET_GREY:   str = "grey"
 
-def placement_bucket(pc: float) -> str:
-    """Map a 0..1 placement_confidence to a colour bucket name
-    ("red" / "yellow" / "grey"). Single source of truth for the policy
-    in both the glTF mesh builder and the frontend review banner."""
-    if pc < PC_BUCKET_RED_MAX:
-        return "red"
-    if pc < PC_BUCKET_YELLOW_MAX:
-        return "yellow"
-    return "grey"
+
+def placement_bucket(pc: float | None) -> str:
+    """Map a 0..1 placement_confidence to a bucket name. Any non-numeric
+    input (including None) collapses to grey, matching the frontend
+    `placementBucket` helper's null branch."""
+    try:
+        score = float(pc)
+    except (TypeError, ValueError):
+        return PC_BUCKET_GREY
+    if score < PC_BUCKET_RED_MAX:
+        return PC_BUCKET_RED
+    if score < PC_BUCKET_YELLOW_MAX:
+        return PC_BUCKET_YELLOW
+    return PC_BUCKET_GREY
 
 # Weights for the five-term placement_confidence formula. Promoted out of
 # the function body so retuning is a single-line diff with a clear audit
