@@ -1,9 +1,9 @@
 # Three Types of Naming Conventions
 
 This document is the single reference for the naming conventions used across the project's
-BIM and construction information. It will grow to cover **three** conventions. Only the
-first (ISO 19650) is documented at this stage; the other two are scaffolded below and will
-be filled in later.
+BIM and construction information. It covers **three** conventions — **ISO 19650** (Section 1),
+**CORENET X / IFC-SG** (Section 2), and **MOHH (MOH Holdings)** (Section 3) — all documented
+below.
 
 All examples here use **generic, vendor-neutral placeholder codes** (e.g. `PRJ`, `ABC`,
 `ZZ`, `DR`, `A`, `0001`). Replace them with your project's agreed codes when applying the
@@ -434,10 +434,13 @@ structure is:
 [Project]-[Originator]-[Volume/System]-[Location]-[Type]-[Role]-[Classification]-[Number]-[Suitability]-[Revision]
 ```
 
-This reuses the ISO 19650 code families in **Section 1.4** (Type, Role / Discipline, Level /
-Location, Volume) and adds a **Classification** field (e.g. Uniclass-aligned) plus explicit
-**Suitability** and **Revision** (Section 1.6). Common discipline / role codes on healthcare
-projects: `A` Architectural, `S` Structural, `M` Mechanical, `E` Electrical, `P` Plumbing.
+This **builds on** the ISO 19650 code families in **Section 1.4** (Type, Role / Discipline,
+Level / Location, Volume), adds a **Classification** field (e.g. Uniclass-aligned), and uses
+explicit **Suitability** and **Revision** (Section 1.6). Some codes are **adapted for healthcare
+practice and may differ from §1.4** — confirm the authoritative set in your project EIR. Common
+discipline / role codes on healthcare projects: `A` Architectural, `S` Structural, `M` Mechanical,
+`E` Electrical, `P` Plumbing — note `P` here means **Plumbing**, whereas the base ISO 19650 list
+in §1.4 uses `P` for **Public health**.
 
 > This is a representative structure, **not** an officially published "MOHH" string — confirm the
 > exact fields, codes and separator in your project EIR.
@@ -477,10 +480,10 @@ MLP1-A-FP-02-01-A
 CDE deliverable (ISO 19650-based):
 
 ```
-PRJ-ABC-ZZ-L02-DRW-A-CL01-0001-S2-P01
+PRJ-ABC-ZZ-02-DR-A-CL01-0001-S2-P01
 ```
 
-In order: Project `PRJ`, Originator `ABC`, Volume `ZZ`, Location `L02`, Type `DRW` (Drawing),
+In order: Project `PRJ`, Originator `ABC`, Volume `ZZ`, Location `02`, Type `DR` (Drawing),
 Role `A` (Architectural), Classification `CL01` (Uniclass-aligned), Number `0001`, Suitability
 `S2`, Revision `P01`.
 
