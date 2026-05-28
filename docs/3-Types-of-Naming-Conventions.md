@@ -15,7 +15,7 @@ convention.
 |---|------------|-------|--------|
 | 1 | **ISO 19650** | International information-management / file-container naming | Documented below |
 | 2 | **CORENET X — Regulatory IFC-SG schema (IFC4)** | Singapore BCA regulatory submission data standard | Documented below |
-| 3 | **MOHH (MOH Holdings)** | Naming convention for (healthcare) construction projects | To be documented |
+| 3 | **MOHH (MOH Holdings)** | Naming convention for (healthcare) construction projects | Documented below |
 
 ---
 
@@ -356,6 +356,142 @@ Related BIM references:
 
 ## 3. MOHH (MOH Holdings) Naming Convention
 
-> **Status: to be documented.**
-> Scope: the MOH Holdings naming convention for (healthcare) construction projects.
-> Content to be added in a later update.
+### 3.1 Overview
+
+MOH Holdings (MOHH) is the holding company of Singapore's public-healthcare clusters — the
+National University Health System (NUHS), NHG Health, and Singapore Health Services (SingHealth)
+— and is the infrastructure owner that builds the public healthcare estate (acute and community
+hospitals, polyclinics, and the like).
+
+On 9 December 2025 MOHH launched the **Healthcare Facility Design Standards (HFDS)**, Singapore's
+first national framework for planning, designing and building healthcare spaces. HFDS is one of
+three pillars that streamline hospital delivery:
+
+1. **Healthcare Facility Design Standardisation (HFDS)** — standardised, optimised layouts and
+   documentation; enables prefabrication (a "Kit-of-Parts" approach).
+2. **Early Contractor Involvement (ECI)** — brings the contractor in early to improve buildability.
+3. **Streamlined Project Review** — shorter review timelines and expedited approvals.
+
+**Tengah General & Community Hospital (TGCH)** is the first project to fully adopt HFDS.
+
+> **Important:** HFDS standardises *design*, not file names. MOHH projects do **not** define a
+> unique MOHH file-naming code. Naming is governed by Singapore's national standards, layered as
+> set out in §3.2.
+
+### 3.2 Standards that govern MOHH naming
+
+| Concern | Governed by |
+|---------|-------------|
+| CDE / deliverable container naming | **ISO 19650** / Singapore BIM Guide (see Section 1) |
+| Regulatory submission file naming (CAD & BIM) | **URA DC-Connect** naming convention (§3.3) |
+| Model **content** (information requirements) | **BCA Model Content Requirements (MCR)** — Healthcare typology (§3.5) |
+| Regulatory submission platform / data schema | **CORENET X / IFC-SG** (see Section 2) |
+| The exact project / author / type codes | the project **Employer's Information Requirements (EIR)** + URA submission guidelines |
+
+### 3.3 URA DC-Connect file naming (regulatory submissions)
+
+For files submitted for regulatory approval, URA's DC-Connect defines two official naming
+structures. The full standardised acronym lists live in URA's CAD / BIM e-submission guidelines;
+the field order below is the published structure.
+
+**CAD files**
+
+```
+Project Identification - Author - Types of Work - Level/View Plane - Zone/Block - Version
+```
+
+| Field | Meaning | Example |
+|-------|---------|---------|
+| Project Identification | User-defined project reference | `MLP1` (Merlion Park Project) |
+| Author | Who created the file | `A` (Architect) |
+| Types of Work | Information shown on the plan | `SP` Site Plan, `FP` Floor Plan, … |
+| Level / View Plane | Level or view represented | `02` 2nd storey, `A` Attic, `BB` Section BB, `NE` NE elevation |
+| Zone or Block | Zone / block represented | `01` Block 1, `A1` Zone A1 |
+| Version | Submission version | `A` 1st, `B` 2nd, `C` 3rd submission |
+
+**BIM files**
+
+```
+Project ID - Author - Model Part - Submission Version - Software Version - Additional Information
+```
+
+| Field | Meaning | Limit |
+|-------|---------|-------|
+| Project ID | User-defined project reference number | ≤ 6 chars |
+| Author | Individual / company / organisation | ≤ 2 chars |
+| Model Part | Zones / blocks / levels / trades in the file | ≤ 6 chars |
+| Submission Version | Version submitted to each agency (`A`, `B`, …) | ≤ 1 char |
+| Software Version | Last 3 characters of the authoring software version | ≤ 3 chars |
+| Additional Information | User-defined; e.g. `MAIN` for the federated model | ≤ 6 chars |
+
+### 3.4 CDE / deliverable naming (ISO 19650-based)
+
+For project-team deliverables in the Common Data Environment, MOHH projects use **ISO 19650**
+container naming (Section 1), commonly extended with a classification field. A representative
+structure is:
+
+```
+[Project]-[Originator]-[Volume/System]-[Location]-[Type]-[Role]-[Classification]-[Number]-[Suitability]-[Revision]
+```
+
+This reuses the ISO 19650 code families in **Section 1.4** (Type, Role / Discipline, Level /
+Location, Volume) and adds a **Classification** field (e.g. Uniclass-aligned) plus explicit
+**Suitability** and **Revision** (Section 1.6). Common discipline / role codes on healthcare
+projects: `A` Architectural, `S` Structural, `M` Mechanical, `E` Electrical, `P` Plumbing.
+
+> This is a representative structure, **not** an officially published "MOHH" string — confirm the
+> exact fields, codes and separator in your project EIR.
+
+### 3.5 MOHH-specific requirements
+
+- **Schedule of Accommodation (SoA) & RoomBook.** Healthcare projects are room-data-intensive.
+  Room codes and designations must be tracked consistently across the BIM models and the RoomBook
+  deliverables, aligned to the project's Schedule of Accommodation.
+- **Model content — BCA MCR (Healthcare typology).** The **Model Content Requirements** (which
+  MOHH co-developed with JTC, HDB, LTA and Lendlease) stipulate the BIM *information* required at
+  each project stage for the Healthcare typology, with classification (e.g. Uniclass). MCR governs
+  model **content**, not file naming.
+- **IFC / CORENET X compliance.** Models must export cleanly to **IFC-SG** for CORENET X
+  submission (see Section 2) — correct IFC entities, property sets and classifications.
+- **Tooling.** BIM authoring tools can auto-generate compliant names — e.g. Bentley AECOsim
+  Building Designer includes a **BCA Naming Utility** that generates file / model / view names to
+  the BCA convention from a configurable rules file.
+
+### 3.6 Examples (illustrative)
+
+Regulatory CAD file (URA DC-Connect structure):
+
+```
+MLP1-A-FP-02-01-A
+```
+
+| Segment | Field | Meaning |
+|---------|-------|---------|
+| `MLP1` | Project Identification | Project reference |
+| `A` | Author | Architect |
+| `FP` | Types of Work | Floor Plan |
+| `02` | Level / View Plane | 2nd storey |
+| `01` | Zone / Block | Block 1 |
+| `A` | Version | 1st submission |
+
+CDE deliverable (ISO 19650-based):
+
+```
+PRJ-ABC-ZZ-L02-DRW-A-CL01-0001-S2-P01
+```
+
+In order: Project `PRJ`, Originator `ABC`, Volume `ZZ`, Location `L02`, Type `DRW` (Drawing),
+Role `A` (Architectural), Classification `CL01` (Uniclass-aligned), Number `0001`, Suitability
+`S2`, Revision `P01`.
+
+> Exact format, separators and code lists are set by the URA submission guidelines and the project
+> EIR — treat the above as illustrative.
+
+### 3.7 Authoritative sources
+
+- [URA — Proper naming of BIM/CAD files (DC-Connect)](https://www.ura.gov.sg/Corporate/Guidelines/Development-Control/DC-Connect/Proper-naming-of-BIM-CAD-files)
+- [BCA — Model Content Requirements (MCR)](https://go.gov.sg/mcr) · [BCA corporate site](https://www1.bca.gov.sg/)
+- [MOHH — Healthcare Facility Design Standards (HFDS)](https://www.mohh.com.sg/news-events/healthcare-facility-design-standards) — and the MOHH press release *"Beyond Blueprints: Redefining How Hospitals Are Built"* (9 Dec 2025).
+- [Singapore BIM Guide V2](https://www.corenet.gov.sg/media/586132/Singapore-BIM-Guide_V2.pdf) — file-naming and model-structure reference.
+- [Bentley AECOsim — BCA Naming Utility](https://docs.bentley.com/LiveContent/web/AECOsim%20Building%20Designer%20Help-v5/en/GUID-F6A06EED-DF84-471D-B3AD-A101FE41AE0A.html)
+- Cross-reference: **Section 1 (ISO 19650)** and **Section 2 (CORENET X / IFC-SG)** of this document.
