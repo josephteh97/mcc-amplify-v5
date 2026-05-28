@@ -228,7 +228,7 @@ states that models must have:
 - valid **IFC+SG classifications**.
 
 > The IFC+SG parameter and classification set is extensive and version-controlled. Do not
-> hard-code it here — use the official **IFC-SG Resource Toolkit** and mapping file (see §2.8).
+> hard-code it here — use the official **IFC+SG Resource Kit** and mapping file (see §2.8).
 
 ### 2.3 File naming — defined in the BEP, per the Singapore BIM Guide
 
@@ -349,7 +349,7 @@ Related BIM references:
 
 - **CORENET X Good Practices Guidebook** (BCA, First Edition, Dec 2025) — source for the §2.5 federation and storey / FFL / GUID guidance.
 - [BCA — Essential Guide for BIM Execution Plan (BEP)](https://info.corenet.gov.sg/docs/default-source/bim-guides/essential/essential-guide-bep.pdf) — Section E: the QP confirms the File Naming Convention and Model Structure.
-- **Singapore BIM Guide** (BCA) — the authoritative file-naming and model-structure reference.
+- [Singapore BIM Guide V2](https://info.corenet.gov.sg/media/586132/Singapore-BIM-Guide_V2.pdf) (BCA) — the authoritative file-naming and model-structure reference.
 - **IFC+SG Resource Kit** — technical templates and mapping files for building IFC+SG models (via the CORENET X website above).
 
 ---
@@ -392,7 +392,8 @@ three pillars that streamline hospital delivery:
 
 For files submitted for regulatory approval, URA's DC-Connect defines two official naming
 structures. The full standardised acronym lists live in URA's CAD / BIM e-submission guidelines;
-the field order below is the published structure.
+the field order below is the published structure (the exact field delimiter is specified in those
+guidelines; the hyphens shown here are illustrative).
 
 **CAD files**
 
@@ -484,7 +485,7 @@ PRJ-ABC-ZZ-02-DR-A-CL01-0001-S2-P01
 ```
 
 In order: Project `PRJ`, Originator `ABC`, Volume `ZZ`, Location `02`, Type `DR` (Drawing),
-Role `A` (Architectural), Classification `CL01` (Uniclass-aligned), Number `0001`, Suitability
+Role `A` (Architectural), Classification `CL01` (placeholder classification code, e.g. Uniclass), Number `0001`, Suitability
 `S2`, Revision `P01`.
 
 > Exact format, separators and code lists are set by the URA submission guidelines and the project
@@ -495,6 +496,6 @@ Role `A` (Architectural), Classification `CL01` (Uniclass-aligned), Number `0001
 - [URA — Proper naming of BIM/CAD files (DC-Connect)](https://www.ura.gov.sg/Corporate/Guidelines/Development-Control/DC-Connect/Proper-naming-of-BIM-CAD-files)
 - [BCA — Model Content Requirements (MCR)](https://go.gov.sg/mcr) · [BCA corporate site](https://www1.bca.gov.sg/)
 - [MOHH — Healthcare Facility Design Standards (HFDS)](https://www.mohh.com.sg/news-events/healthcare-facility-design-standards) — and the MOHH press release *"Beyond Blueprints: Redefining How Hospitals Are Built"* (9 Dec 2025).
-- [Singapore BIM Guide V2](https://www.corenet.gov.sg/media/586132/Singapore-BIM-Guide_V2.pdf) — file-naming and model-structure reference.
+- [Singapore BIM Guide V2](https://info.corenet.gov.sg/media/586132/Singapore-BIM-Guide_V2.pdf) — file-naming and model-structure reference.
 - [Bentley AECOsim — BCA Naming Utility](https://docs.bentley.com/LiveContent/web/AECOsim%20Building%20Designer%20Help-v5/en/GUID-F6A06EED-DF84-471D-B3AD-A101FE41AE0A.html)
 - Cross-reference: **Section 1 (ISO 19650)** and **Section 2 (CORENET X / IFC-SG)** of this document.
