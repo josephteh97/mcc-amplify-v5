@@ -18,6 +18,7 @@ const USER_ID = (() => {
 //   gemma3_it: 'Gemma 3',
 // };
 
+// show the desired name for the user
 const MODEL_SHORT = {
   gemma3_it: 'MCC LLM 3',
   qwen3_vl: 'MCC VLM 3'
