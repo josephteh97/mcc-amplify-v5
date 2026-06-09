@@ -34,6 +34,7 @@ class YoloDetectionAgent(DetectionAgent):
         min_side: int = 10,
         max_side: int = 80,
         imgsz: int | None = None,
+        conf: float = 0.25,
     ):
         self.element_type = element_type
         self._yolo = yolo_model
@@ -43,6 +44,7 @@ class YoloDetectionAgent(DetectionAgent):
             "min_side":       min_side,
             "max_side":       max_side,
             "imgsz":          imgsz,
+            "conf":           conf,
         }
 
     async def detect(self, ctx: DetectionContext) -> list[dict]:

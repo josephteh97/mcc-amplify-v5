@@ -55,9 +55,11 @@ from backend.services.vision_comparator import VisionComparator
 from backend.services.detection_agents import (
     DetectionContext,
     GridDetectionAgent,
+    ColumnDetectionAgent,
     YoloDetectionAgent,
     UntrainedDetectionAgent,
 )
+from backend.services.cnn_classifier import load_cnn
 
 # ── Intelligence layer ────────────────────────────────────────────────────────
 from backend.services.intelligence.type_resolver import resolve_types
@@ -127,8 +129,10 @@ class PipelineOrchestrator:
 
         # ── Detection agents (one per structural element type) ────────────────
         self.grid_agent               = GridDetectionAgent(self.grid_detector)
-        self.column_agent             = YoloDetectionAgent(
-            load_yolo(weights / "column-detect.pt"), "column",
+        self.column_agent             = ColumnDetectionAgent(
+            primary_yolo_model=load_yolo(weights / "column-detect.pt"),
+            rescue_yolo_model=load_yolo(weights / "column_rescue.pt"),
+            cnn_model=load_cnn(weights / "column_classifier.pt"),
         )
         self.structural_framing_agent = YoloDetectionAgent(
             load_yolo(weights / "structural-framing-detect.pt"), "structural_framing",
