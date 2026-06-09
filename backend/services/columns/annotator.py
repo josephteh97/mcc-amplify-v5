@@ -109,7 +109,7 @@ def annotate_columns(
     -------
     Updated detections dict with annotated columns.
     """
-    _SAFE_DEFAULT_MM = 800.0
+    _SAFE_DEFAULT_MM = 1200.0      # default size of column
 
     text_items = vector_data.get("text", [])
     page_rect  = vector_data.get("page_rect", [0, 0, 595, 842])
