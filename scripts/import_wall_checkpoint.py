@@ -59,11 +59,16 @@ def sync_sam_weights(source_dir: Path) -> None:
         return
     for sam in sams:
         dest = WEIGHTS_DIR / sam.name
-        if dest.exists() and dest.stat().st_size == sam.stat().st_size:
-            print(f"SAM already in place: {dest.name}")
-            continue
+        src_stat = sam.stat()
+        # copy2 preserves mtime, so size+mtime equality means "same file" —
+        # cheap (two stats) yet catches a replaced source, unlike size alone.
+        if dest.exists():
+            dst_stat = dest.stat()
+            if (dst_stat.st_size, dst_stat.st_mtime) == (src_stat.st_size, src_stat.st_mtime):
+                print(f"SAM already in place: {dest.name}")
+                continue
         shutil.copy2(sam, dest)
-        print(f"Synced SAM weight -> {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
+        print(f"Synced SAM weight -> {dest} ({src_stat.st_size / 1e6:.1f} MB)")
 
 
 def newest_checkpoint(source_dir: Path, pattern: str) -> Path:
@@ -103,7 +108,8 @@ def main() -> None:
                         help="glob for checkpoint files (default: *.pt)")
     args = parser.parse_args()
 
-    src = newest_checkpoint(args.source.expanduser(), args.pattern)
+    source = args.source.expanduser()
+    src = newest_checkpoint(source, args.pattern)
     print(f"Newest checkpoint: {src} "
           f"(mtime {datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec='seconds')})")
 
@@ -129,7 +135,7 @@ def main() -> None:
     print(f"Provenance -> {meta_path}")
     print(f"SHA256: {digest}")
 
-    sync_sam_weights(args.source.expanduser())
+    sync_sam_weights(source)
 
 
 if __name__ == "__main__":
