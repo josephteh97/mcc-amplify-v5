@@ -452,7 +452,7 @@ mcc-amplify-v5/
 |   |   |   └-- gltf_exporter.py            <- Writes .glb (Z-up to Y-up rotation; renders construction joints)
 |   |   |-- corrections_logger.py           <- Logs human corrections for YOLO retraining
 |   |   └-- vision_comparator.py            <- Vision-based diff for Revit feedback
-|   |-- ml/weights/                     <- (user-supplied) place column-detect.pt, structural-framing-detect.pt and slab-detect.pt here; wall_unet.pt arrives via scripts/import_wall_checkpoint.py; see Troubleshooting
+|   |-- ml/weights/                     <- ALL model weights, flat (gitignored, per-machine): column-detect.pt, structural-framing-detect.pt, slab-detect.pt user-supplied; wall_unet.pt (+ meta) and sam_vit_b_01ec64.pth arrive via scripts/import_wall_checkpoint.py; see Troubleshooting
 |   └-- utils/
 |       |-- api_keys.py                <- Key resolution (env var -> .txt file)
 |       |-- file_handler.py            <- Upload file handling

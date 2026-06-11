@@ -11,11 +11,14 @@ Usage (run from the project root):
     python scripts/import_wall_checkpoint.py
     python scripts/import_wall_checkpoint.py --source ~/Documents/wall-detector/models
 
-Output:
+Output (all local-only — every file in ml/weights/ is gitignored):
     backend/ml/weights/wall_unet.pt         — the checkpoint (copied verbatim)
     backend/ml/weights/wall_unet.meta.json  — provenance: source path/mtime,
                                               SHA256, import timestamp, and the
                                               checkpoint's architecture metadata
+    backend/ml/weights/sam_*.pth            — synced alongside when present in
+                                              the source dir (wall labeling
+                                              tooling; not loaded by the pipeline)
 
 The checkpoint must be a dict with at least {encoder_name, state_dict} whose
 state_dict rebuilds and strictly loads into smp.Unet — anything else is a
@@ -41,6 +44,26 @@ DEFAULT_SOURCE = Path.home() / "Documents" / "wall-detector" / "models"
 def fail(msg: str) -> None:
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def sync_sam_weights(source_dir: Path) -> None:
+    """Copy SAM weights (wall labeling tooling) into ml/weights when present.
+
+    Advisory only — SAM is never loaded by the v5 pipeline, so absence is a
+    note, not a failure. Keeps all wall-related weights in the one canonical
+    weights folder.
+    """
+    sams = sorted(source_dir.glob("sam_*.pth"))
+    if not sams:
+        print("No sam_*.pth in source dir — skipping SAM sync")
+        return
+    for sam in sams:
+        dest = WEIGHTS_DIR / sam.name
+        if dest.exists() and dest.stat().st_size == sam.stat().st_size:
+            print(f"SAM already in place: {dest.name}")
+            continue
+        shutil.copy2(sam, dest)
+        print(f"Synced SAM weight -> {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
 
 
 def newest_checkpoint(source_dir: Path, pattern: str) -> Path:
@@ -105,6 +128,8 @@ def main() -> None:
     print(f"Imported -> {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
     print(f"Provenance -> {meta_path}")
     print(f"SHA256: {digest}")
+
+    sync_sam_weights(args.source.expanduser())
 
 
 if __name__ == "__main__":

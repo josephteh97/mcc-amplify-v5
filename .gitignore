@@ -221,6 +221,7 @@ _ReSharper*/
 # Model weights directory
 **/weights/*.pt
 **/weights/*.pth
+**/weights/*.meta.json
 **/models/*.pt
 **/models/*.pth
 
