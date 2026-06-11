@@ -12,6 +12,7 @@ normalization — this must match training exactly.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,15 @@ from loguru import logger
 def to_float01(gray: np.ndarray) -> np.ndarray:
     """Normalize a uint8 grayscale image to float32 in [0, 1]."""
     return gray.astype(np.float32) / 255.0
+
+
+def sha256_file(path: str | Path) -> str:
+    """Chunked SHA256 of a file — shared by the import script and the agent's gate."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def build_unet(encoder_name: str, in_channels: int = 1):
@@ -47,8 +57,9 @@ def pick_device() -> str:
 def load_wall_model(checkpoint_path: str | Path, device: str | None = None):
     """Rebuild the architecture from the checkpoint's own metadata and load weights.
 
-    Returns (model, checkpoint_meta_dict). Raises on any mismatch — the caller
-    (the agent's phase gate) decides how the failure surfaces.
+    Returns (model, checkpoint_meta_dict). Raises on any mismatch — callers
+    (the agent's phase gate, the import script) decide how the failure surfaces.
+    This is the single source of truth for "is this a valid wall checkpoint?".
     """
     import torch
 

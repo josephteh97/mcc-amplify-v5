@@ -259,6 +259,9 @@ class PipelineOrchestrator:
                     job_id, "wall_overlay.png", self.wall_agent.last_artifacts["overlay"])
                 self._save_job_checkpoint(
                     job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
+                # Free ~0.5 GB of full-resolution arrays — the agent instance
+                # lives for the orchestrator's lifetime.
+                self.wall_agent.last_artifacts = {}
 
             _det_counts: dict[str, int] = {}
             for _dets, _lbl in (
@@ -825,12 +828,12 @@ class PipelineOrchestrator:
             if filename.endswith(".json"):
                 with open(dest, "w") as f:
                     json.dump(data, f, default=str)
-            elif filename.endswith(".jpg"):
+            elif filename.endswith((".jpg", ".png")):
                 from PIL import Image as _PIL
-                _PIL.fromarray(data).save(str(dest), format="JPEG", quality=85)
-            elif filename.endswith(".png"):
-                from PIL import Image as _PIL
-                _PIL.fromarray(data).save(str(dest), format="PNG")
+                if filename.endswith(".jpg"):
+                    _PIL.fromarray(data).save(str(dest), format="JPEG", quality=85)
+                else:
+                    _PIL.fromarray(data).save(str(dest), format="PNG")
         except Exception as e:
             logger.warning(f"Checkpoint save failed ({filename}): {e}")
 

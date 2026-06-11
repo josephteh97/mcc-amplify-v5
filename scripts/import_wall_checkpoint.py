@@ -23,7 +23,6 @@ hard failure and nothing is written.
 """
 
 import argparse
-import hashlib
 import json
 import shutil
 import sys
@@ -31,6 +30,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from backend.services.walls.unet import sha256_file  # noqa: E402
+
 WEIGHTS_DIR = PROJECT_ROOT / "backend" / "ml" / "weights"
 DEFAULT_SOURCE = Path.home() / "Documents" / "wall-detector" / "models"
 
@@ -38,14 +41,6 @@ DEFAULT_SOURCE = Path.home() / "Documents" / "wall-detector" / "models"
 def fail(msg: str) -> None:
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(1)
-
-
-def sha256_of(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def newest_checkpoint(source_dir: Path, pattern: str) -> Path:
@@ -58,45 +53,22 @@ def newest_checkpoint(source_dir: Path, pattern: str) -> Path:
 
 
 def validate_checkpoint(path: Path) -> dict:
-    """Load the checkpoint and prove it rebuilds + strictly loads into smp.Unet.
+    """Prove the checkpoint rebuilds + strictly loads, using the exact loader
+    the pipeline agent uses (single source of truth in walls/unet.py).
 
     Returns the architecture metadata for the meta file.
     """
-    import torch
-    import segmentation_models_pytorch as smp
+    from backend.services.walls.unet import load_wall_model
 
-    ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
-    if not isinstance(ckpt, dict):
-        fail(f"{path.name} is not a dict checkpoint (got {type(ckpt).__name__}); "
-             "expected {encoder_name, in_channels, state_dict, ...}")
-    missing = [k for k in ("encoder_name", "state_dict") if k not in ckpt]
-    if missing:
-        fail(f"{path.name} is missing required key(s) {missing}; "
-             f"found keys: {sorted(ckpt.keys())}")
-
-    encoder_name = ckpt["encoder_name"]
-    in_channels = int(ckpt.get("in_channels", 1))
-    net = smp.Unet(
-        encoder_name=encoder_name,
-        encoder_weights=None,
-        in_channels=in_channels,
-        classes=1,
-        activation=None,
-    )
     try:
-        net.load_state_dict(ckpt["state_dict"], strict=True)
-    except RuntimeError as e:
-        fail(f"state_dict does not strictly load into "
-             f"smp.Unet({encoder_name!r}, in_channels={in_channels}): {e}")
+        model, meta = load_wall_model(path, device="cpu")
+    except Exception as e:
+        fail(str(e))
 
-    n_params = sum(p.numel() for p in net.parameters())
-    print(f"Validated: smp.Unet({encoder_name!r}, in_channels={in_channels}), "
-          f"{n_params:,} params")
-    return {
-        "encoder_name": encoder_name,
-        "in_channels": in_channels,
-        "model_checkpoint_id": ckpt.get("model_checkpoint_id", "unknown"),
-    }
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Validated: smp.Unet({meta['encoder_name']!r}, "
+          f"in_channels={meta['in_channels']}), {n_params:,} params")
+    return {k: meta[k] for k in ("encoder_name", "in_channels", "model_checkpoint_id")}
 
 
 def main() -> None:
@@ -117,7 +89,7 @@ def main() -> None:
     WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
     dest = WEIGHTS_DIR / "wall_unet.pt"
     shutil.copy2(src, dest)
-    digest = sha256_of(dest)
+    digest = sha256_file(dest)
 
     meta = {
         "source_path": str(src),

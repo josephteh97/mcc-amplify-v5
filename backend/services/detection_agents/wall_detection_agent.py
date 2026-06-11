@@ -33,6 +33,7 @@ from loguru import logger
 
 from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
 from backend.services.walls.thickness import thickness_is_confident
+from backend.services.walls.unet import sha256_file
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
 from .base import DetectionAgent, DetectionContext
 
@@ -40,14 +41,6 @@ IMPORT_HINT = "run `python scripts/import_wall_checkpoint.py` to (re)import the 
 
 # Kept alongside the other pipeline artefact trees (data/jobs, data/models).
 CACHE_DIR = Path("data/cache/walls")
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 class WallDetectionAgent(DetectionAgent):
@@ -59,6 +52,7 @@ class WallDetectionAgent(DetectionAgent):
         self.checkpoint_path = Path(weights_dir) / "wall_unet.pt"
         self.meta_path = Path(weights_dir) / "wall_unet.meta.json"
         self.config = config or WallConfig()
+        self._cfg_hash = self.config.config_hash()
         self._segmenter: WallSegmenter | None = None
         self._checkpoint_sha: str | None = None
         self.last_artifacts: dict = {}
@@ -80,7 +74,7 @@ class WallDetectionAgent(DetectionAgent):
                 f"Wall checkpoint provenance missing: {self.meta_path} — {IMPORT_HINT}"
             )
         meta = json.loads(self.meta_path.read_text())
-        actual = _sha256_file(self.checkpoint_path)
+        actual = sha256_file(self.checkpoint_path)
         expected = meta.get("sha256")
         if actual != expected:
             raise RuntimeError(
@@ -110,20 +104,25 @@ class WallDetectionAgent(DetectionAgent):
     # ── Detection ──────────────────────────────────────────────────────────
 
     async def detect(self, ctx: DetectionContext) -> list[dict]:
-        await asyncio.to_thread(self._ensure_model)
+        # The whole detection path is CPU/GPU-bound (grayscale conversion,
+        # 140-MP hashing, inference, vectorize, overlay) — keep it all off
+        # the event loop in one hop.
+        return await asyncio.to_thread(self._detect_sync, ctx.image)
 
-        gray = cv2.cvtColor(ctx.image, cv2.COLOR_RGB2GRAY)
-        image_sha = hashlib.sha256(gray.tobytes()).hexdigest()
-        cfg_hash = self.config.config_hash()
-        cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{cfg_hash[:8]}"
+    def _detect_sync(self, image: np.ndarray) -> list[dict]:
+        self._ensure_model()
 
-        cached = self._cache_load(cache_key, ctx.image)
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        image_sha = hashlib.sha256(np.ascontiguousarray(gray)).hexdigest()
+        cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
+
+        cached = self._cache_load(cache_key, image)
         if cached is not None:
             logger.info("WallDetectionAgent: cache hit ({}) — inference skipped", cache_key)
             return cached
 
-        mask = await asyncio.to_thread(segment_plan, gray, self._segmenter, self.config)
-        traces, junctions = await asyncio.to_thread(vectorize_mask, mask, self.config)
+        mask = segment_plan(gray, self._segmenter, self.config)
+        traces, junctions = vectorize_mask(mask, self.config)
 
         detections = []
         segments_out = []
@@ -165,14 +164,14 @@ class WallDetectionAgent(DetectionAgent):
             "checkpoint_sha256":   self._checkpoint_sha,
             "model_checkpoint_id": self._segmenter.model_checkpoint_id,
             "image_sha256":        image_sha,
-            "config_hash":         cfg_hash,
+            "config_hash":         self._cfg_hash,
             "mask_file":           "wall_mask.png",
             "junction_count":      len(junctions),
             "segments":            segments_out,
         }
         self.last_artifacts = {
             "mask":    (mask > 0).astype(np.uint8) * 255,
-            "overlay": self._render_overlay(ctx.image, mask),
+            "overlay": self._render_overlay(image, mask),
             "results": results,
         }
         self._cache_store(cache_key, detections)
@@ -183,12 +182,16 @@ class WallDetectionAgent(DetectionAgent):
 
     @staticmethod
     def _render_overlay(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        """Semi-transparent red wall mask over the source drawing (RGB)."""
+        """Semi-transparent red wall mask over the source drawing (RGB).
+
+        Blends only the masked pixels (typically ~2% of a 140-MP sheet) —
+        a full-frame addWeighted would allocate two extra full-size copies.
+        """
         overlay = image.copy()
-        red = np.zeros_like(image)
-        red[..., 0] = 255
-        blended = cv2.addWeighted(image, 0.5, red, 0.5, 0)
-        overlay[mask > 0] = blended[mask > 0]
+        idx = mask > 0
+        px = overlay[idx].astype(np.uint16)
+        px[:, 0] += 255  # 50% toward pure red
+        overlay[idx] = (px // 2).astype(np.uint8)
         return overlay
 
     def _cache_path(self, key: str) -> Path:
@@ -217,9 +220,9 @@ class WallDetectionAgent(DetectionAgent):
     def _cache_store(self, key: str, detections: list[dict]) -> None:
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(self._cache_path(key).with_suffix(".png")),
-                        self.last_artifacts["mask"])
-            self._cache_path(key).write_text(json.dumps({
+            path = self._cache_path(key)
+            cv2.imwrite(str(path.with_suffix(".png")), self.last_artifacts["mask"])
+            path.write_text(json.dumps({
                 "detections": detections,
                 "results":    self.last_artifacts["results"],
             }))

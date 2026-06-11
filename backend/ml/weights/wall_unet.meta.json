@@ -2,7 +2,7 @@
   "source_path": "/home/jiezhi/Documents/wall-detector/models/wall_unet.pt",
   "source_mtime": "2026-06-11T07:36:55.207598+00:00",
   "sha256": "9f57daab8c3bb9e0067908ed630d86a712b0e3fcbaf3b4df78564eee68cacb22",
-  "imported_at": "2026-06-11T08:53:38.489969+00:00",
+  "imported_at": "2026-06-11T09:13:45.402521+00:00",
   "encoder_name": "resnet34",
   "in_channels": 1,
   "model_checkpoint_id": "resnet34-20260611-153655-9ec597"

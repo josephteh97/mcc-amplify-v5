@@ -6,14 +6,13 @@ consumer is `detection_agents.wall_detection_agent.WallDetectionAgent`.
 """
 from backend.services.walls.config import WallConfig
 from backend.services.walls.infer import WallSegmenter
-from backend.services.walls.unet import load_wall_model, to_float01
+from backend.services.walls.unet import load_wall_model
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
 
 __all__ = [
     "WallConfig",
     "WallSegmenter",
     "load_wall_model",
-    "to_float01",
     "segment_plan",
     "vectorize_mask",
 ]
