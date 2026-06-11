@@ -1,0 +1,228 @@
+"""
+WallDetectionAgent — UNet raster wall detection (inference-only).
+
+Pipeline per drawing:
+  validate checkpoint (hard gate) -> grayscale -> tile -> per-tile UNet infer
+  -> stitch -> vectorize (skeleton -> prune -> polylines -> segments
+  -> thickness) -> wall detection dicts.
+
+Contract notes:
+  * The phase gate HARD-FAILS (RuntimeError) on a missing/corrupt checkpoint —
+    a deliberate divergence from ColumnDetectionAgent's graceful degradation.
+    Columns have rescue stages and annotator fallbacks; walls have no other
+    raster source, and a silently skipped wall phase would masquerade as a
+    legitimate "no walls detected" result.
+  * `thickness` (px) is only emitted when the EDT estimate is confident, so
+    geometry_generator falls back to its 200 mm default otherwise.
+  * Results are cached content-addressed on (image SHA256, checkpoint SHA256,
+    config hash) under data/cache/walls/ — re-runs on unchanged inputs skip
+    model inference entirely.
+  * `last_artifacts` holds {mask, overlay, results} for the orchestrator to
+    persist into the job directory (the agent itself has no job_id).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from loguru import logger
+
+from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
+from backend.services.walls.thickness import thickness_is_confident
+from backend.services.walls.vectorize import segment_plan, vectorize_mask
+from .base import DetectionAgent, DetectionContext
+
+IMPORT_HINT = "run `python scripts/import_wall_checkpoint.py` to (re)import the trained checkpoint"
+
+# Kept alongside the other pipeline artefact trees (data/jobs, data/models).
+CACHE_DIR = Path("data/cache/walls")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class WallDetectionAgent(DetectionAgent):
+    """Three-phase wall detector: gate -> tiled UNet inference -> vectorize."""
+
+    element_type = "wall"
+
+    def __init__(self, weights_dir: Path, config: WallConfig | None = None):
+        self.checkpoint_path = Path(weights_dir) / "wall_unet.pt"
+        self.meta_path = Path(weights_dir) / "wall_unet.meta.json"
+        self.config = config or WallConfig()
+        self._segmenter: WallSegmenter | None = None
+        self._checkpoint_sha: str | None = None
+        self.last_artifacts: dict = {}
+
+    # ── Phase gate ─────────────────────────────────────────────────────────
+
+    def _validate_checkpoint(self) -> str:
+        """Verify checkpoint presence + SHA256 against the provenance meta.
+
+        Returns the verified SHA256. Raises RuntimeError on any failure —
+        the wall phase is never silently skipped.
+        """
+        if not self.checkpoint_path.exists():
+            raise RuntimeError(
+                f"Wall checkpoint missing: {self.checkpoint_path} — {IMPORT_HINT}"
+            )
+        if not self.meta_path.exists():
+            raise RuntimeError(
+                f"Wall checkpoint provenance missing: {self.meta_path} — {IMPORT_HINT}"
+            )
+        meta = json.loads(self.meta_path.read_text())
+        actual = _sha256_file(self.checkpoint_path)
+        expected = meta.get("sha256")
+        if actual != expected:
+            raise RuntimeError(
+                f"Wall checkpoint SHA256 mismatch: {self.checkpoint_path} has {actual[:16]}…, "
+                f"meta records {str(expected)[:16]}… — the file was modified or partially "
+                f"copied; {IMPORT_HINT}"
+            )
+        return actual
+
+    def _ensure_model(self) -> None:
+        """Run the gate and load the model once (architecture errors also hard-fail)."""
+        if self._segmenter is not None:
+            return
+        self._checkpoint_sha = self._validate_checkpoint()
+        try:
+            model, meta = load_wall_model(self.checkpoint_path)
+        except Exception as e:
+            raise RuntimeError(
+                f"Wall checkpoint failed to load as smp.Unet: {e} — {IMPORT_HINT}"
+            ) from e
+        self._segmenter = WallSegmenter(
+            model=model,
+            model_checkpoint_id=meta["model_checkpoint_id"],
+            device=meta["device"],
+        )
+
+    # ── Detection ──────────────────────────────────────────────────────────
+
+    async def detect(self, ctx: DetectionContext) -> list[dict]:
+        await asyncio.to_thread(self._ensure_model)
+
+        gray = cv2.cvtColor(ctx.image, cv2.COLOR_RGB2GRAY)
+        image_sha = hashlib.sha256(gray.tobytes()).hexdigest()
+        cfg_hash = self.config.config_hash()
+        cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{cfg_hash[:8]}"
+
+        cached = self._cache_load(cache_key, ctx.image)
+        if cached is not None:
+            logger.info("WallDetectionAgent: cache hit ({}) — inference skipped", cache_key)
+            return cached
+
+        mask = await asyncio.to_thread(segment_plan, gray, self._segmenter, self.config)
+        traces, junctions = await asyncio.to_thread(vectorize_mask, mask, self.config)
+
+        detections = []
+        segments_out = []
+        for i, t in enumerate(traces):
+            (x0, y0), (x1, y1) = t.centerline[0], t.centerline[-1]
+            confident = thickness_is_confident(t, self.config.thickness_max_rel_spread)
+            half = (t.thickness_px if t.thickness_px > 0 else 8.0) / 2.0
+            # Fraction of centerline samples with mask support — weakly-backed
+            # centerlines (partial detections) score lower.
+            samples = t.thickness_samples
+            confidence = round(float(np.mean([s > 0 for s in samples])), 3) if samples \
+                else self.config.infer_threshold
+
+            det = {
+                "id":         f"wall_{i}",
+                "type":       "wall",
+                "bbox":       [min(x0, x1) - half, min(y0, y1) - half,
+                               max(x0, x1) + half, max(y0, y1) + half],
+                "center":     [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+                "confidence": confidence,
+                "endpoints":  [[x0, y0], [x1, y1]],
+                "structural": False,
+            }
+            if confident:
+                det["thickness"] = t.thickness_px
+            detections.append(det)
+            segments_out.append({
+                "id":                  det["id"],
+                "endpoints":           det["endpoints"],
+                "thickness_px":        round(t.thickness_px, 1),
+                "thickness_confident": confident,
+                "length_px":           round(t.length_px, 1),
+                "orientation_deg":     round(t.orientation_deg, 1),
+                "is_orthogonal":       t.is_orthogonal,
+                "confidence":          confidence,
+            })
+
+        results = {
+            "checkpoint_sha256":   self._checkpoint_sha,
+            "model_checkpoint_id": self._segmenter.model_checkpoint_id,
+            "image_sha256":        image_sha,
+            "config_hash":         cfg_hash,
+            "mask_file":           "wall_mask.png",
+            "junction_count":      len(junctions),
+            "segments":            segments_out,
+        }
+        self.last_artifacts = {
+            "mask":    (mask > 0).astype(np.uint8) * 255,
+            "overlay": self._render_overlay(ctx.image, mask),
+            "results": results,
+        }
+        self._cache_store(cache_key, detections)
+        logger.info("WallDetectionAgent: {} wall segment(s) detected", len(detections))
+        return detections
+
+    # ── Artifacts & cache ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _render_overlay(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Semi-transparent red wall mask over the source drawing (RGB)."""
+        overlay = image.copy()
+        red = np.zeros_like(image)
+        red[..., 0] = 255
+        blended = cv2.addWeighted(image, 0.5, red, 0.5, 0)
+        overlay[mask > 0] = blended[mask > 0]
+        return overlay
+
+    def _cache_path(self, key: str) -> Path:
+        return CACHE_DIR / f"{key}.json"
+
+    def _cache_load(self, key: str, image: np.ndarray) -> list[dict] | None:
+        path = self._cache_path(key)
+        mask_path = path.with_suffix(".png")
+        if not (path.exists() and mask_path.exists()):
+            return None
+        try:
+            payload = json.loads(path.read_text())
+            mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+            if mask is None:
+                return None
+        except Exception as e:
+            logger.warning("Wall cache read failed ({}): {}", key, e)
+            return None
+        self.last_artifacts = {
+            "mask":    mask,
+            "overlay": self._render_overlay(image, mask),
+            "results": payload["results"],
+        }
+        return payload["detections"]
+
+    def _cache_store(self, key: str, detections: list[dict]) -> None:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(self._cache_path(key).with_suffix(".png")),
+                        self.last_artifacts["mask"])
+            self._cache_path(key).write_text(json.dumps({
+                "detections": detections,
+                "results":    self.last_artifacts["results"],
+            }))
+        except Exception as e:
+            # Cache is an optimisation, never a gate.
+            logger.warning("Wall cache write failed ({}): {}", key, e)

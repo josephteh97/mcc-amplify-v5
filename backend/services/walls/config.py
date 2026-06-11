@@ -1,0 +1,48 @@
+"""Tunable hyperparameters for wall-detection inference.
+
+Vendored from wall-detector's wall_runtime/config.py (training repo). Defaults
+must match the values the checkpoint was trained/validated with — tile_size in
+particular is the training tile size. `config_hash()` keys the inference cache,
+so any change here correctly invalidates cached results.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+
+
+@dataclass
+class WallConfig:
+    # --- tiling / inference ---
+    tile_size: int = 1280       # px, square tiles fed to the UNet; must match training
+    tile_overlap: int = 128     # px overlap between adjacent tiles
+    infer_threshold: float = 0.95  # probability -> binary mask (raise for fewer, more confident walls)
+
+    # --- mask cleanup ---
+    min_component_area: int = 32  # drop connected components smaller than this (px)
+
+    # --- vectorization ---
+    prune_min_length: float = 12.0        # spurs shorter than this (px) are removed
+    collinear_merge_angle_deg: float = 6.0
+    polyline_simplify_eps: float = 2.0    # Douglas-Peucker tolerance (px)
+
+    # --- junction welding ---
+    junction_weld_radius: float = 3.0
+
+    # --- orthogonal regularization ---
+    ortho_tolerance_deg: float = 12.0
+    ortho_snap_max_dist: float = 18.0
+    ortho_classify_tol_deg: float = 1.0
+
+    # --- thickness ---
+    thickness_sample_stride: int = 3
+    thickness_smooth_window: int = 5
+    # EDT thickness is only trusted when the sample spread is tight; otherwise the
+    # detection omits `thickness` and geometry_generator applies its 200 mm default.
+    thickness_max_rel_spread: float = 0.35  # IQR / median above this -> unconfident
+    min_segment_length_px: float = 20.0     # segments shorter than this are dropped
+
+    def config_hash(self) -> str:
+        payload = json.dumps(asdict(self), sort_keys=True).encode()
+        return hashlib.sha256(payload).hexdigest()

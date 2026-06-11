@@ -58,6 +58,7 @@ from backend.services.detection_agents import (
     ColumnDetectionAgent,
     YoloDetectionAgent,
     UntrainedDetectionAgent,
+    WallDetectionAgent,
 )
 from backend.services.cnn_classifier import load_cnn
 
@@ -140,7 +141,7 @@ class PipelineOrchestrator:
             max_side=300,
             imgsz=640,            # framing model trained at 640 (column at 1280)
         )
-        self.wall_agent  = UntrainedDetectionAgent("wall")    # walls extracted by fusion pipeline
+        self.wall_agent  = WallDetectionAgent(weights)        # UNet raster walls (hard-fail gate)
         self.stairs_agent = UntrainedDetectionAgent("stairs")
         self.lift_agent   = UntrainedDetectionAgent("lift")
         self.slab_agent   = UntrainedDetectionAgent("slab")
@@ -251,6 +252,13 @@ class PipelineOrchestrator:
             )
             self._save_job_checkpoint(job_id, "render.jpg", image_data["image"])
             self._save_job_checkpoint(job_id, "px_detections.json", col_dets)
+            if self.wall_agent.last_artifacts:
+                self._save_job_checkpoint(
+                    job_id, "wall_mask.png", self.wall_agent.last_artifacts["mask"])
+                self._save_job_checkpoint(
+                    job_id, "wall_overlay.png", self.wall_agent.last_artifacts["overlay"])
+                self._save_job_checkpoint(
+                    job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
 
             _det_counts: dict[str, int] = {}
             for _dets, _lbl in (
@@ -807,6 +815,7 @@ class PipelineOrchestrator:
 
         - .json files: serialised with json.dump (non-serialisable values skipped)
         - .jpg  files: numpy RGB array saved via PIL
+        - .png  files: numpy array saved via PIL (lossless — used for masks)
         Never raises — checkpoint failures must not abort the pipeline.
         """
         try:
@@ -819,6 +828,9 @@ class PipelineOrchestrator:
             elif filename.endswith(".jpg"):
                 from PIL import Image as _PIL
                 _PIL.fromarray(data).save(str(dest), format="JPEG", quality=85)
+            elif filename.endswith(".png"):
+                from PIL import Image as _PIL
+                _PIL.fromarray(data).save(str(dest), format="PNG")
         except Exception as e:
             logger.warning(f"Checkpoint save failed ({filename}): {e}")
 
@@ -891,14 +903,24 @@ class PipelineOrchestrator:
             }
 
             if el_type == "wall":
-                # Axis inferred from bounding-box aspect ratio
-                if w >= h:
-                    endpoints = [[x1, cy], [x2, cy]]
-                    thickness = h
+                if det.get("endpoints"):
+                    # WallDetectionAgent supplies the true centerline (handles
+                    # diagonal walls) and a measured thickness only when the
+                    # EDT estimate is confident — absent, geometry_generator
+                    # applies its default_wall_thickness.
+                    base["endpoints"] = det["endpoints"]
+                    if det.get("thickness"):
+                        base["thickness"] = det["thickness"]
+                    base["structural"] = det.get("structural", False)
                 else:
-                    endpoints = [[cx, y1], [cx, y2]]
-                    thickness = w
-                base.update({"endpoints": endpoints, "thickness": thickness})
+                    # Axis inferred from bounding-box aspect ratio
+                    if w >= h:
+                        endpoints = [[x1, cy], [x2, cy]]
+                        thickness = h
+                    else:
+                        endpoints = [[cx, y1], [cx, y2]]
+                        thickness = w
+                    base.update({"endpoints": endpoints, "thickness": thickness})
                 output["walls"].append(base)
 
             elif el_type == "column":

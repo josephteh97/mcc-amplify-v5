@@ -24,6 +24,8 @@ python-jose[cryptography]==3.3.0
 ultralytics==8.4.9      # YOLOv8 for element detection
 torch==2.10.0+cu128              # PyTorch (required by YOLO)
 torchvision==0.25.0+cu128       # Computer vision utilities
+segmentation-models-pytorch==0.5.0  # Wall UNet (inference-only; training in wall-detector repo)
+scikit-image==0.26.0      # Skeletonization for wall mask vectorization
 
 # ----------------
 # Computer Vision

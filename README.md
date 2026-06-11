@@ -123,7 +123,8 @@ flowchart TB
                     column-detect.pt  ✅"]
                     FRAME["Framing Agent
                     structural-framing-detect.pt  ✅"]
-                    WALL["Wall Agent  🚧"]
+                    WALL["Wall Agent
+                    wall_unet.pt  ✅ UNet"]
                     STAIR["Stairs Agent  🚧"]
                     LIFT["Lift Agent  🚧"]
                     SLAB["Slab Agent
@@ -451,7 +452,7 @@ mcc-amplify-v5/
 |   |   |   └-- gltf_exporter.py            <- Writes .glb (Z-up to Y-up rotation; renders construction joints)
 |   |   |-- corrections_logger.py           <- Logs human corrections for YOLO retraining
 |   |   └-- vision_comparator.py            <- Vision-based diff for Revit feedback
-|   |-- ml/weights/                     <- (user-supplied) place column-detect.pt, structural-framing-detect.pt and slab-detect.pt here; see Troubleshooting
+|   |-- ml/weights/                     <- (user-supplied) place column-detect.pt, structural-framing-detect.pt and slab-detect.pt here; wall_unet.pt arrives via scripts/import_wall_checkpoint.py; see Troubleshooting
 |   └-- utils/
 |       |-- api_keys.py                <- Key resolution (env var -> .txt file)
 |       |-- file_handler.py            <- Upload file handling
@@ -660,6 +661,10 @@ Key behaviours:
 **YOLO weights not found**
 - Place the trained weights at `backend/ml/weights/column-detect.pt`, `backend/ml/weights/structural-framing-detect.pt`, and `backend/ml/weights/slab-detect.pt`.
 - The pipeline continues if either is missing — affected agents return empty detections and only vector geometry is used downstream for that element type.
+
+**Wall checkpoint missing / SHA mismatch (hard failure)**
+- Walls are the exception to the graceful-degradation rule: the wall phase **aborts the job** if `backend/ml/weights/wall_unet.pt` is missing or doesn't match the SHA256 recorded in `wall_unet.meta.json`.
+- Fix: `python scripts/import_wall_checkpoint.py` (copies the newest trained checkpoint from `~/Documents/wall-detector` and rewrites the provenance meta). Training and labeling live in that standalone repo — this project is inference-only for walls.
 
 **Backend won't start**
 ```bash
