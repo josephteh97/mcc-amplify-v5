@@ -108,7 +108,20 @@ def _print_revit_warnings(job_id: str, warnings: list) -> None:
     Print Revit build warnings prominently to the terminal so they are never
     missed in a scrolling log.  Always prints a summary line so the operator
     knows warnings were checked (even when count is zero).
+
+    Accepts plain strings or WarningDetail dicts; details print their failing
+    element ids so the culprits can be located in Revit via
+    Manage → Inquiry → Select by ID.
     """
+    def _line(w) -> str:
+        if isinstance(w, dict):
+            ids = w.get("element_ids") or []
+            if ids:
+                return f"{w.get('text', '')} — element ids: {', '.join(map(str, ids))}"
+            return (f"{w.get('text', '')} (no element ids — add-in pre-v2; "
+                    "rebuild via revit_server/RevitAddin)")
+        return str(w)
+
     sep = "=" * 60
     if not warnings:
         print(f"\n{sep}")
@@ -117,16 +130,17 @@ def _print_revit_warnings(job_id: str, warnings: list) -> None:
         logger.info(f"Revit build clean — no warnings for job {job_id}.")
         return
 
+    lines = [_line(w) for w in warnings]
     print(f"\n{sep}")
     print(f"  REVIT WARNINGS  job={job_id}  →  {len(warnings)} warning(s)")
     print(sep)
-    for i, w in enumerate(warnings, 1):
-        print(f"  [{i}] {w}")
+    for i, line in enumerate(lines, 1):
+        print(f"  [{i}] {line}")
     print(f"{sep}\n", flush=True)
 
     logger.warning(
         f"Revit {len(warnings)} warning(s) for job {job_id}: "
-        + " | ".join(warnings)
+        + " | ".join(lines)
     )
 
 
@@ -236,7 +250,16 @@ class RevitClient:
                 warnings = [d["text"] for d in details]
                 self.last_warning_details = details
 
-                _print_revit_warnings(job_id, warnings)
+                _print_revit_warnings(job_id, details)
+                # Persist for post-hoc diagnosis (paste the ids into Revit's
+                # Manage → Inquiry → Select by ID to locate the elements).
+                try:
+                    _RVT_DIR.mkdir(parents=True, exist_ok=True)
+                    (_RVT_DIR / f"{job_id}_revit_warnings.json").write_text(
+                        _json.dumps(details, indent=2)
+                    )
+                except Exception as _e:
+                    logger.warning(f"Could not persist warning details: {_e}")
 
                 # Extract and cache available Revit families for the family
                 # manifest endpoint (GET /api/revit/families).
