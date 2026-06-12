@@ -45,15 +45,37 @@ def _median_smooth(samples: Sequence[float], window: int) -> np.ndarray:
     return median_filter(arr, size=win, mode="nearest")
 
 
+def sample_thickness(
+    dt: np.ndarray,
+    centerline: List[Point],
+    *,
+    stride: int = 3,
+    smooth_window: int = 5,
+) -> float:
+    """Median thickness (px) along one centerline from a precomputed EDT.
+
+    Cheap per call — used by graph_regularize for in-loop phantom/duplicate
+    decisions without re-running the full-plan distance transform.
+    """
+    smoothed = _median_smooth(_sample_along(dt, centerline, stride), smooth_window)
+    return float(np.median(smoothed)) if smoothed.size else 0.0
+
+
 def compute_thickness(
     mask: np.ndarray,
     traces: List[WallTrace],
     *,
     stride: int = 3,
     smooth_window: int = 5,
+    dt: np.ndarray | None = None,
 ) -> List[WallTrace]:
-    """Fill `thickness_px` and `thickness_samples` on each trace."""
-    dt = distance_transform_edt(mask > 0)
+    """Fill `thickness_px` and `thickness_samples` on each trace.
+
+    Pass a precomputed `dt` (EDT of mask > 0) to avoid recomputing the
+    full-plan distance transform when the caller already has it.
+    """
+    if dt is None:
+        dt = distance_transform_edt(mask > 0)
     for t in traces:
         samples = _sample_along(dt, t.centerline, stride)
         t.thickness_samples = samples

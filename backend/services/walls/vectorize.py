@@ -36,9 +36,11 @@ from backend.services.walls.polylines import (
     trace_polylines,
 )
 from backend.services.walls.prune import prune_spurs
+from scipy.ndimage import distance_transform_edt
+
 from backend.services.walls.skeleton import clean_mask, skeletonize_mask
 from backend.services.walls.stitch import stitch
-from backend.services.walls.thickness import compute_thickness
+from backend.services.walls.thickness import compute_thickness, sample_thickness
 from backend.services.walls.tiling import tile_image
 from backend.services.walls.types import JunctionPoint, WallTrace
 
@@ -65,20 +67,32 @@ def vectorize_mask(
     polylines = trace_polylines(skel)
     segments = to_segments(polylines, config.polyline_simplify_eps)
 
+    # EDT once for the whole job — the stage samples it for phantom/duplicate
+    # decisions and the final thickness measurement reuses it.
+    dt = distance_transform_edt(cleaned > 0)
+
+    def thickness_of(trace) -> float:
+        return sample_thickness(
+            dt, trace.centerline,
+            stride=config.thickness_sample_stride,
+            smooth_window=config.thickness_smooth_window,
+        )
+
     # Weld first — topology is final from here on (v5 inversion).
     traces, junctions = build_traces_and_junctions(
         segments, weld_radius=config.junction_weld_radius
     )
-    traces, junctions = graph_regularize(traces, junctions, config)
+    traces, junctions = graph_regularize(traces, junctions, config, thickness_of)
 
-    # Min-length filtering happens INSIDE graph_regularize: removing traces
-    # changes junction degrees, so it must iterate with the collapse, not
-    # run after the stage.
+    # Min-length / phantom / duplicate filtering happens INSIDE
+    # graph_regularize: removing traces changes junction degrees, so those
+    # passes must iterate with the collapse, not run after the stage.
     compute_thickness(
         cleaned,
         traces,
         stride=config.thickness_sample_stride,
         smooth_window=config.thickness_smooth_window,
+        dt=dt,
     )
     logger.info("Wall vectorize: {} traces, {} junctions", len(traces), len(junctions))
     return traces, junctions

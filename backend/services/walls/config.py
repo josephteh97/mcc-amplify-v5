@@ -35,12 +35,22 @@ class WallConfig:
     ortho_snap_max_dist: float = 18.0
     ortho_classify_tol_deg: float = 1.0
 
+    # Phantom suppression: traces measuring thinner than this are pen
+    # strokes / leaders / skeleton slivers, not walls (thinnest real wall at
+    # 1:100 / 300 DPI ≈ 12 px; stroke phantoms ≈ 3–5 px).
+    min_thickness_px: float = 6.0
+    # Parallel-duplicate suppression: a near-parallel pair whose bodies
+    # interpenetrate is a duplicate only when the smaller trace is shadowed
+    # over at least this fraction of its length (protects partial overlaps).
+    dedup_min_shadow_frac: float = 0.6
+
     # Bump when the vectorize algorithm changes output for an identical
     # config — it participates in config_hash(), so cached results from the
     # old algorithm are invalidated. v2: axis-aware junction squaring;
     # v3: topology-first graph regularization (weld first, then one
-    # consistency stage: chain collapse + classification + component solve).
-    vectorize_version: int = 3
+    # consistency stage: chain collapse + classification + component solve);
+    # v4: phantom-thickness filter + parallel-duplicate dedup in the stage.
+    vectorize_version: int = 4
 
     # --- thickness ---
     thickness_sample_stride: int = 3

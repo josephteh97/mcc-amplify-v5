@@ -40,12 +40,20 @@ Order of operations on the welded graph:
      axis component. A hairpin (both traces leaving the junction in the
      same direction) is never merged.
 
-  Steps 1–3 alternate to fixpoint: a collapse can drag a near-axis trace
-  into the classification band, needing one more solve; every collapse
-  strictly reduces the trace count, so the loop terminates. At fixpoint
-  every trace is either exactly on-axis or farther than
-  `ortho_tolerance_deg` off it — which is why the recorded flag (step 4)
-  is always truthful.
+  After each collapse, three trace-removing reductions run: min-length,
+  phantom thickness (traces thinner than `min_thickness_px` are pen
+  strokes/leaders, not walls), and parallel-duplicate dedup (two traces
+  whose bodies interpenetrate beyond joint scale describe ONE wall — the
+  thicker/longer survives; L/T corner contact and grazes are excluded by
+  the joint-scale span test). Thickness comes from an EDT sampler the
+  driver passes in (one distance transform per job).
+
+  All of it alternates to fixpoint: a collapse can drag a near-axis trace
+  into the classification band, and a removal can turn a T into a
+  collinear pair for the next collapse; every step strictly reduces the
+  trace count, so the loop terminates. At fixpoint every trace is either
+  exactly on-axis or farther than `ortho_tolerance_deg` off it — which is
+  why the recorded flag (step 4) is always truthful.
 
   4. Refresh — trace centerlines/length/orientation from final junction
      positions; `is_orthogonal` recorded from the final geometry at
@@ -55,6 +63,8 @@ from __future__ import annotations
 
 from math import hypot
 from typing import Dict, List, Tuple
+
+from loguru import logger
 
 from backend.services.walls.config import WallConfig
 from backend.services.walls.geometry import is_orthogonal, segment_angle_mod180
@@ -150,10 +160,89 @@ def _collapse_chains(
             return list(alive.values()), jmap, merged_total
 
 
+def _dedup_parallel(
+    traces: List[WallTrace],
+    thick,  # Callable[[WallTrace], float], memoized per iteration
+    config: WallConfig,
+) -> List[WallTrace]:
+    """Drop near-parallel duplicates whose bodies interpenetrate beyond joint scale.
+
+    A pair qualifies when: directions within the collinear tolerance,
+    perpendicular separation < (t1+t2)/2 (bodies overlap), longitudinal span
+    overlap > max(t1, t2) (more than an L/T corner region or a graze), and
+    the smaller trace is shadowed over ≥ `dedup_min_shadow_frac` of its
+    length. The dominant trace (thicker, then longer) survives.
+    """
+    from math import cos, hypot as _hyp, radians, sin
+
+    tol = config.collinear_merge_angle_deg
+    n_buckets = max(1, int(round(180.0 / tol)))
+
+    # Precompute per-trace geometry once.
+    recs = []
+    for t in traces:
+        (x0, y0), (x1, y1) = t.centerline[0], t.centerline[-1]
+        ang = segment_angle_mod180(((x0, y0), (x1, y1)))
+        recs.append((t, ang, x0, y0, x1, y1, _hyp(x1 - x0, y1 - y0)))
+
+    buckets: Dict[int, List] = {}
+    for r in recs:
+        buckets.setdefault(int(r[1] // tol) % n_buckets, []).append(r)
+
+    losers: set = set()
+    for b in buckets:
+        # Same bucket + the next one (wrapping) covers all pairs within tol.
+        group = buckets[b] + buckets.get((b + 1) % n_buckets, [] if n_buckets > 1 else [])
+        if len(group) < 2:
+            continue
+        # Project against the bucket's reference direction; sort by
+        # perpendicular offset so only nearby lines are compared.
+        ref = radians((b + 0.5) * tol)
+        ux, uy = cos(ref), sin(ref)
+        proj = []
+        for t, ang, x0, y0, x1, y1, length in group:
+            o = ((x0 + x1) / 2.0) * (-uy) + ((y0 + y1) / 2.0) * ux
+            lo, hi = sorted((x0 * ux + y0 * uy, x1 * ux + y1 * uy))
+            proj.append((o, lo, hi, t, ang, length))
+        proj.sort(key=lambda p: p[0])
+
+        for i in range(len(proj)):
+            o1, lo1, hi1, t1, a1, L1 = proj[i]
+            if t1.id in losers:
+                continue
+            for j in range(i + 1, len(proj)):
+                o2, lo2, hi2, t2, a2, L2 = proj[j]
+                if o2 - o1 > 60.0:   # generous max plausible (t1+t2)/2 in px
+                    break
+                if t2.id in losers or t1.id == t2.id:
+                    continue
+                d = abs(a1 - a2) % 180.0
+                if min(d, 180.0 - d) >= tol:
+                    continue
+                th1, th2 = thick(t1), thick(t2)
+                if o2 - o1 >= (th1 + th2) / 2.0:
+                    continue                       # bodies don't interpenetrate
+                overlap = min(hi1, hi2) - max(lo1, lo2)
+                if overlap <= max(th1, th2):
+                    continue                       # joint-scale contact only
+                if overlap < config.dedup_min_shadow_frac * min(L1, L2):
+                    continue                       # partial overlap — keep both
+                loser = t1 if (th1, L1) < (th2, L2) else t2
+                losers.add(loser.id)
+                if loser is t1:
+                    break
+
+    if losers:
+        logger.debug("graph_regularize: {} parallel duplicate(s) dropped", len(losers))
+        return [t for t in traces if t.id not in losers]
+    return traces
+
+
 def graph_regularize(
     traces: List[WallTrace],
     junctions: List[JunctionPoint],
     config: WallConfig,
+    thickness_of,  # Callable[[WallTrace], float] — EDT sampler from the driver
 ) -> Tuple[List[WallTrace], List[JunctionPoint]]:
     """Regularize the welded wall graph; returns the surviving traces/junctions."""
     jmap: Dict[int, JunctionPoint] = {j.id: j for j in junctions}
@@ -212,21 +301,38 @@ def graph_regularize(
             traces, jmap, config.collinear_merge_angle_deg
         )
 
-        # Min-length filter INSIDE the loop: removing a short stub can turn a
-        # T into a collinear continuation pair, which the next collapse must
-        # absorb — a filter after the stage would re-create the very kinks
-        # this stage exists to remove. Collapse runs first each iteration so
-        # short stubs in chains are rescued into longer walls before
-        # filtering. Strictly reducing, so the loop still terminates.
-        kept = [
+        # Trace-removing reductions INSIDE the loop: removing a trace changes
+        # junction degrees and can turn a T into a collinear continuation
+        # pair, which the next collapse must absorb — any of these after the
+        # stage would re-create the very kinks it exists to remove. Collapse
+        # runs first each iteration so short stubs in chains are rescued into
+        # longer walls before filtering. All strictly reducing → terminates.
+        before = len(traces)
+
+        # 1) min length
+        traces = [
             t for t in traces
             if hypot(t.centerline[-1][0] - t.centerline[0][0],
                      t.centerline[-1][1] - t.centerline[0][1])
             >= config.min_segment_length_px
         ]
-        dropped = len(kept) != len(traces)
+
+        # 2) phantom thickness — pen strokes/leaders/slivers are not walls
+        #    (thickness memoized per iteration; centerlines just synced)
+        _th_cache: Dict[int, float] = {}
+
+        def thick(t: WallTrace) -> float:
+            if t.id not in _th_cache:
+                _th_cache[t.id] = thickness_of(t)
+            return _th_cache[t.id]
+
+        traces = [t for t in traces if thick(t) >= config.min_thickness_px]
+
+        # 3) parallel duplicates — two traces describing one wall
+        traces = _dedup_parallel(traces, thick, config)
+
+        dropped = len(traces) != before
         if dropped:
-            traces = kept
             referenced = {t.start_junction_id for t in traces} | {
                 t.end_junction_id for t in traces
             }
