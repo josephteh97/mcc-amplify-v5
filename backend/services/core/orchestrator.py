@@ -693,9 +693,27 @@ class PipelineOrchestrator:
                             f"AI correction summary: {corrections.get('summary')} "
                             f"({len(corrections['corrections'])} change(s))"
                         )
-                        current_recipe = self._apply_revit_corrections(
+                        current_recipe, n_applied = self._apply_revit_corrections(
                             current_recipe, corrections, warnings_for_ai
                         )
+                        if n_applied == 0:
+                            # Every proposal was guard-skipped or invalid — the
+                            # recipe is unchanged, so another build would return
+                            # the same warnings. Stop here.
+                            logger.info(
+                                "AI proposed correction(s) but none were applied "
+                                "(guard-skipped/invalid) — accepting warnings: "
+                                f"{warnings_for_ai}"
+                            )
+                            rvt_warnings_final = revit_warnings
+                            rvt_status = "warnings_accepted"
+                            emit(observer.warn(job_id, "revit_warnings", {
+                                "attempts":       _attempt + 1,
+                                "warnings":       revit_warnings,
+                                "ai_corrections": "none_applied",
+                                "det_actions":    det_actions,
+                            }))
+                            break
                         # Persist the combined (deterministic + AI) corrections
                         with open(transaction_path, "w") as f:
                             json.dump(current_recipe, f)
@@ -975,9 +993,11 @@ class PipelineOrchestrator:
 
     def _apply_revit_corrections(
         self, recipe: dict, corrections: dict, warnings: list[str] | None = None
-    ) -> dict:
+    ) -> tuple[dict, int]:
         """
         Apply AI-suggested corrections to the transaction recipe dict.
+        Returns (patched_recipe, number_of_corrections_actually_applied) —
+        the caller stops rebuilding when nothing was applied.
 
         Each correction item:
           { "element_type": "columns", "element_index": 0,
@@ -1000,6 +1020,7 @@ class PipelineOrchestrator:
             el for kw, el in WARNING_TYPE_KEYWORDS.items() if kw in warning_text
         }
 
+        applied = 0
         for corr in corrections.get("corrections", []):
             el_type = corr.get("element_type", "")
             idx     = corr.get("element_index")
@@ -1025,12 +1046,13 @@ class PipelineOrchestrator:
             if isinstance(idx, int) and 0 <= idx < len(elements):
                 old = elements[idx].get(field)
                 elements[idx][field] = value
+                applied += 1
                 logger.info(
                     f"Correction applied: {el_type}[{idx}].{field} "
                     f"{old} → {value}"
                 )
 
-        return patched
+        return patched, applied
 
     def _validate_recipe(self, recipe: dict) -> list:
         """

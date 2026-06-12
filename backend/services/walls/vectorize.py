@@ -1,35 +1,42 @@
 """End-to-end wall inference driver: grayscale plan image -> wall traces.
 
-Adapted from wall-detector's wall_runtime/pipeline.py. Order is deliberate:
+Adapted from wall-detector's wall_runtime/pipeline.py, with one structural
+inversion (v5): junction welding runs FIRST, because welding fixes the
+topology — which endpoints are the same point — and every geometric
+consistency pass depends on that adjacency. The upstream pre-weld passes
+(`merge_collinear`, `regularize_segments`, pre-weld orthogonality flags)
+are therefore not called by this driver; `graph_regularize` establishes
+all of their invariants once, on the final graph, where welding can no
+longer invalidate them. The vendored functions remain in their modules
+untouched for upstream diffability.
+
+Order:
     tile -> per-tile binary infer -> STITCH to one full-plan mask
     -> skeletonize the stitched mask only -> prune spurs
-    -> trace polylines (split at junctions) -> segment + merge collinear
-    -> orthogonal-regularize against grid axes -> re-merge -> thickness.
+    -> trace polylines (split at junctions) -> simplify to segments
+    -> WELD (build_traces_and_junctions: topology now final)
+    -> graph_regularize (chain collapse -> classify -> component solve)
+    -> thickness -> min-length filter.
 
-Grid axes (optional) are plain pixel coordinates from v5's GridDetector
-(x_lines_px -> v_lines, y_lines_px -> h_lines); pass None to skip snapping.
 Output is pixel-space only — geometry_generator does the world transform.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 from loguru import logger
 
 from backend.services.walls.config import WallConfig
-from backend.services.walls.geometry import is_orthogonal
+from backend.services.walls.graph_regularize import graph_regularize
 from backend.services.walls.infer import WallSegmenter, segment_tiles
 from backend.services.walls.polylines import (
     build_traces_and_junctions,
-    merge_collinear,
     to_segments,
     trace_polylines,
 )
 from backend.services.walls.prune import prune_spurs
-from backend.services.walls.regularize import regularize_segments
 from backend.services.walls.skeleton import clean_mask, skeletonize_mask
-from backend.services.walls.square import square_junctions
 from backend.services.walls.stitch import stitch
 from backend.services.walls.thickness import compute_thickness
 from backend.services.walls.tiling import tile_image
@@ -49,7 +56,6 @@ def segment_plan(
 def vectorize_mask(
     mask: np.ndarray,
     config: WallConfig,
-    grid_axes: Optional[Dict[str, List[float]]] = None,
 ) -> Tuple[List[WallTrace], List[JunctionPoint]]:
     """Vectorize a full-plan binary wall mask into pixel-space wall traces."""
     cleaned = clean_mask(mask, min_area=config.min_component_area)
@@ -58,32 +64,21 @@ def vectorize_mask(
 
     polylines = trace_polylines(skel)
     segments = to_segments(polylines, config.polyline_simplify_eps)
-    segments = merge_collinear(segments, config.collinear_merge_angle_deg)
 
-    segments = regularize_segments(
-        segments,
-        grid_axes or {"v_lines": [], "h_lines": []},
-        tol_deg=config.ortho_tolerance_deg,
-        snap_max_dist=config.ortho_snap_max_dist,
-    )
-    segments = merge_collinear(segments, config.collinear_merge_angle_deg)
-
-    # Classify orthogonality on the final geometry (regularization already
-    # straightened near-orthogonal walls to exact 0/90, so a tight tolerance
-    # is correct here).
-    flags = [is_orthogonal(s, config.ortho_classify_tol_deg) for s in segments]
+    # Weld first — topology is final from here on (v5 inversion).
     traces, junctions = build_traces_and_junctions(
-        segments, flags, weld_radius=config.junction_weld_radius
+        segments, weld_radius=config.junction_weld_radius
     )
-    # Welding tilts regularized walls off-axis; square them back (v5 addition)
-    # before thickness so the EDT samples the final geometry.
-    square_junctions(traces, junctions)
+    traces, junctions = graph_regularize(traces, junctions, config)
+
+    # Min-length filtering happens INSIDE graph_regularize: removing traces
+    # changes junction degrees, so it must iterate with the collapse, not
+    # run after the stage.
     compute_thickness(
         cleaned,
         traces,
         stride=config.thickness_sample_stride,
         smooth_window=config.thickness_smooth_window,
     )
-    traces = [t for t in traces if t.length_px >= config.min_segment_length_px]
     logger.info("Wall vectorize: {} traces, {} junctions", len(traces), len(junctions))
     return traces, junctions

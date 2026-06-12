@@ -37,8 +37,10 @@ class WallConfig:
 
     # Bump when the vectorize algorithm changes output for an identical
     # config — it participates in config_hash(), so cached results from the
-    # old algorithm are invalidated. v2: axis-aware junction squaring.
-    vectorize_version: int = 2
+    # old algorithm are invalidated. v2: axis-aware junction squaring;
+    # v3: topology-first graph regularization (weld first, then one
+    # consistency stage: chain collapse + classification + component solve).
+    vectorize_version: int = 3
 
     # --- thickness ---
     thickness_sample_stride: int = 3
