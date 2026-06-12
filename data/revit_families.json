@@ -1,20 +1,11 @@
 {
   "structural_columns": [
+    "CJY_Concrete-Rectangular-Column::1200x1200mm",
     "CJY_Concrete-Rectangular-Column::300 x 450mm",
     "CJY_Concrete-Rectangular-Column::450 x 600mm",
     "CJY_Concrete-Rectangular-Column::600 x 750mm",
-    "CJY_Concrete-Rectangular-Column::C1 390x800mm",
-    "CJY_Concrete-Rectangular-Column::C1 800x600mm",
-    "CJY_Concrete-Rectangular-Column::C1A 800x800mm",
-    "CJY_Concrete-Rectangular-Column::C2 800x800mm",
+    "CJY_Concrete-Rectangular-Column::800x800mm",
     "CJY_Concrete-Rectangular-Column::C2_800 x 800 mm",
-    "CJY_Concrete-Rectangular-Column::C9 1150x800mm",
-    "CJY_Concrete-Rectangular-Column::H-C1 390x800mm",
-    "CJY_Concrete-Rectangular-Column::H-C1 800x600mm",
-    "CJY_Concrete-Rectangular-Column::H-C2 800x800mm",
-    "CJY_Concrete-Rectangular-Column::H-C9 1150x800mm",
-    "CJY_RC Round Column::C6 \u03a61130",
-    "CJY_RC Round Column::C7 \u03a61000",
     "CJY_RC Round Column::\u03a6300",
     "M_W Shapes-Column::W250X49.1",
     "M_W Shapes-Column::W250X73"
