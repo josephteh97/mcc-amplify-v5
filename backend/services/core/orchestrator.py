@@ -74,7 +74,10 @@ from backend.services.intelligence.admittance import judge as admittance_judge
 from backend.services.intelligence.admittance import ElementContext, REJECT
 from backend.services.intelligence.admittance.legend_parser import parse_legend, enrich_with_vision
 from backend.services.intelligence.recipe_sanitizer import sanitize_recipe
-from backend.services.revit_warning_handler import handle_warnings as handle_revit_warnings
+from backend.services.revit_warning_handler import (
+    WARNING_TYPE_KEYWORDS,
+    handle_warnings as handle_revit_warnings,
+)
 
 # ── Observer (fire-and-forget event bus for chat agent) ──────────────────────
 from backend.chat_agent.pipeline_observer import observer
@@ -623,9 +626,27 @@ class PipelineOrchestrator:
                         )
 
                         # ── Step 1: deterministic pattern-based handler ────────
-                        current_recipe, det_actions, unresolved = handle_revit_warnings(
-                            revit_warnings, current_recipe
+                        current_recipe, det_actions, det_accepted, unresolved = (
+                            handle_revit_warnings(revit_warnings, current_recipe)
                         )
+
+                        if det_accepted and not det_actions and not unresolved:
+                            # Every warning is known-benign — recipe untouched, so
+                            # another build would return the same warnings.
+                            # Stop here: no rebuild, no AI call.
+                            logger.info(
+                                f"Revit warnings accepted as benign — no rebuild "
+                                f"needed: {det_accepted}"
+                            )
+                            rvt_warnings_final = revit_warnings
+                            rvt_status = "warnings_accepted"
+                            emit(observer.warn(job_id, "revit_warnings", {
+                                "attempts": _attempt + 1,
+                                "warnings": revit_warnings,
+                                "accepted": det_accepted,
+                            }))
+                            break
+
                         if det_actions:
                             logger.info(
                                 f"Deterministic corrections: {len(det_actions)} fix(es) — "
@@ -644,7 +665,12 @@ class PipelineOrchestrator:
                                 continue
 
                         # ── Step 2: AI for remaining unresolved warnings ───────
-                        warnings_for_ai = unresolved if det_actions else revit_warnings
+                        # When nothing matched at all (no fixes, no accepts) pass the
+                        # full list — a matched-but-unfixable handler (e.g. join error
+                        # with no overlapping beam) relies on this fallback.
+                        warnings_for_ai = (
+                            unresolved if (det_actions or det_accepted) else revit_warnings
+                        )
                         corrections = await self.semantic_ai.analyze_revit_warnings(
                             warnings_for_ai, current_recipe
                         )
@@ -668,7 +694,7 @@ class PipelineOrchestrator:
                             f"({len(corrections['corrections'])} change(s))"
                         )
                         current_recipe = self._apply_revit_corrections(
-                            current_recipe, corrections
+                            current_recipe, corrections, warnings_for_ai
                         )
                         # Persist the combined (deterministic + AI) corrections
                         with open(transaction_path, "w") as f:
@@ -947,7 +973,9 @@ class PipelineOrchestrator:
 
         return output
 
-    def _apply_revit_corrections(self, recipe: dict, corrections: dict) -> dict:
+    def _apply_revit_corrections(
+        self, recipe: dict, corrections: dict, warnings: list[str] | None = None
+    ) -> dict:
         """
         Apply AI-suggested corrections to the transaction recipe dict.
 
@@ -957,12 +985,20 @@ class PipelineOrchestrator:
 
         Only numeric fields on known element types are patched to prevent
         the AI from corrupting structural keys like "level" or "id".
+        Additionally, when the warning text names element types, corrections
+        are scoped to those types — a wall warning can never mutate a column.
+        When no type is inferable from any warning, no scoping is applied.
         """
         import copy
         patched = copy.deepcopy(recipe)
-        allowed_types  = {"columns", "walls", "structural_framing", "stairs", "lifts", "slabs"}
+        allowed_types  = set(WARNING_TYPE_KEYWORDS.values())
         numeric_fields = {"width", "depth", "height", "thickness",
                           "elevation", "area_sqm", "sill_height"}
+
+        warning_text = " ".join(warnings or []).lower()
+        mentioned_types = {
+            el for kw, el in WARNING_TYPE_KEYWORDS.items() if kw in warning_text
+        }
 
         for corr in corrections.get("corrections", []):
             el_type = corr.get("element_type", "")
@@ -972,6 +1008,12 @@ class PipelineOrchestrator:
 
             if el_type not in allowed_types:
                 logger.debug(f"Skipping correction for unknown type '{el_type}'")
+                continue
+            if mentioned_types and el_type not in mentioned_types:
+                logger.warning(
+                    f"Skipping AI correction to '{el_type}' — the warning(s) only "
+                    f"mention {sorted(mentioned_types)}"
+                )
                 continue
             if field not in numeric_fields:
                 logger.debug(f"Skipping non-numeric field correction '{field}'")

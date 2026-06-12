@@ -35,6 +35,11 @@ class WallConfig:
     ortho_snap_max_dist: float = 18.0
     ortho_classify_tol_deg: float = 1.0
 
+    # Bump when the vectorize algorithm changes output for an identical
+    # config — it participates in config_hash(), so cached results from the
+    # old algorithm are invalidated. v2: axis-aware junction squaring.
+    vectorize_version: int = 2
+
     # --- thickness ---
     thickness_sample_stride: int = 3
     thickness_smooth_window: int = 5

@@ -29,6 +29,7 @@ from backend.services.walls.polylines import (
 from backend.services.walls.prune import prune_spurs
 from backend.services.walls.regularize import regularize_segments
 from backend.services.walls.skeleton import clean_mask, skeletonize_mask
+from backend.services.walls.square import square_junctions
 from backend.services.walls.stitch import stitch
 from backend.services.walls.thickness import compute_thickness
 from backend.services.walls.tiling import tile_image
@@ -74,6 +75,9 @@ def vectorize_mask(
     traces, junctions = build_traces_and_junctions(
         segments, flags, weld_radius=config.junction_weld_radius
     )
+    # Welding tilts regularized walls off-axis; square them back (v5 addition)
+    # before thickness so the EDT samples the final geometry.
+    square_junctions(traces, junctions)
     compute_thickness(
         cleaned,
         traces,

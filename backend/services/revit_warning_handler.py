@@ -8,13 +8,19 @@ recipe edits without an LLM call.  Any warnings it cannot handle are returned as
 
 Known patterns handled
 ──────────────────────
+  Fixes (recipe edited / rebuild wanted):
   "cannot keep elements joined"        → remove the framing element whose endpoint
                                          overlaps a column bounding box the most.
-  "identical instances in the same"    → already deduped pre-export; log only.
-  "ExternalEvent" / "Pending"          → Revit modal-dialog state; no recipe fix.
+  "ExternalEvent" / "Pending"          → Revit modal-dialog state; no recipe fix,
+                                         but the rebuild IS the retry — stays a fix.
   "one or more unresolved references"  → family not loaded; remove that element type.
   "the column is too short"            → raise column height to MIN_COLUMN_HEIGHT_MM.
   "highlights elements whose"          → Revit join-highlight alias → same as join error.
+
+  Accepted as benign (no recipe change, no rebuild, no AI):
+  "wall is slightly off axis"          → cosmetic sub-degree tilt; the vectorizer's
+                                         junction squaring prevents recurrence.
+  "identical instances in the same"    → already deduped pre-export.
 """
 from __future__ import annotations
 
@@ -27,19 +33,27 @@ from backend.services.intelligence.recipe_sanitizer import _col_centers
 
 _MIN_COLUMN_HEIGHT_MM: float = float(os.getenv("MIN_COLUMN_HEIGHT_MM", "1000"))
 
-# Explicit singular substrings used to identify element types in Revit warning text.
-# rstrip("s") is NOT used — "structural_framing" has no trailing s and would not singularize.
-_ELEMENT_SINGULAR: dict[str, str] = {
-    "structural_framing": "framing",
-    "columns":            "column",
-    "walls":              "wall",
+# Singular keywords found in Revit warning text → recipe element-type keys.
+# Explicit (no rstrip("s") tricks — "structural_framing" would not singularize)
+# and many-to-one ("beam"/"framing", "floor"/"slab" are aliases). The single
+# source of truth for warning-text → element-type inference: used here by
+# _fix_missing_family and by the orchestrator to scope AI corrections.
+WARNING_TYPE_KEYWORDS: dict[str, str] = {
+    "wall":    "walls",
+    "column":  "columns",
+    "framing": "structural_framing",
+    "beam":    "structural_framing",
+    "stair":   "stairs",
+    "lift":    "lifts",
+    "slab":    "slabs",
+    "floor":   "slabs",
 }
 
 
 def handle_warnings(
     warnings: list[str],
     recipe: dict,
-) -> tuple[dict, list[str], list[str]]:
+) -> tuple[dict, list[str], list[str], list[str]]:
     """
     Apply deterministic fixes for known Revit warning patterns.
 
@@ -48,11 +62,16 @@ def handle_warnings(
 
     Returns
     -------
-    (recipe, applied_actions, unresolved_warnings)
-        applied_actions     — human-readable description of each deterministic fix.
+    (recipe, applied_actions, accepted, unresolved_warnings)
+        applied_actions     — human-readable description of each deterministic fix;
+                              the recipe changed (or a rebuild is wanted) → rebuild.
+        accepted            — warnings classified benign: recipe untouched and a
+                              rebuild would be pointless. If a build produced ONLY
+                              accepted warnings, the caller should stop correcting.
         unresolved_warnings — warnings that matched no pattern; pass to SemanticAnalyzer.
     """
     applied:    list[str] = []
+    accepted:   list[str] = []
     unresolved: list[str] = []
 
     # Build column geometry once for all handlers that need it (_fix_join_error).
@@ -60,6 +79,14 @@ def handle_warnings(
 
     for warn in warnings:
         matched = False
+        for pattern, accept_msg in _ACCEPT_PATTERNS:
+            if pattern.search(warn):
+                accepted.append(f"{accept_msg}: {warn}")
+                matched = True
+                break
+        if matched:
+            continue
+
         for pattern, handler in _PATTERNS:
             if pattern.search(warn):
                 recipe, action = handler(recipe, warn, col_boxes)
@@ -75,13 +102,17 @@ def handle_warnings(
         logger.info("RevitWarningHandler: {} deterministic fix(es) applied", len(applied))
         for a in applied:
             logger.debug("  • {}", a)
+    if accepted:
+        logger.info("RevitWarningHandler: {} warning(s) accepted as benign", len(accepted))
+        for a in accepted:
+            logger.debug("  • {}", a)
     if unresolved:
         logger.info(
             "RevitWarningHandler: {} warning(s) unresolved → passed to AI",
             len(unresolved),
         )
 
-    return recipe, applied, unresolved
+    return recipe, applied, accepted, unresolved
 
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
@@ -141,18 +172,6 @@ def _fix_join_error(
     return recipe, None
 
 
-def _fix_identical(
-    recipe: dict,
-    warning: str,
-    col_boxes: list[tuple[float, float, float, float]],
-) -> tuple[dict, str | None]:
-    logger.info(
-        "RevitWarningHandler: identical-instances warning — "
-        "already deduplicated in pipeline; no action needed"
-    )
-    return recipe, "identical-instances: pre-export dedup already applied (no action)"
-
-
 def _fix_transient(
     recipe: dict,
     warning: str,
@@ -173,8 +192,8 @@ def _fix_missing_family(
     col_boxes: list[tuple[float, float, float, float]],
 ) -> tuple[dict, str | None]:
     lower = warning.lower()
-    for key, singular in _ELEMENT_SINGULAR.items():
-        if singular in lower or key in lower:
+    for keyword, key in WARNING_TYPE_KEYWORDS.items():
+        if keyword in lower or key in lower:
             count_before = len(recipe.get(key, []))
             if count_before:
                 recipe[key] = []
@@ -204,13 +223,24 @@ def _fix_short_column(
     return recipe, None
 
 
+# ── Accepted-as-benign registry ──────────────────────────────────────────────
+# Pattern → short accept message. Checked BEFORE the fix patterns: the recipe
+# is never modified and the warning never reaches the AI. If a build returns
+# ONLY accepted warnings, the orchestrator stops the correction loop — there
+# is nothing to rebuild for.
+_ACCEPT_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"slightly off axis", re.I),
+     "off-axis: cosmetic sub-degree wall tilt — vectorizer squaring prevents recurrence"),
+    (re.compile(r"identical.*instance|instance.*identical", re.I),
+     "identical-instances: pre-export dedup already applied"),
+]
+
 # ── Pattern → handler registry ────────────────────────────────────────────────
 # Defined after the handler functions so function references resolve correctly.
 # Tried in order; first match wins.
 _PATTERNS: list[tuple[re.Pattern, Callable]] = [
     (re.compile(r"cannot (be )?kept? (elements )?joined|cannot keep.*joined|"
                 r"highlights elements whose.*join", re.I),   _fix_join_error),
-    (re.compile(r"identical.*instance|instance.*identical",  re.I),   _fix_identical),
     (re.compile(r"ExternalEvent.*[Pp]ending|event.*rejected.*pending", re.I), _fix_transient),
     (re.compile(r"unresolved references?|missing.*family|family.*not.*load", re.I), _fix_missing_family),
     (re.compile(r"column is too short|too short to",         re.I),   _fix_short_column),
