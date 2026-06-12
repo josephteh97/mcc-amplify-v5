@@ -48,6 +48,15 @@ Order of operations on the welded graph:
   the joint-scale span test). Thickness comes from an EDT sampler the
   driver passes in (one distance transform per job).
 
+  Then corner closure repairs weld near-misses (endpoints offset just past
+  the weld radius never got a shared junction, so Revit cannot join the
+  walls and the overshoot penetrates the neighbor's body): same-corner
+  junction clusters within 2× the weld radius are consolidated outright,
+  and remaining free ends within body+weld reach of another wall's end
+  region merge onto its end junction at the true line intersection.
+  Invariant on exit: no wall endpoint terminates inside another wall's
+  body without sharing a junction with it.
+
   All of it alternates to fixpoint: a collapse can drag a near-axis trace
   into the classification band, and a removal can turn a T into a
   collinear pair for the next collapse; every step strictly reduces the
@@ -67,7 +76,11 @@ from typing import Dict, List, Tuple
 from loguru import logger
 
 from backend.services.walls.config import WallConfig
-from backend.services.walls.geometry import is_orthogonal, segment_angle_mod180
+from backend.services.walls.geometry import (
+    is_orthogonal,
+    line_intersection,
+    segment_angle_mod180,
+)
 from backend.services.walls.types import JunctionPoint, Point, WallTrace
 
 
@@ -238,6 +251,186 @@ def _dedup_parallel(
     return traces
 
 
+def _consolidate_junctions(
+    traces: List[WallTrace],
+    jmap: Dict[int, JunctionPoint],
+    radius: float,
+) -> int:
+    """Merge junction pairs within `radius` px — the same physical corner
+    split in two by a weld near-miss (observed: clusters 4.4 px apart with a
+    3 px weld radius, leaving Revit unable to join the walls). Position of
+    the merged junction is the midpoint; the next solve iteration re-squares
+    axis members through it exactly. Degenerate traces created by a merge
+    (start == end) collapse to zero length and die in the min-length filter.
+    Strictly decreases junction count. Returns the number of merges.
+    """
+    cell = max(radius, 1.0)
+    bins: Dict[Tuple[int, int], List[int]] = {}
+    for jid, j in jmap.items():
+        key = (int(j.position[0] // cell), int(j.position[1] // cell))
+        bins.setdefault(key, []).append(jid)
+
+    dsu = _DSU()  # path-compressed remapping of merged ids
+
+    merged = 0
+    for (cx, cy), ids in list(bins.items()):
+        neighborhood: List[int] = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                neighborhood.extend(bins.get((cx + dx, cy + dy), []))
+        for raw_a in ids:
+            a = dsu.find(raw_a)
+            if a not in jmap:
+                continue
+            for raw_b in neighborhood:
+                b = dsu.find(raw_b)
+                if b == a or b not in jmap:
+                    continue
+                pa, pb = jmap[a].position, jmap[b].position
+                if hypot(pa[0] - pb[0], pa[1] - pb[1]) <= radius:
+                    jmap[a].position = ((pa[0] + pb[0]) / 2.0,
+                                        (pa[1] + pb[1]) / 2.0)
+                    dsu.parent[b] = a  # merge b into a (a stays the root)
+                    del jmap[b]
+                    merged += 1
+
+    if merged:
+        for t in traces:
+            t.start_junction_id = dsu.find(t.start_junction_id)
+            t.end_junction_id = dsu.find(t.end_junction_id)
+    return merged
+
+
+def _close_corners(
+    traces: List[WallTrace],
+    jmap: Dict[int, JunctionPoint],
+    thick,  # Callable[[WallTrace], float], memoized per iteration
+    config: WallConfig,
+) -> bool:
+    """Merge free wall ends into nearby walls' end junctions (corner closure).
+
+    A corner whose endpoints are offset by more than the weld radius never got
+    a shared junction, so Revit cannot join the walls and the overshooting end
+    penetrates the neighbor's body ("Highlighted walls overlap"). For each
+    free (degree-1) endpoint within body+weld reach of a non-collinear trace's
+    END REGION, merge it into that trace's end junction, positioned at the two
+    lines' intersection — the true corner. Mid-span hits (T-splitting) are out
+    of scope. Each closure removes one junction → strictly decreasing →
+    terminates. Returns whether anything was closed.
+    """
+    # First: same-corner junction clusters split by a weld near-miss — merge
+    # them outright (degree-independent; handles deg-2-to-deg-2 cases the
+    # free-end scan below cannot see).
+    closed = _consolidate_junctions(
+        traces, jmap, 2.0 * config.junction_weld_radius
+    )
+
+    incident: Dict[int, List[WallTrace]] = {}
+    for t in traces:
+        incident.setdefault(t.start_junction_id, []).append(t)
+        incident.setdefault(t.end_junction_id, []).append(t)
+    # Live degrees: a closure earlier in this pass can retarget a trace onto
+    # a junction that the stale incidence still shows as free — deleting it
+    # then would orphan that trace's reference.
+    live_deg: Dict[int, int] = {jid: len(ts) for jid, ts in incident.items()}
+
+    # Spatial index over junctions: a free end can only close onto a wall
+    # whose END junction is nearby (≤ ~1.7·thickness + weld), so candidate
+    # walls come from junctions in the surrounding cells instead of an
+    # O(free_ends × all_traces) scan. 64 px cells with a 3×3 sweep cover
+    # wall thicknesses up to ~33 px (≈ double the thickest observed wall).
+    _CELL = 64.0
+    jbins: Dict[Tuple[int, int], List[int]] = {}
+    for jid2, j2 in jmap.items():
+        key = (int(j2.position[0] // _CELL), int(j2.position[1] // _CELL))
+        jbins.setdefault(key, []).append(jid2)
+    for jid, ts in list(incident.items()):
+        if len(ts) != 1 or live_deg.get(jid, 0) != 1 or jid not in jmap:
+            continue  # only (still-)free endpoints
+        A = ts[0]
+        if A.start_junction_id == A.end_junction_id:
+            continue
+        P = jmap[jid].position
+        ccx, ccy = int(P[0] // _CELL), int(P[1] // _CELL)
+        seen_ids: set = set()
+        candidates: List[WallTrace] = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for jid2 in jbins.get((ccx + dx, ccy + dy), ()):
+                    for cand in incident.get(jid2, ()):
+                        if cand.id not in seen_ids:
+                            seen_ids.add(cand.id)
+                            candidates.append(cand)
+
+        best = None
+        for B in candidates:
+            if B is A:
+                continue
+            jb0, jb1 = jmap.get(B.start_junction_id), jmap.get(B.end_junction_id)
+            if jb0 is None or jb1 is None:
+                continue
+            p2, q2 = jb0.position, jb1.position
+            Lb = hypot(q2[0] - p2[0], q2[1] - p2[1])
+            if Lb < 1e-6:
+                continue
+            # No angle gate: corners AND collinear butt-gaps both close here —
+            # collapse can only merge pairs that already share a junction, so
+            # junction-less collinear gaps are this pass's job too. After the
+            # merge, the next collapse iteration may absorb the pair entirely.
+            ux, uy = (q2[0] - p2[0]) / Lb, (q2[1] - p2[1]) / Lb
+            s    = (P[0] - p2[0]) * ux + (P[1] - p2[1]) * uy
+            perp = abs((P[0] - p2[0]) * (-uy) + (P[1] - p2[1]) * ux)
+            reach = thick(B) / 2.0 + config.junction_weld_radius
+            if perp >= reach:
+                continue
+            end_reach = thick(B) + config.junction_weld_radius
+            if -config.junction_weld_radius <= s <= end_reach:
+                target = B.start_junction_id
+            elif Lb - end_reach <= s <= Lb + config.junction_weld_radius:
+                target = B.end_junction_id
+            else:
+                continue  # mid-span T — out of scope
+            if target == jid:
+                continue
+            if best is None or perp < best[0]:
+                best = (perp, B, target)
+
+        if best is None:
+            continue
+        _, B, target_jid = best
+        tj = jmap.get(target_jid)
+        if tj is None:
+            continue
+        a_other_jid = (A.end_junction_id if A.start_junction_id == jid
+                       else A.start_junction_id)
+        if target_jid == a_other_jid:
+            continue  # would collapse A into a self-loop
+        inter = line_intersection(
+            jmap[a_other_jid].position, P,
+            jmap[B.start_junction_id].position, jmap[B.end_junction_id].position,
+        )
+        if inter is not None:
+            tj.position = inter
+        if A.start_junction_id == jid:
+            A.start_junction_id = target_jid
+        else:
+            A.end_junction_id = target_jid
+        del jmap[jid]
+        live_deg[jid] = 0
+        live_deg[target_jid] = live_deg.get(target_jid, 0) + 1
+        closed += 1
+
+    if closed:
+        # Junction positions moved / merged — resync every centerline so the
+        # next iteration's classify/collapse see current geometry.
+        for t in traces:
+            j0, j1 = jmap.get(t.start_junction_id), jmap.get(t.end_junction_id)
+            if j0 is not None and j1 is not None:
+                t.centerline = [j0.position, j1.position]
+        logger.debug("graph_regularize: {} corner(s) closed", closed)
+    return bool(closed)
+
+
 def graph_regularize(
     traces: List[WallTrace],
     junctions: List[JunctionPoint],
@@ -338,7 +531,12 @@ def graph_regularize(
             }
             jmap = {jid: j for jid, j in jmap.items() if jid in referenced}
 
-        if not (merged or dropped):
+        # 4) corner closure — free ends offset beyond the weld radius never
+        #    got a shared corner junction; merge them onto the neighboring
+        #    wall's end at the true line intersection so Revit can join.
+        closed = _close_corners(traces, jmap, thick, config)
+
+        if not (merged or dropped or closed):
             break
 
     # Refresh geometry, truthful flags, junction metadata

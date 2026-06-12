@@ -49,8 +49,10 @@ class WallConfig:
     # old algorithm are invalidated. v2: axis-aware junction squaring;
     # v3: topology-first graph regularization (weld first, then one
     # consistency stage: chain collapse + classification + component solve);
-    # v4: phantom-thickness filter + parallel-duplicate dedup in the stage.
-    vectorize_version: int = 4
+    # v4: phantom-thickness filter + parallel-duplicate dedup in the stage;
+    # v5: free-end corner closure (unjoined corner overshoots merged onto the
+    # neighboring wall's end junction at the true line intersection).
+    vectorize_version: int = 5
 
     # --- thickness ---
     thickness_sample_stride: int = 3
