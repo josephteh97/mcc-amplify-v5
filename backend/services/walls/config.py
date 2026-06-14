@@ -19,6 +19,13 @@ class WallConfig:
     tile_overlap: int = 128     # px overlap between adjacent tiles
     infer_threshold: float = 0.95  # probability -> binary mask (raise for fewer, more confident walls)
 
+    # --- magenta-phase suppression (see phase_filter.filter_magenta) ---
+    # HSV bounds are OpenCV's (H 0-179) — calibrate per sheet family. These
+    # fields join config_hash(), so toggling/retuning invalidates the cache.
+    magenta_filter: bool = True
+    magenta_hsv_lo: tuple[int, int, int] = (140, 40, 60)
+    magenta_hsv_hi: tuple[int, int, int] = (175, 255, 255)
+
     # --- mask cleanup ---
     min_component_area: int = 32  # drop connected components smaller than this (px)
 

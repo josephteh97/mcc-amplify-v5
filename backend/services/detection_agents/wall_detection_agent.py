@@ -32,6 +32,7 @@ import numpy as np
 from loguru import logger
 
 from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
+from backend.services.walls.phase_filter import filter_magenta
 from backend.services.walls.thickness import thickness_is_confident
 from backend.services.walls.unet import sha256_file
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
@@ -112,7 +113,8 @@ class WallDetectionAgent(DetectionAgent):
     def _detect_sync(self, image: np.ndarray) -> list[dict]:
         self._ensure_model()
 
-        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        gray = (filter_magenta(image, self.config) if self.config.magenta_filter
+                else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY))
         image_sha = hashlib.sha256(np.ascontiguousarray(gray)).hexdigest()
         cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
 
