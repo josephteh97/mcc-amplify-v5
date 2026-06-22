@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Pre-commit guard — keep secrets and oversized blobs out of git history.
+#
+# Install once per clone:   git config core.hooksPath scripts/git-hooks
+#                    (or:)   scripts/install-hooks.sh
+#
+# Blocks: .env / *_key.txt / secrets / credentials / *.pem|p12|pfx / id_rsa
+# files; any staged line that looks like an API key or private key; and blobs
+# over 50 MB. Do NOT bypass with --no-verify — fix the cause.
+#
+# Context: a live Anthropic key (plus google/openai/nvidia keys + .env) were
+# once pushed to this repo's history. This stops a recurrence.
+
+fail=0
+err() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+
+staged=$(git diff --cached --name-only --diff-filter=AM)
+
+# 1) Secret-bearing files by path (allow *.example / *.sample).
+if [ -n "$staged" ]; then
+  bad_paths=$(printf '%s\n' "$staged" \
+    | grep -iE '(^|/)\.env($|\.)|_key\.txt$|_keys?\.(txt|json)$|(^|/)secrets?\.(txt|json|ya?ml|env)$|(^|/)credentials[^/]*$|\.(pem|p12|pfx)$|(^|/)id_rsa' \
+    | grep -ivE '\.example$|\.example\.|\.sample$|\.sample\.')
+  if [ -n "$bad_paths" ]; then
+    err "pre-commit: refusing to commit secret/credential file(s):"
+    printf '  %s\n' $bad_paths >&2
+    fail=1
+  fi
+fi
+
+# 2) API-key / private-key strings on ADDED lines (any file).
+keyhit=$(git diff --cached -U0 --no-color --diff-filter=AM \
+  | grep -E '^\+' | grep -vE '^\+\+\+' \
+  | grep -nEi 'sk-ant-[a-z0-9_-]{20}|sk-[a-zA-Z0-9]{32,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
+if [ -n "$keyhit" ]; then
+  err "pre-commit: a staged line looks like an API key / private key:"
+  printf '%s\n' "$keyhit" | head -5 >&2
+  err "Move secrets to backend/.env (gitignored)."
+  fail=1
+fi
+
+# 3) Oversized blobs (>50 MB).
+max=$((50 * 1024 * 1024))
+if [ -n "$staged" ]; then
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+    if [ "$sz" -gt "$max" ]; then
+      err "pre-commit: $f is $((sz / 1024 / 1024)) MB (>50 MB) — use weights/ (gitignored) or Git LFS."
+      fail=1
+    fi
+  done <<< "$staged"
+fi
+
+if [ "$fail" -ne 0 ]; then
+  err "pre-commit blocked. Investigate the cause; do not bypass with --no-verify."
+  exit 1
+fi
+exit 0
