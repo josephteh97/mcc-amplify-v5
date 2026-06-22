@@ -79,7 +79,9 @@ class GltfExporter:
             m = self._beam_mesh(beam)
             if m is not None:
                 m.visual.face_colors = [90, 75, 60, 255]    # dark concrete brown
-                scene.add_geometry(m, geom_name=f"beam_{idx}")
+                # Mesh name must match the recipe key + frontend ELEMENT_NAME_RE
+                # ("structural_framing"), not "beam" — else click-to-highlight no-ops.
+                scene.add_geometry(m, geom_name=f"structural_framing_{idx}")
 
         def _render_axis_segment(
             start, end, *, thickness_mm: float, z_mm: float,
