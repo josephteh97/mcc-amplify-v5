@@ -165,3 +165,35 @@ def test_empty_inputs():
     assert reconcile_walls_columns({"walls": []}, [(0, 0, 200, 200)]) == []
     assert reconcile_walls_columns({"walls": [{"start_point": {"x": 0, "y": 0},
                                                "end_point": {"x": 10, "y": 0}}]}, []) == []
+
+
+# ── opening host_wall_id remap on split ────────────────────────────────────
+
+def test_opening_rehosted_to_correct_split_piece(make_wall, col_rect):
+    recipe = {
+        "walls": [make_wall(0, 0, 3000, 0, wid="W")],
+        "doors": [{"id": "d_near", "host_wall_id": "W", "location": {"x": 500, "y": 0}}],
+        "windows": [{"id": "w_far", "host_wall_id": "W", "location": {"x": 2500, "y": 0}}],
+    }
+    actions = reconcile_walls_columns(recipe, [col_rect(1500, 0, 400, 400)])  # split [1300,1700]
+    assert recipe["doors"][0]["host_wall_id"] == "W"        # piece 0 keeps the id
+    assert recipe["windows"][0]["host_wall_id"] == "W__s2"  # piece 1 gets the new id
+    assert any("opening_rehosted" in a and "w_far" in a for a in actions)
+
+
+def test_opening_not_rehosted_when_wall_only_trimmed(make_wall, col_rect):
+    recipe = {
+        "walls": [make_wall(0, 0, 2000, 0, wid="W")],
+        "doors": [{"id": "d", "host_wall_id": "W", "location": {"x": 500, "y": 0}}],
+    }
+    reconcile_walls_columns(recipe, [col_rect(2000, 0, 400, 400)])  # trim → 1 survivor
+    assert recipe["doors"][0]["host_wall_id"] == "W"
+
+
+def test_opening_on_other_wall_untouched(make_wall, col_rect):
+    recipe = {
+        "walls": [make_wall(0, 0, 3000, 0, wid="W")],
+        "doors": [{"id": "d", "host_wall_id": "OTHER", "location": {"x": 2500, "y": 0}}],
+    }
+    reconcile_walls_columns(recipe, [col_rect(1500, 0, 400, 400)])
+    assert recipe["doors"][0]["host_wall_id"] == "OTHER"

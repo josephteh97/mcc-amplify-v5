@@ -17,6 +17,11 @@ surviving sub-intervals are the reconciled walls — which yields trim (endpoint
 interval removed → butts the face), split (interior interval removed → two
 pieces), drop (whole segment covered → no survivors) and multi-column handling,
 and is idempotent (after one pass nothing overlaps, so a re-run is a no-op).
+
+Openings (doors/windows) carrying a `host_wall_id` are re-pointed to the
+surviving piece they sit on when their host wall splits, so the recipe's host
+references don't dangle in Revit (the glTF preview places openings by their own
+`location`, so it is unaffected either way).
 """
 from __future__ import annotations
 
@@ -93,6 +98,13 @@ def _subtract_intervals(
     return [(a, b) for a, b in survivors if (b - a) >= min_len]
 
 
+def _survivor_id(wid, k: int):
+    """Id for the k-th survivor of a split wall: piece 0 keeps the original id,
+    later pieces get `{wid}__s{k+1}`. Single source for the child-id + opening
+    re-host paths so the two never drift."""
+    return wid if k == 0 else f"{wid}__s{k + 1}"
+
+
 def reconcile_walls_columns(
     recipe: dict,
     columns: list[ColumnRect],
@@ -111,6 +123,13 @@ def reconcile_walls_columns(
 
     new_walls: list[dict] = []
     actions: list[str] = []
+
+    # Index openings by the wall they're hosted on, so a split can re-point them.
+    hosted: dict = {}
+    for op in (recipe.get("doors") or []) + (recipe.get("windows") or []):
+        h = op.get("host_wall_id")
+        if h is not None:
+            hosted.setdefault(h, []).append(op)
 
     for i, wall in enumerate(walls):
         sp, ep = wall.get("start_point") or {}, wall.get("end_point") or {}
@@ -150,9 +169,32 @@ def reconcile_walls_columns(
             child = dict(wall)
             child["start_point"] = {"x": sx + a * dx, "y": sy + a * dy, "z": z}
             child["end_point"] = {"x": sx + b * dx, "y": sy + b * dy, "z": z}
-            if wid is not None and k > 0:
-                child["id"] = f"{wid}__s{k + 1}"
+            if wid is not None:
+                child["id"] = _survivor_id(wid, k)
             new_walls.append(child)
+
+        # Re-host openings onto the surviving piece they sit on. Only needed on a
+        # split (≥2 survivors); a single survivor keeps the original id, so its
+        # hosts stay valid. A dropped wall (0 survivors) leaves hosts as-is —
+        # re-hosting across walls is out of scope.
+        if wid is not None and len(survivors) >= 2 and hosted.get(wid):
+            for op in hosted[wid]:
+                loc = op.get("location") or {}
+                u_op = (float(loc.get("x", sx)) - sx) * dx + (float(loc.get("y", sy)) - sy) * dy
+                best_k, best_d = 0, math.inf
+                for k, (a, b) in enumerate(survivors):
+                    if a - _EPS <= u_op <= b + _EPS:
+                        best_k = k
+                        break
+                    gap = min(abs(u_op - a), abs(u_op - b))
+                    if gap < best_d:
+                        best_k, best_d = k, gap
+                new_host = _survivor_id(wid, best_k)
+                if new_host != op.get("host_wall_id"):
+                    op["host_wall_id"] = new_host
+                    actions.append(
+                        f"opening_rehosted: {op.get('id', '?')} → {new_host} (wall {wid} split)"
+                    )
 
         tag = f"wall[{i}]" + (f" {wid}" if wid else "")
         if seg_lo < -_EPS:
