@@ -192,105 +192,17 @@ class PipelineOrchestrator:
             emit(observer.stage_completed(job_id, 1, {"dpi": safe_dpi, "method": secure_context.get("method")}))
 
             # ── Stage 2: Source data acquisition (parallel I/O) ───────────────
-            emit(observer.stage_started(job_id, 2, "Source data acquisition"))
-            progress(15, "Vector extraction + raster render…")
-            vector_data, extra_pages, image_data = await asyncio.gather(
-                asyncio.to_thread(self.vector_processor.extract, pdf_path),
-                asyncio.to_thread(self.vector_processor.extract_all_pages_text, pdf_path),
-                self.stream_processor.render_safe(pdf_path, dpi=300),
+            vector_data, image_data, schedule_page_texts, is_scanned = await self._acquire_sources(
+                pdf_path, job_id, progress, emit,
             )
-
-            path_count = len(vector_data.get("paths", []))
-            is_scanned = path_count < 50
-            if is_scanned:
-                logger.warning(
-                    f"Scanned/raster PDF detected ({path_count} vector paths). "
-                    "Grid detection will use fallback coordinates — accuracy reduced."
-                )
-                emit(observer.warn(job_id, "scanned_pdf", {"vector_path_count": path_count}))
-
-            schedule_page_texts = [
-                item["text"]
-                for page in extra_pages if page["is_schedule"]
-                for item in page["text_items"]
-            ]
-            if schedule_page_texts:
-                n_sched = sum(1 for p in extra_pages if p["is_schedule"])
-                logger.info(
-                    f"Cross-page schedule: {len(schedule_page_texts)} text items "
-                    f"from {n_sched} schedule page(s) merged."
-                )
-            emit(observer.stage_completed(job_id, 2, {
-                "vector_paths": path_count,
-                "schedule_pages": sum(1 for p in extra_pages if p["is_schedule"]),
-                "is_scanned": is_scanned,
-            }))
 
             # ── Stage 3: Parallel detection agents ────────────────────────────
-            emit(observer.stage_started(job_id, 3, "Parallel element detection agents"))
-            progress(30, "Running element detection agents…")
-            ctx = DetectionContext(
-                pdf_path=pdf_path,
-                image=image_data["image"],
-                image_dpi=image_data.get("dpi", safe_dpi),
-                vector_data=vector_data,
-                schedule_texts=schedule_page_texts,
-            )
             (
-                grid_info,
-                col_dets,
-                wall_dets,
-                sf_dets,
-                stair_dets,
-                lift_dets,
-                slab_dets,
-            ) = await asyncio.gather(
-                self.grid_agent.detect_grid(ctx),
-                self.column_agent.detect(ctx),
-                self.wall_agent.detect(ctx),
-                self.structural_framing_agent.detect(ctx),
-                self.stairs_agent.detect(ctx),
-                self.lift_agent.detect(ctx),
-                self.slab_agent.detect(ctx),
+                grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets,
+            ) = await self._run_detection(
+                pdf_path, image_data, vector_data, schedule_page_texts, safe_dpi,
+                job_id, progress, emit,
             )
-            self._save_job_checkpoint(job_id, "render.jpg", image_data["image"])
-            self._save_job_checkpoint(job_id, "px_detections.json", col_dets)
-            if self.wall_agent.last_artifacts:
-                self._save_job_checkpoint(
-                    job_id, "wall_mask.png", self.wall_agent.last_artifacts["mask"])
-                self._save_job_checkpoint(
-                    job_id, "wall_overlay.png", self.wall_agent.last_artifacts["overlay"])
-                self._save_job_checkpoint(
-                    job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
-                # Free ~0.5 GB of full-resolution arrays — the agent instance
-                # lives for the orchestrator's lifetime.
-                self.wall_agent.last_artifacts = {}
-
-            _det_counts: dict[str, int] = {}
-            for _dets, _lbl in (
-                (col_dets,   "column"),
-                (wall_dets,  "wall"),
-                (sf_dets,    "structural_framing"),
-                (stair_dets, "stairs"),
-                (lift_dets,  "lift"),
-                (slab_dets,  "slab"),
-            ):
-                if _dets:
-                    _det_counts[_lbl] = len(_dets)
-                    emit(observer.element_detected(job_id, _lbl, len(_dets)))
-
-            if grid_info.get("source") in ("fallback", "uniform_fallback"):
-                emit(observer.warn(job_id, "fallback_grid", {
-                    "source": grid_info.get("source"),
-                    "confidence": grid_info.get("grid_confidence", 0.0),
-                }))
-            emit(observer.stage_completed(job_id, 3, {"agents_run": 7, "by_type": _det_counts}))
-
-            # Release CLAHE/PIL copies created by YOLO agents — the raw numpy
-            # image is still needed downstream (resolve_types), but the
-            # intermediate copies inside run_yolo have already been returned
-            # as tensors and can be GC'd now.
-            gc.collect()
 
             # ── Stage 3b: Enlarged quadrants + construction joint detection ───
             # Modular per-element block (column-block today; beam/slab blocks
@@ -640,6 +552,131 @@ class PipelineOrchestrator:
             monitor.stop()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    async def _acquire_sources(
+        self,
+        pdf_path: str,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[dict, dict, list, bool]:
+        """Stage 2: parallel vector-text + raster acquisition (extracted from
+        run_pipeline, no logic change). Returns
+        (vector_data, image_data, schedule_page_texts, is_scanned)."""
+        emit(observer.stage_started(job_id, 2, "Source data acquisition"))
+        progress(15, "Vector extraction + raster render…")
+        vector_data, extra_pages, image_data = await asyncio.gather(
+            asyncio.to_thread(self.vector_processor.extract, pdf_path),
+            asyncio.to_thread(self.vector_processor.extract_all_pages_text, pdf_path),
+            self.stream_processor.render_safe(pdf_path, dpi=300),
+        )
+
+        path_count = len(vector_data.get("paths", []))
+        is_scanned = path_count < 50
+        if is_scanned:
+            logger.warning(
+                f"Scanned/raster PDF detected ({path_count} vector paths). "
+                "Grid detection will use fallback coordinates — accuracy reduced."
+            )
+            emit(observer.warn(job_id, "scanned_pdf", {"vector_path_count": path_count}))
+
+        schedule_page_texts = [
+            item["text"]
+            for page in extra_pages if page["is_schedule"]
+            for item in page["text_items"]
+        ]
+        if schedule_page_texts:
+            n_sched = sum(1 for p in extra_pages if p["is_schedule"])
+            logger.info(
+                f"Cross-page schedule: {len(schedule_page_texts)} text items "
+                f"from {n_sched} schedule page(s) merged."
+            )
+        emit(observer.stage_completed(job_id, 2, {
+            "vector_paths": path_count,
+            "schedule_pages": sum(1 for p in extra_pages if p["is_schedule"]),
+            "is_scanned": is_scanned,
+        }))
+        return vector_data, image_data, schedule_page_texts, is_scanned
+
+    async def _run_detection(
+        self,
+        pdf_path: str,
+        image_data: dict,
+        vector_data: dict,
+        schedule_page_texts: list,
+        safe_dpi: int,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple:
+        """Stage 3: parallel per-element detection agents (extracted from
+        run_pipeline, no logic change). Returns
+        (grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets)."""
+        emit(observer.stage_started(job_id, 3, "Parallel element detection agents"))
+        progress(30, "Running element detection agents…")
+        ctx = DetectionContext(
+            pdf_path=pdf_path,
+            image=image_data["image"],
+            image_dpi=image_data.get("dpi", safe_dpi),
+            vector_data=vector_data,
+            schedule_texts=schedule_page_texts,
+        )
+        (
+            grid_info,
+            col_dets,
+            wall_dets,
+            sf_dets,
+            stair_dets,
+            lift_dets,
+            slab_dets,
+        ) = await asyncio.gather(
+            self.grid_agent.detect_grid(ctx),
+            self.column_agent.detect(ctx),
+            self.wall_agent.detect(ctx),
+            self.structural_framing_agent.detect(ctx),
+            self.stairs_agent.detect(ctx),
+            self.lift_agent.detect(ctx),
+            self.slab_agent.detect(ctx),
+        )
+        self._save_job_checkpoint(job_id, "render.jpg", image_data["image"])
+        self._save_job_checkpoint(job_id, "px_detections.json", col_dets)
+        if self.wall_agent.last_artifacts:
+            self._save_job_checkpoint(
+                job_id, "wall_mask.png", self.wall_agent.last_artifacts["mask"])
+            self._save_job_checkpoint(
+                job_id, "wall_overlay.png", self.wall_agent.last_artifacts["overlay"])
+            self._save_job_checkpoint(
+                job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
+            # Free ~0.5 GB of full-resolution arrays — the agent instance
+            # lives for the orchestrator's lifetime.
+            self.wall_agent.last_artifacts = {}
+
+        _det_counts: dict[str, int] = {}
+        for _dets, _lbl in (
+            (col_dets,   "column"),
+            (wall_dets,  "wall"),
+            (sf_dets,    "structural_framing"),
+            (stair_dets, "stairs"),
+            (lift_dets,  "lift"),
+            (slab_dets,  "slab"),
+        ):
+            if _dets:
+                _det_counts[_lbl] = len(_dets)
+                emit(observer.element_detected(job_id, _lbl, len(_dets)))
+
+        if grid_info.get("source") in ("fallback", "uniform_fallback"):
+            emit(observer.warn(job_id, "fallback_grid", {
+                "source": grid_info.get("source"),
+                "confidence": grid_info.get("grid_confidence", 0.0),
+            }))
+        emit(observer.stage_completed(job_id, 3, {"agents_run": 7, "by_type": _det_counts}))
+
+        # Release CLAHE/PIL copies created by YOLO agents — the raw numpy
+        # image is still needed downstream (resolve_types), but the
+        # intermediate copies inside run_yolo have already been returned
+        # as tensors and can be GC'd now.
+        gc.collect()
+        return grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets
 
     async def _export_rvt(
         self,
