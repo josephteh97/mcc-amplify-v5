@@ -241,101 +241,10 @@ class PipelineOrchestrator:
             )
 
             # ── Stage 6: 3D Geometry Generation ───────────────────────────────
-            # Apply project profile defaults before generating geometry so that
-            # user-configured wall heights, storey heights, etc. are respected.
-            emit(observer.stage_started(job_id, 8, "3D geometry generation"))
-            progress(75, "Generating 3D geometry…")
-            _profile_path = Path("data/project_profile.json")
-            if _profile_path.exists():
-                with open(_profile_path) as _pf:
-                    _profile = json.load(_pf)
-                self.geometry_gen.apply_profile(_profile)
-                logger.info(
-                    f"Project profile applied: building_type={_profile.get('building_type')}, "
-                    f"wall_h={_profile.get('typical_wall_height_mm')}mm, "
-                    f"storey={_profile.get('floor_to_floor_height_mm')}mm"
-                )
-            dpi = float(image_data.get("dpi", safe_dpi))
-            zone_labels_mm = [
-                (code, *self.geometry_gen.pt_to_world(x, y, grid_info, dpi))
-                for (code, x, y) in vector_data.get("zone_labels", [])
-            ]
-            # Column-specific no-vector drop filter input — feeds
-            # `columns.geometry.build_column_parameters` so YOLO column
-            # bboxes with no underlying PDF vector geometry can be
-            # culled as hallucinations. Helper lives in `columns/` so
-            # the orchestrator stays element-agnostic.
-            from backend.services.columns.geometry import compute_path_centroids_mm
-            path_centroids_mm = compute_path_centroids_mm(
-                vector_data, grid_info, image_data,
+            recipe, validation_warnings = await self._build_geometry(
+                enriched_data, _column_dets, grid_info, enlarged_results, joints_00,
+                vector_data, image_data, safe_dpi, job_id, pdf_filename, progress, emit,
             )
-
-            recipe = await self.geometry_gen.build(
-                enriched_data, grid_info,
-                zone_labels_mm=zone_labels_mm,
-                slab_legend=vector_data.get("slab_legend") or {},
-                path_centroids_mm=path_centroids_mm,
-            )
-
-            # ColumnPipeline owns: BIM enrichment, location-dedup, v5
-            # stamp pass (when enlarged pages are present), placement-
-            # confidence fallback, and dim-fallback review collection.
-            # Mutates the recipe in place; returns merged review entries.
-            progress(80, "Column post-processing (enrich + dedup + stamp + review)…")
-            review_entries = await self.column_pipeline.run_post_processing(
-                recipe, _column_dets, grid_info, enlarged_results, joints_00,
-                vector_data, image_data, job_id,
-                checkpoint=self._save_job_checkpoint,
-            )
-
-            write_review_file(job_id, pdf_filename, recipe, review_entries)
-
-            # ── Pre-clash validation ───────────────────────────────────────────
-            validation_warnings = self._validate_recipe(recipe)
-            if validation_warnings:
-                emit(observer.warn(job_id, "pre_clash_validation", {
-                    "count": len(validation_warnings),
-                    "warnings": validation_warnings[:10],  # cap payload size
-                }))
-            emit(observer.stage_completed(job_id, 8, {
-                "columns":            len(recipe.get("columns", [])),
-                "walls":              len(recipe.get("walls", [])),
-                "core_walls":         len(recipe.get("core_walls", [])),
-                "structural_framing": len(recipe.get("structural_framing", [])),
-                "stairs":             len(recipe.get("stairs", [])),
-                "lifts":              len(recipe.get("lifts", [])),
-                "slabs":              len(recipe.get("slabs", [])),
-                "pre_clash_warnings": len(validation_warnings),
-            }))
-
-            # ── Pre-export sanitizer ───────────────────────────────────────────
-            # Fix known geometry problems (beam-column overlaps, short beams,
-            # undersized columns) before the recipe reaches the Windows machine.
-            framing_before_sanitize = len(recipe.get("structural_framing", []))
-            recipe, sanitizer_actions, sanitizer_rejected = sanitize_recipe(
-                recipe,
-                grid_info=grid_info,
-                vector_data=vector_data,
-                image_data=image_data,
-            )
-            if sanitizer_actions:
-                framing_after_sanitize = len(recipe.get("structural_framing", []))
-                emit(observer.warn(job_id, "pre_export_sanitizer", {
-                    "count":   len(sanitizer_actions),
-                    "actions": sanitizer_actions,
-                    "framing_dropped": framing_before_sanitize - framing_after_sanitize,
-                    "framing_kept":    framing_after_sanitize,
-                }))
-            if sanitizer_rejected:
-                try:
-                    save_sanitizer_rejected_overlay(
-                        image_data["image"],
-                        sanitizer_rejected,
-                        grid_info,
-                        f"data/debug/{job_id}_sanitizer_rejected.png",
-                    )
-                except Exception as exc:
-                    logger.warning("Sanitizer-rejection overlay failed: {}", exc)
 
             # ── Stage 7: BIM Export ────────────────────────────────────────────
             emit(observer.stage_started(job_id, 9, "BIM export (RVT + glTF)"))
@@ -789,6 +698,121 @@ class PipelineOrchestrator:
         self._save_job_checkpoint(job_id, "enriched.json", enriched_data)
         emit(observer.stage_completed(job_id, 7, {"enriched_elements": len(enriched_data) if hasattr(enriched_data, "__len__") else None}))
         return enriched_data
+
+    async def _build_geometry(
+        self,
+        enriched_data,
+        _column_dets: list,
+        grid_info: dict,
+        enlarged_results: list,
+        joints_00: list,
+        vector_data: dict,
+        image_data: dict,
+        safe_dpi: int,
+        job_id: str,
+        pdf_filename: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[dict, list]:
+        """Stage 6: 3D geometry generation + column post-processing + pre-clash
+        validation + pre-export sanitizer (extracted from run_pipeline, no logic
+        change). Returns (recipe, validation_warnings)."""
+        # Apply project profile defaults before generating geometry so that
+        # user-configured wall heights, storey heights, etc. are respected.
+        emit(observer.stage_started(job_id, 8, "3D geometry generation"))
+        progress(75, "Generating 3D geometry…")
+        _profile_path = Path("data/project_profile.json")
+        if _profile_path.exists():
+            with open(_profile_path) as _pf:
+                _profile = json.load(_pf)
+            self.geometry_gen.apply_profile(_profile)
+            logger.info(
+                f"Project profile applied: building_type={_profile.get('building_type')}, "
+                f"wall_h={_profile.get('typical_wall_height_mm')}mm, "
+                f"storey={_profile.get('floor_to_floor_height_mm')}mm"
+            )
+        dpi = float(image_data.get("dpi", safe_dpi))
+        zone_labels_mm = [
+            (code, *self.geometry_gen.pt_to_world(x, y, grid_info, dpi))
+            for (code, x, y) in vector_data.get("zone_labels", [])
+        ]
+        # Column-specific no-vector drop filter input — feeds
+        # `columns.geometry.build_column_parameters` so YOLO column
+        # bboxes with no underlying PDF vector geometry can be
+        # culled as hallucinations. Helper lives in `columns/` so
+        # the orchestrator stays element-agnostic.
+        from backend.services.columns.geometry import compute_path_centroids_mm
+        path_centroids_mm = compute_path_centroids_mm(
+            vector_data, grid_info, image_data,
+        )
+
+        recipe = await self.geometry_gen.build(
+            enriched_data, grid_info,
+            zone_labels_mm=zone_labels_mm,
+            slab_legend=vector_data.get("slab_legend") or {},
+            path_centroids_mm=path_centroids_mm,
+        )
+
+        # ColumnPipeline owns: BIM enrichment, location-dedup, v5
+        # stamp pass (when enlarged pages are present), placement-
+        # confidence fallback, and dim-fallback review collection.
+        # Mutates the recipe in place; returns merged review entries.
+        progress(80, "Column post-processing (enrich + dedup + stamp + review)…")
+        review_entries = await self.column_pipeline.run_post_processing(
+            recipe, _column_dets, grid_info, enlarged_results, joints_00,
+            vector_data, image_data, job_id,
+            checkpoint=self._save_job_checkpoint,
+        )
+
+        write_review_file(job_id, pdf_filename, recipe, review_entries)
+
+        # ── Pre-clash validation ───────────────────────────────────────────
+        validation_warnings = self._validate_recipe(recipe)
+        if validation_warnings:
+            emit(observer.warn(job_id, "pre_clash_validation", {
+                "count": len(validation_warnings),
+                "warnings": validation_warnings[:10],  # cap payload size
+            }))
+        emit(observer.stage_completed(job_id, 8, {
+            "columns":            len(recipe.get("columns", [])),
+            "walls":              len(recipe.get("walls", [])),
+            "core_walls":         len(recipe.get("core_walls", [])),
+            "structural_framing": len(recipe.get("structural_framing", [])),
+            "stairs":             len(recipe.get("stairs", [])),
+            "lifts":              len(recipe.get("lifts", [])),
+            "slabs":              len(recipe.get("slabs", [])),
+            "pre_clash_warnings": len(validation_warnings),
+        }))
+
+        # ── Pre-export sanitizer ───────────────────────────────────────────
+        # Fix known geometry problems (beam-column overlaps, short beams,
+        # undersized columns) before the recipe reaches the Windows machine.
+        framing_before_sanitize = len(recipe.get("structural_framing", []))
+        recipe, sanitizer_actions, sanitizer_rejected = sanitize_recipe(
+            recipe,
+            grid_info=grid_info,
+            vector_data=vector_data,
+            image_data=image_data,
+        )
+        if sanitizer_actions:
+            framing_after_sanitize = len(recipe.get("structural_framing", []))
+            emit(observer.warn(job_id, "pre_export_sanitizer", {
+                "count":   len(sanitizer_actions),
+                "actions": sanitizer_actions,
+                "framing_dropped": framing_before_sanitize - framing_after_sanitize,
+                "framing_kept":    framing_after_sanitize,
+            }))
+        if sanitizer_rejected:
+            try:
+                save_sanitizer_rejected_overlay(
+                    image_data["image"],
+                    sanitizer_rejected,
+                    grid_info,
+                    f"data/debug/{job_id}_sanitizer_rejected.png",
+                )
+            except Exception as exc:
+                logger.warning("Sanitizer-rejection overlay failed: {}", exc)
+        return recipe, validation_warnings
 
     async def _export_rvt(
         self,
