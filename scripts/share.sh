@@ -139,7 +139,7 @@ host_stable(){
 MODE=host
 for arg in "$@"; do
   case "$arg" in
-    --stable)   STABLE=1 ;;
+    --stable)   STABLE=1 ;;  # back-compat alias — stable is the default now (no-op)
     --temp)     STABLE=0 ;;
     --no-build) BUILD=0 ;;
     --status)   MODE=status ;;
@@ -164,9 +164,9 @@ case "$MODE" in
           id="$(cat "$ID_FILE")"
           show="$(dt 15 show "$id" 2>/dev/null)"
           if [ -n "$show" ]; then
-            url="$(printf '%s' "$show" | grep -oiE 'https://[a-z0-9.-]+\.devtunnels\.ms/?' | head -1)"
+            url="$(printf '%s' "$show" | grep -oiE 'https://[a-z0-9.-]+\.devtunnels\.ms' | head -1)"
             echo "stored tunnel  : $id (the default STABLE url)"
-            [ -n "$url" ] && c_grn "public URL     : ${url%/}   ← same every run; give the reviewer this"
+            [ -n "$url" ] && c_grn "public URL     : $url   ← same every run; give the reviewer this"
             printf '%s\n' "$show"
           else
             echo "stored tunnel  : $id"
@@ -194,7 +194,7 @@ case "$MODE" in
     c_ylw "Deleting persistent tunnel '$id'…"
     dt 20 delete "$id" >/dev/null 2>&1 || true
     rm -f "$ID_FILE"
-    c_grn "Done. Run ./scripts/share.sh --stable to create + host a fresh persistent tunnel."
+    c_grn "Done. Run ./scripts/share.sh to create + host a fresh persistent tunnel."
     ;;
 
   host)
