@@ -227,90 +227,10 @@ class PipelineOrchestrator:
             )
 
             # ── Stage 4c: Intelligence middleware (post-detection, pre-geometry) ──
-            emit(observer.stage_started(job_id, 6, "Intelligence middleware"))
-            progress(58, "Intelligence layer: type resolution & validation…")
-            framing_raw = [d for d in refined_detections if d.get("type") == "structural_framing"]
-            raster = image_data.get("image")
-            _column_dets = []
-            if column_raw and raster is not None:
-                _column_dets = resolve_types(column_raw, raster)
-                _column_dets = validate_elements(
-                    _column_dets,
-                    grid_info=grid_info,
-                    max_grid_dist_px=float(os.getenv("MAX_GRID_DIST_PX", "80")),
-                    isolation_radius_px=float(os.getenv("ISOLATION_RADIUS_PX", "200")),
-                )
-
-            # ── DfMA bay-spacing checks (still handled by legacy agent) ─────
-            # Admittance layer does per-element judgment; grid-level DfMA
-            # rules (bay min/max) remain on enforce_rules.
-            # Cull before enforce_rules so violation counts don't include
-            # soon-to-drop title-block / legend / border noise.
-            pre_cull = _column_dets + framing_raw
-            all_dets, out_of_grid_actions = remove_outside_grid(pre_cull, grid_info)
-            if out_of_grid_actions:
-                kept_ids = {id(d) for d in all_dets}
-                dropped_ids = {id(d) for d in pre_cull if id(d) not in kept_ids}
-                refined_detections = _drop_by_id(refined_detections, dropped_ids)
-                _column_dets = _drop_by_id(_column_dets, dropped_ids)
-                emit(observer.warn(job_id, "outside_grid_culled", {
-                    "count": len(out_of_grid_actions),
-                    "examples": out_of_grid_actions[:5],
-                }))
-
-            enforce_rules(
-                all_dets,
-                grid_info=grid_info,
-                min_bay_mm=float(os.getenv("MIN_BAY_MM", "3000")),
-                max_bay_mm=float(os.getenv("MAX_BAY_MM", "12000")),
+            refined_detections, _column_dets = self._run_intelligence(
+                refined_detections, column_raw, grid_info, image_data,
+                vector_data, safe_dpi, job_id, progress, emit,
             )
-
-            # ── Admittance framework: per-element triage ──────────────────────
-            legend_map = parse_legend(vector_data)
-            legend_map = enrich_with_vision(legend_map, raster, self.semantic_ai)
-            page_rect = vector_data.get("page_rect", [0, 0, 0, 0])
-            ctx = ElementContext(
-                vector_data=vector_data,
-                grid_info=grid_info,
-                legend_map=legend_map,
-                raster=raster,
-                page_width_pt=page_rect[2] - page_rect[0],
-                page_height_pt=page_rect[3] - page_rect[1],
-                dpi=float(image_data.get("dpi", safe_dpi)),
-            )
-            # admittance_judge(all_dets, ctx)
-
-            if raster is not None:
-                save_join_conflict_overlay(
-                    raster, all_dets, f"data/debug/{job_id}_join_conflicts.png",
-                )
-
-            rejected_ids = {
-                id(d) for d in all_dets
-                if (d.get("admittance_decision") or {}).get("action") == REJECT
-            }
-            before = len(refined_detections)
-            refined_detections = _drop_by_id(refined_detections, rejected_ids)
-            _column_dets = _drop_by_id(_column_dets, rejected_ids)
-            deleted = before - len(refined_detections)
-            if deleted:
-                rejected = [d for d in all_dets if id(d) in rejected_ids]
-                lines = []
-                for d in rejected:
-                    dec = d.get("admittance_decision") or {}
-                    c = d.get("center") or []
-                    cxy = f"({c[0]:.0f},{c[1]:.0f})" if len(c) >= 2 else "?"
-                    lines.append(
-                        f"   • {d.get('type','?')} id={d.get('id','?')} @{cxy} — {dec.get('reason','?')}"
-                    )
-                logger.warning(
-                    "🗑️  Admittance rejected {} element(s):\n{}", deleted, "\n".join(lines)
-                )
-                emit(observer.warn(job_id, "admittance_rejections", {"count": deleted}))
-            emit(observer.stage_completed(job_id, 6, {
-                "column_dets_kept": len(_column_dets),
-                "dfma_violations": sum(1 for d in _column_dets if not d.get("is_dfma_compliant", True)),
-            }))
 
             # ── Stage 5: Semantic AI Analysis ─────────────────────────────────
             # Build structured element dict from pixel-space detections
@@ -729,6 +649,108 @@ class PipelineOrchestrator:
             "confidence": grid_info.get("grid_confidence", 0.0),
         }))
         return grid_info, column_raw
+
+    def _run_intelligence(
+        self,
+        refined_detections: list,
+        column_raw: list,
+        grid_info: dict,
+        image_data: dict,
+        vector_data: dict,
+        safe_dpi: int,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[list, list]:
+        """Stage 4c: intelligence middleware — type resolution, validation,
+        out-of-grid cull, DfMA enforce, and admittance triage (extracted from
+        run_pipeline, no logic change). Returns the (possibly reduced)
+        (refined_detections, _column_dets)."""
+        emit(observer.stage_started(job_id, 6, "Intelligence middleware"))
+        progress(58, "Intelligence layer: type resolution & validation…")
+        framing_raw = [d for d in refined_detections if d.get("type") == "structural_framing"]
+        raster = image_data.get("image")
+        _column_dets = []
+        if column_raw and raster is not None:
+            _column_dets = resolve_types(column_raw, raster)
+            _column_dets = validate_elements(
+                _column_dets,
+                grid_info=grid_info,
+                max_grid_dist_px=float(os.getenv("MAX_GRID_DIST_PX", "80")),
+                isolation_radius_px=float(os.getenv("ISOLATION_RADIUS_PX", "200")),
+            )
+
+        # ── DfMA bay-spacing checks (still handled by legacy agent) ─────
+        # Admittance layer does per-element judgment; grid-level DfMA
+        # rules (bay min/max) remain on enforce_rules.
+        # Cull before enforce_rules so violation counts don't include
+        # soon-to-drop title-block / legend / border noise.
+        pre_cull = _column_dets + framing_raw
+        all_dets, out_of_grid_actions = remove_outside_grid(pre_cull, grid_info)
+        if out_of_grid_actions:
+            kept_ids = {id(d) for d in all_dets}
+            dropped_ids = {id(d) for d in pre_cull if id(d) not in kept_ids}
+            refined_detections = _drop_by_id(refined_detections, dropped_ids)
+            _column_dets = _drop_by_id(_column_dets, dropped_ids)
+            emit(observer.warn(job_id, "outside_grid_culled", {
+                "count": len(out_of_grid_actions),
+                "examples": out_of_grid_actions[:5],
+            }))
+
+        enforce_rules(
+            all_dets,
+            grid_info=grid_info,
+            min_bay_mm=float(os.getenv("MIN_BAY_MM", "3000")),
+            max_bay_mm=float(os.getenv("MAX_BAY_MM", "12000")),
+        )
+
+        # ── Admittance framework: per-element triage ──────────────────────
+        legend_map = parse_legend(vector_data)
+        legend_map = enrich_with_vision(legend_map, raster, self.semantic_ai)
+        page_rect = vector_data.get("page_rect", [0, 0, 0, 0])
+        ctx = ElementContext(
+            vector_data=vector_data,
+            grid_info=grid_info,
+            legend_map=legend_map,
+            raster=raster,
+            page_width_pt=page_rect[2] - page_rect[0],
+            page_height_pt=page_rect[3] - page_rect[1],
+            dpi=float(image_data.get("dpi", safe_dpi)),
+        )
+        # admittance_judge(all_dets, ctx)
+
+        if raster is not None:
+            save_join_conflict_overlay(
+                raster, all_dets, f"data/debug/{job_id}_join_conflicts.png",
+            )
+
+        rejected_ids = {
+            id(d) for d in all_dets
+            if (d.get("admittance_decision") or {}).get("action") == REJECT
+        }
+        before = len(refined_detections)
+        refined_detections = _drop_by_id(refined_detections, rejected_ids)
+        _column_dets = _drop_by_id(_column_dets, rejected_ids)
+        deleted = before - len(refined_detections)
+        if deleted:
+            rejected = [d for d in all_dets if id(d) in rejected_ids]
+            lines = []
+            for d in rejected:
+                dec = d.get("admittance_decision") or {}
+                c = d.get("center") or []
+                cxy = f"({c[0]:.0f},{c[1]:.0f})" if len(c) >= 2 else "?"
+                lines.append(
+                    f"   • {d.get('type','?')} id={d.get('id','?')} @{cxy} — {dec.get('reason','?')}"
+                )
+            logger.warning(
+                "🗑️  Admittance rejected {} element(s):\n{}", deleted, "\n".join(lines)
+            )
+            emit(observer.warn(job_id, "admittance_rejections", {"count": deleted}))
+        emit(observer.stage_completed(job_id, 6, {
+            "column_dets_kept": len(_column_dets),
+            "dfma_violations": sum(1 for d in _column_dets if not d.get("is_dfma_compliant", True)),
+        }))
+        return refined_detections, _column_dets
 
     async def _semantic_analysis(
         self,
