@@ -587,148 +587,9 @@ class PipelineOrchestrator:
             # Two build modes controlled by USE_AGENT_BUILDER env var:
             #   "true"  → Claude MCP agent places elements step-by-step (P5/P6)
             #   default → Batch build_model call (original path, unchanged)
-            rvt_path    = None
-            vision_diff = None
-            # rvt_status: "success" | "warnings_accepted" | "skipped" | "failed"
-            rvt_status  = "skipped"
-            rvt_warnings_final: list = []
-            _use_agent  = os.getenv("USE_AGENT_BUILDER", "").lower() == "true"
-            try:
-                if _use_agent:
-                    rvt_path, vision_diff = await self._run_agent_export(recipe, job_id, progress, pdf_filename)
-                    rvt_status = "success" if rvt_path else "failed"
-                else:
-                    current_recipe = recipe
-                    for _attempt in range(3):          # attempt 0, 1, 2
-                        rvt_path, revit_warnings = await self.rvt_exporter.export(
-                            transaction_path, job_id, pdf_filename
-                        )
-
-                        if not revit_warnings or _attempt == 2:
-                            if revit_warnings:
-                                logger.warning(
-                                    f"Revit warnings remain after {_attempt + 1} correction "
-                                    f"attempt(s) — accepted as-is: {revit_warnings}"
-                                )
-                                rvt_warnings_final = revit_warnings
-                                rvt_status = "warnings_accepted"
-                                emit(observer.warn(job_id, "revit_warnings", {
-                                    "attempts": _attempt + 1,
-                                    "warnings": revit_warnings,
-                                }))
-                            else:
-                                rvt_status = "success"
-                            break
-
-                        progress(
-                            90 + _attempt * 3,
-                            f"Revit warnings — correcting (round {_attempt + 1}/3)…",
-                        )
-
-                        # ── Step 1: deterministic pattern-based handler ────────
-                        current_recipe, det_actions, det_accepted, unresolved = (
-                            handle_revit_warnings(revit_warnings, current_recipe)
-                        )
-
-                        if det_accepted and not det_actions and not unresolved:
-                            # Every warning is known-benign — recipe untouched, so
-                            # another build would return the same warnings.
-                            # Stop here: no rebuild, no AI call.
-                            logger.info(
-                                f"Revit warnings accepted as benign — no rebuild "
-                                f"needed: {det_accepted}"
-                            )
-                            rvt_warnings_final = revit_warnings
-                            rvt_status = "warnings_accepted"
-                            emit(observer.warn(job_id, "revit_warnings", {
-                                "attempts": _attempt + 1,
-                                "warnings": revit_warnings,
-                                "accepted": det_accepted,
-                            }))
-                            break
-
-                        if det_actions:
-                            logger.info(
-                                f"Deterministic corrections: {len(det_actions)} fix(es) — "
-                                + ", ".join(det_actions[:3])
-                                + (" …" if len(det_actions) > 3 else "")
-                            )
-                            emit(observer.warn(job_id, "revit_deterministic_corrections", {
-                                "attempt": _attempt + 1,
-                                "actions": det_actions,
-                            }))
-                            with open(transaction_path, "w") as f:
-                                json.dump(current_recipe, f)
-
-                            if not unresolved:
-                                # All warnings handled — retry Revit without AI call
-                                continue
-
-                        # ── Step 2: AI for remaining unresolved warnings ───────
-                        # When nothing matched at all (no fixes, no accepts) pass the
-                        # full list — a matched-but-unfixable handler (e.g. join error
-                        # with no overlapping beam) relies on this fallback.
-                        warnings_for_ai = (
-                            unresolved if (det_actions or det_accepted) else revit_warnings
-                        )
-                        corrections = await self.semantic_ai.analyze_revit_warnings(
-                            warnings_for_ai, current_recipe
-                        )
-                        if not corrections.get("corrections"):
-                            logger.info(
-                                "AI found no actionable corrections for Revit warnings "
-                                f"— proceeding with current RVT: {warnings_for_ai}"
-                            )
-                            rvt_warnings_final = revit_warnings
-                            rvt_status = "warnings_accepted"
-                            emit(observer.warn(job_id, "revit_warnings", {
-                                "attempts":        _attempt + 1,
-                                "warnings":        revit_warnings,
-                                "ai_corrections":  "none_actionable",
-                                "det_actions":     det_actions,
-                            }))
-                            break
-
-                        logger.info(
-                            f"AI correction summary: {corrections.get('summary')} "
-                            f"({len(corrections['corrections'])} change(s))"
-                        )
-                        current_recipe, n_applied = self._apply_revit_corrections(
-                            current_recipe, corrections, warnings_for_ai
-                        )
-                        if n_applied == 0:
-                            # Every proposal was guard-skipped or invalid — the
-                            # recipe is unchanged, so another build would return
-                            # the same warnings. Stop here.
-                            logger.info(
-                                "AI proposed correction(s) but none were applied "
-                                "(guard-skipped/invalid) — accepting warnings: "
-                                f"{warnings_for_ai}"
-                            )
-                            rvt_warnings_final = revit_warnings
-                            rvt_status = "warnings_accepted"
-                            emit(observer.warn(job_id, "revit_warnings", {
-                                "attempts":       _attempt + 1,
-                                "warnings":       revit_warnings,
-                                "ai_corrections": "none_applied",
-                                "det_actions":    det_actions,
-                            }))
-                            break
-                        # Persist the combined (deterministic + AI) corrections
-                        with open(transaction_path, "w") as f:
-                            json.dump(current_recipe, f)
-
-            except Exception as rvt_err:
-                import traceback
-                logger.warning(
-                    f"RVT export skipped — {type(rvt_err).__name__}: {rvt_err}\n"
-                    f"{traceback.format_exc()}"
-                )
-                rvt_status = "failed"
-                emit(observer.warn(job_id, "rvt_export_failed", {
-                    "error_type": type(rvt_err).__name__,
-                    "message": str(rvt_err),
-                }))
+            rvt_path, vision_diff, rvt_status, rvt_warnings_final = await self._export_rvt(
+                recipe, transaction_path, job_id, pdf_filename, progress, emit,
+            )
 
             emit(observer.stage_completed(job_id, 9, {
                 "gltf": gltf_out,
@@ -779,6 +640,164 @@ class PipelineOrchestrator:
             monitor.stop()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    async def _export_rvt(
+        self,
+        recipe: dict,
+        transaction_path: str,
+        job_id: str,
+        pdf_filename: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[str | None, dict | None, str, list]:
+        """Stage 7 RVT build, extracted verbatim from run_pipeline (no logic
+        change). Two modes via USE_AGENT_BUILDER: the Claude MCP agent, or the
+        batch exporter with a 3-attempt deterministic+AI Revit-warning
+        correction loop. RVT failure is caught here so the job still completes
+        with a glTF. Returns (rvt_path, vision_diff, rvt_status, rvt_warnings_final)."""
+        rvt_path    = None
+        vision_diff = None
+        # rvt_status: "success" | "warnings_accepted" | "skipped" | "failed"
+        rvt_status  = "skipped"
+        rvt_warnings_final: list = []
+        _use_agent  = os.getenv("USE_AGENT_BUILDER", "").lower() == "true"
+        try:
+            if _use_agent:
+                rvt_path, vision_diff = await self._run_agent_export(recipe, job_id, progress, pdf_filename)
+                rvt_status = "success" if rvt_path else "failed"
+            else:
+                current_recipe = recipe
+                for _attempt in range(3):          # attempt 0, 1, 2
+                    rvt_path, revit_warnings = await self.rvt_exporter.export(
+                        transaction_path, job_id, pdf_filename
+                    )
+
+                    if not revit_warnings or _attempt == 2:
+                        if revit_warnings:
+                            logger.warning(
+                                f"Revit warnings remain after {_attempt + 1} correction "
+                                f"attempt(s) — accepted as-is: {revit_warnings}"
+                            )
+                            rvt_warnings_final = revit_warnings
+                            rvt_status = "warnings_accepted"
+                            emit(observer.warn(job_id, "revit_warnings", {
+                                "attempts": _attempt + 1,
+                                "warnings": revit_warnings,
+                            }))
+                        else:
+                            rvt_status = "success"
+                        break
+
+                    progress(
+                        90 + _attempt * 3,
+                        f"Revit warnings — correcting (round {_attempt + 1}/3)…",
+                    )
+
+                    # ── Step 1: deterministic pattern-based handler ────────
+                    current_recipe, det_actions, det_accepted, unresolved = (
+                        handle_revit_warnings(revit_warnings, current_recipe)
+                    )
+
+                    if det_accepted and not det_actions and not unresolved:
+                        # Every warning is known-benign — recipe untouched, so
+                        # another build would return the same warnings.
+                        # Stop here: no rebuild, no AI call.
+                        logger.info(
+                            f"Revit warnings accepted as benign — no rebuild "
+                            f"needed: {det_accepted}"
+                        )
+                        rvt_warnings_final = revit_warnings
+                        rvt_status = "warnings_accepted"
+                        emit(observer.warn(job_id, "revit_warnings", {
+                            "attempts": _attempt + 1,
+                            "warnings": revit_warnings,
+                            "accepted": det_accepted,
+                        }))
+                        break
+
+                    if det_actions:
+                        logger.info(
+                            f"Deterministic corrections: {len(det_actions)} fix(es) — "
+                            + ", ".join(det_actions[:3])
+                            + (" …" if len(det_actions) > 3 else "")
+                        )
+                        emit(observer.warn(job_id, "revit_deterministic_corrections", {
+                            "attempt": _attempt + 1,
+                            "actions": det_actions,
+                        }))
+                        with open(transaction_path, "w") as f:
+                            json.dump(current_recipe, f)
+
+                        if not unresolved:
+                            # All warnings handled — retry Revit without AI call
+                            continue
+
+                    # ── Step 2: AI for remaining unresolved warnings ───────
+                    # When nothing matched at all (no fixes, no accepts) pass the
+                    # full list — a matched-but-unfixable handler (e.g. join error
+                    # with no overlapping beam) relies on this fallback.
+                    warnings_for_ai = (
+                        unresolved if (det_actions or det_accepted) else revit_warnings
+                    )
+                    corrections = await self.semantic_ai.analyze_revit_warnings(
+                        warnings_for_ai, current_recipe
+                    )
+                    if not corrections.get("corrections"):
+                        logger.info(
+                            "AI found no actionable corrections for Revit warnings "
+                            f"— proceeding with current RVT: {warnings_for_ai}"
+                        )
+                        rvt_warnings_final = revit_warnings
+                        rvt_status = "warnings_accepted"
+                        emit(observer.warn(job_id, "revit_warnings", {
+                            "attempts":        _attempt + 1,
+                            "warnings":        revit_warnings,
+                            "ai_corrections":  "none_actionable",
+                            "det_actions":     det_actions,
+                        }))
+                        break
+
+                    logger.info(
+                        f"AI correction summary: {corrections.get('summary')} "
+                        f"({len(corrections['corrections'])} change(s))"
+                    )
+                    current_recipe, n_applied = self._apply_revit_corrections(
+                        current_recipe, corrections, warnings_for_ai
+                    )
+                    if n_applied == 0:
+                        # Every proposal was guard-skipped or invalid — the
+                        # recipe is unchanged, so another build would return
+                        # the same warnings. Stop here.
+                        logger.info(
+                            "AI proposed correction(s) but none were applied "
+                            "(guard-skipped/invalid) — accepting warnings: "
+                            f"{warnings_for_ai}"
+                        )
+                        rvt_warnings_final = revit_warnings
+                        rvt_status = "warnings_accepted"
+                        emit(observer.warn(job_id, "revit_warnings", {
+                            "attempts":       _attempt + 1,
+                            "warnings":       revit_warnings,
+                            "ai_corrections": "none_applied",
+                            "det_actions":    det_actions,
+                        }))
+                        break
+                    # Persist the combined (deterministic + AI) corrections
+                    with open(transaction_path, "w") as f:
+                        json.dump(current_recipe, f)
+
+        except Exception as rvt_err:
+            import traceback
+            logger.warning(
+                f"RVT export skipped — {type(rvt_err).__name__}: {rvt_err}\n"
+                f"{traceback.format_exc()}"
+            )
+            rvt_status = "failed"
+            emit(observer.warn(job_id, "rvt_export_failed", {
+                "error_type": type(rvt_err).__name__,
+                "message": str(rvt_err),
+            }))
+        return rvt_path, vision_diff, rvt_status, rvt_warnings_final
 
     async def _run_agent_export(
         self,
