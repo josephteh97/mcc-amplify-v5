@@ -599,6 +599,31 @@ The script waits for the backend to be ready before starting the frontend. Press
 
 ---
 
+## Remote review access (free)
+
+The app runs on the office Linux box (GPU inference, local Ollama, the Windows Revit machine on the LAN), so it can't move to a static host like Vercel — and its LAN address (`http://192.168.x.x:5173`) is unreachable from outside the company. To let a reviewer open the **full app** from anywhere on mobile data, `scripts/share.sh` exposes the built app on port `8000` through **Microsoft Dev Tunnels** — a free, outbound-only tunnel (no inbound firewall change) with a stable `https://…devtunnels.ms` URL. The backend already serves `frontend/dist` at `/` plus `/api` and `/ws` on one port, and all frontend calls are relative + protocol-aware, so everything (including WebSockets → `wss://`) works over the single tunnel URL with no code change.
+
+**One-time setup (host box):**
+```bash
+# install the devtunnel CLI: https://learn.microsoft.com/azure/developer/dev-tunnels/get-started
+devtunnel user login -g          # free GitHub account (host side only)
+```
+
+**Each review session:**
+```bash
+./scripts/run.sh                 # backend + (LAN) frontend, as usual — keep running
+./scripts/share.sh               # rebuilds dist if stale, then prints the public https URL
+```
+Send that URL to the reviewer. On his phone (mobile data, off the office wifi) he opens it — first visit shows a one-time Dev Tunnels "continue" notice, then the app loads. `Ctrl-C` stops public access; the **same URL** works next time (the persistent tunnel is reused; unused tunnels expire only after 30 days of inactivity, on a sliding window).
+
+Other modes: `./scripts/share.sh --status` (backend / build / login / tunnel state), `--no-build` (skip rebuild), `--recreate` (new tunnel, URL changes), `--quick` (zero-account `cloudflared` fallback whose URL rotates each run — for emergencies).
+
+> ⚠️ **Security — read before sharing.** The API currently has **no authentication**: while the tunnel is hosting, anyone who has the URL can upload, view/download every drawing and RVT, and drive the Revit-session endpoints. Mitigations: host **on demand** (stop it when not reviewing), treat the URL as a secret shared only with the reviewer, and clear tunneling out of the corporate LAN with your IT team first. Free hardening upgrades when you want them: (1) flip the tunnel from anonymous to **required Microsoft/GitHub sign-in** (`devtunnel access` — Access-style auth, no domain needed); (2) the planned `remote-access-hardening` change (env-gated Basic-Auth + enforce the currently-unread `MAX_UPLOAD_SIZE`). A future `share-links` change would add read-only per-job 3D viewer links (that piece *could* live on Vercel) for "view results only" sharing without exposing the box.
+
+Free-tier data/bandwidth limits apply (fine for one reviewer; large RVT downloads count against them) — current figures: <https://aka.ms/devtunnels/limits>.
+
+---
+
 ## System Requirements
 
 ### Ubuntu Machine

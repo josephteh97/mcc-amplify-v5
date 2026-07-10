@@ -518,5 +518,8 @@ CLAUDE.md
 conversation/
 
 
+## remote review access — machine-local persistent tunnel id (scripts/share.sh)
+.devtunnel-id
+
 ## openspec
 openspec/
