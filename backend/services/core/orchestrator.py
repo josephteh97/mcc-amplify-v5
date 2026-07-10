@@ -185,11 +185,9 @@ class PipelineOrchestrator:
 
         try:
             # ── Stage 1: Security Check ────────────────────────────────────────
-            emit(observer.stage_started(job_id, 1, "Security & size check"))
-            progress(5, "Security & size check…")
-            secure_context = await self.security.safe_render(pdf_path)
-            safe_dpi = secure_context.get("dpi", 150)
-            emit(observer.stage_completed(job_id, 1, {"dpi": safe_dpi, "method": secure_context.get("method")}))
+            secure_context, safe_dpi = await self._security_check(
+                pdf_path, job_id, progress, emit,
+            )
 
             # ── Stage 2: Source data acquisition (parallel I/O) ───────────────
             vector_data, image_data, schedule_page_texts, is_scanned = await self._acquire_sources(
@@ -317,28 +315,10 @@ class PipelineOrchestrator:
             # ── Stage 5: Semantic AI Analysis ─────────────────────────────────
             # Build structured element dict from pixel-space detections
             # so the geometry generator can snap them to the grid.
-            emit(observer.stage_started(job_id, 7, "Semantic AI analysis"))
-            progress(60, "AI semantic analysis…")
-            structured_elements = self._format_for_geometry(refined_detections)
-
-            # ── Stage 3b: Column annotation parsing ───────────────────────────
-            # Match PDF text labels (e.g. "C1 800x800", "C20 Ø200") to the
-            # YOLO-detected columns so geometry_generator uses real dimensions.
-            # Must run AFTER _format_for_geometry() so structured_elements is
-            # a dict with a "columns" key, not a raw list from YOLO.
-            structured_elements = annotate_columns(
-                structured_elements, vector_data, image_data,
-                extra_schedule_texts=schedule_page_texts,
-                semantic_ai=self.semantic_ai,
+            enriched_data = await self._semantic_analysis(
+                refined_detections, vector_data, image_data, schedule_page_texts,
+                grid_info, job_id, progress, emit,
             )
-            enriched_data = await self.semantic_ai.analyze(
-                image_data,
-                structured_elements,
-                grid_info,
-            )
-            # ── Checkpoint: save enriched data for debugging / re-runs ──────────
-            self._save_job_checkpoint(job_id, "enriched.json", enriched_data)
-            emit(observer.stage_completed(job_id, 7, {"enriched_elements": len(enriched_data) if hasattr(enriched_data, "__len__") else None}))
 
             # ── Stage 6: 3D Geometry Generation ───────────────────────────────
             # Apply project profile defaults before generating geometry so that
@@ -512,6 +492,22 @@ class PipelineOrchestrator:
             monitor.stop()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    async def _security_check(
+        self,
+        pdf_path: str,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[dict, int]:
+        """Stage 1: security + size check / safe render (extracted from
+        run_pipeline, no logic change). Returns (secure_context, safe_dpi)."""
+        emit(observer.stage_started(job_id, 1, "Security & size check"))
+        progress(5, "Security & size check…")
+        secure_context = await self.security.safe_render(pdf_path)
+        safe_dpi = secure_context.get("dpi", 150)
+        emit(observer.stage_completed(job_id, 1, {"dpi": safe_dpi, "method": secure_context.get("method")}))
+        return secure_context, safe_dpi
 
     async def _acquire_sources(
         self,
@@ -733,6 +729,44 @@ class PipelineOrchestrator:
             "confidence": grid_info.get("grid_confidence", 0.0),
         }))
         return grid_info, column_raw
+
+    async def _semantic_analysis(
+        self,
+        refined_detections: list,
+        vector_data: dict,
+        image_data: dict,
+        schedule_page_texts: list,
+        grid_info: dict,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ):
+        """Stage 5: build structured elements, parse column annotations, and run
+        the semantic AI analysis (extracted from run_pipeline, no logic change).
+        Returns enriched_data."""
+        emit(observer.stage_started(job_id, 7, "Semantic AI analysis"))
+        progress(60, "AI semantic analysis…")
+        structured_elements = self._format_for_geometry(refined_detections)
+
+        # ── Stage 3b: Column annotation parsing ───────────────────────────
+        # Match PDF text labels (e.g. "C1 800x800", "C20 Ø200") to the
+        # YOLO-detected columns so geometry_generator uses real dimensions.
+        # Must run AFTER _format_for_geometry() so structured_elements is
+        # a dict with a "columns" key, not a raw list from YOLO.
+        structured_elements = annotate_columns(
+            structured_elements, vector_data, image_data,
+            extra_schedule_texts=schedule_page_texts,
+            semantic_ai=self.semantic_ai,
+        )
+        enriched_data = await self.semantic_ai.analyze(
+            image_data,
+            structured_elements,
+            grid_info,
+        )
+        # ── Checkpoint: save enriched data for debugging / re-runs ──────────
+        self._save_job_checkpoint(job_id, "enriched.json", enriched_data)
+        emit(observer.stage_completed(job_id, 7, {"enriched_elements": len(enriched_data) if hasattr(enriched_data, "__len__") else None}))
+        return enriched_data
 
     async def _export_rvt(
         self,
