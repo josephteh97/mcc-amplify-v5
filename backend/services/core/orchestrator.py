@@ -209,64 +209,24 @@ class PipelineOrchestrator:
             # later). Independent of -00 YOLO/intelligence — only needs the
             # enlarged renders + -00 grid mm spacings. Runs here so joints are
             # available for the glTF export and Stage 6.6 pair policy.
-            enlarged_results: list = []
-            joints_00: list = []
-            if enlarged_paths:
-                emit(observer.stage_started(job_id, 31, "Enlarged quadrants + construction joints"))
-                progress(35, "Enlarged quadrants + construction joints…")
-                yolo = self.column_agent.model
-                enlarged_results = await asyncio.gather(*[
-                    extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
-                ])
-                joints_00 = await detect_construction_joints(enlarged_results, grid_info)
-                self._save_job_checkpoint(
-                    job_id, "joints_00.json",
-                    [_dataclass_to_jsonable(j) for j in joints_00],
-                )
-                emit(observer.stage_completed(job_id, 31, {
-                    "enlarged_pages": len(enlarged_results),
-                    "joints":         len(joints_00),
-                }))
+            enlarged_results, joints_00 = await self._detect_enlarged_joints(
+                enlarged_paths, grid_info, job_id, progress, emit,
+            )
 
             # ── Stage 4: Detection Merger + Parser ────────────────────────────
-            emit(observer.stage_started(job_id, 4, "Detection merger + parser"))
-            progress(45, "Fusing detections with vector geometry…")
-            fused_data = await self.fusion.fuse(
-                vector_data,
-                col_dets,
-                {
-                    "width":  image_data["width"],
-                    "height": image_data["height"],
-                    "dpi":    image_data.get("dpi", safe_dpi),
-                },
+            refined_detections = await self._merge_detections(
+                vector_data, col_dets, image_data, safe_dpi,
+                wall_dets, sf_dets, stair_dets, lift_dets, slab_dets,
+                job_id, progress, emit,
             )
-            # Refined column detections from fusion; other agents appended as-is.
-            refined_detections = (
-                (fused_data.get("refined_px") or col_dets)
-                + wall_dets + sf_dets + stair_dets + lift_dets + slab_dets
-            )
-            emit(observer.stage_completed(job_id, 4, {"refined_count": len(refined_detections)}))
 
             # ── Stage 4b: Align grid pixel reference to column centres ─────────
             # Grid mm spacings come from PDF vector annotations (authoritative).
             # Pixel positions can be 10–40 px off from rendered column centres
             # due to rasterisation; align them while preserving all mm spacings.
-            column_raw = [d for d in refined_detections if d.get("type") == "column"]
-            if len(column_raw) >= 2:
-                grid_info = self.grid_detector.align_pixels_to_columns(
-                    grid_info, column_raw
-                )
-                logger.info(
-                    f"Grid pixel alignment complete — "
-                    f"{len(grid_info.get('x_lines_px',[]))} V × "
-                    f"{len(grid_info.get('y_lines_px',[]))} H lines (PDF-authoritative)."
-                )
-            emit(observer.stage_completed(job_id, 5, {
-                "grid_source": grid_info.get("source"),
-                "x_lines": len(grid_info.get("x_lines_px", [])),
-                "y_lines": len(grid_info.get("y_lines_px", [])),
-                "confidence": grid_info.get("grid_confidence", 0.0),
-            }))
+            grid_info, column_raw = self._align_grid(
+                refined_detections, grid_info, job_id, emit,
+            )
 
             # ── Stage 4c: Intelligence middleware (post-detection, pre-geometry) ──
             emit(observer.stage_started(job_id, 6, "Intelligence middleware"))
@@ -677,6 +637,102 @@ class PipelineOrchestrator:
         # as tensors and can be GC'd now.
         gc.collect()
         return grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets
+
+    async def _detect_enlarged_joints(
+        self,
+        enlarged_paths,
+        grid_info: dict,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> tuple[list, list]:
+        """Stage 3b: enlarged-quadrant extraction + construction-joint detection
+        (extracted from run_pipeline, no logic change). Returns
+        (enlarged_results, joints_00); both empty when no enlarged pages."""
+        enlarged_results: list = []
+        joints_00: list = []
+        if enlarged_paths:
+            emit(observer.stage_started(job_id, 31, "Enlarged quadrants + construction joints"))
+            progress(35, "Enlarged quadrants + construction joints…")
+            yolo = self.column_agent.model
+            enlarged_results = await asyncio.gather(*[
+                extract_enlarged(Path(p), yolo_model=yolo) for p in enlarged_paths
+            ])
+            joints_00 = await detect_construction_joints(enlarged_results, grid_info)
+            self._save_job_checkpoint(
+                job_id, "joints_00.json",
+                [_dataclass_to_jsonable(j) for j in joints_00],
+            )
+            emit(observer.stage_completed(job_id, 31, {
+                "enlarged_pages": len(enlarged_results),
+                "joints":         len(joints_00),
+            }))
+        return enlarged_results, joints_00
+
+    async def _merge_detections(
+        self,
+        vector_data: dict,
+        col_dets: list,
+        image_data: dict,
+        safe_dpi: int,
+        wall_dets: list,
+        sf_dets: list,
+        stair_dets: list,
+        lift_dets: list,
+        slab_dets: list,
+        job_id: str,
+        progress: Callable[[int, str], None],
+        emit: Callable,
+    ) -> list:
+        """Stage 4: fuse column detections with vector geometry, then append the
+        other agents' detections as-is (extracted from run_pipeline, no logic
+        change). Returns refined_detections."""
+        emit(observer.stage_started(job_id, 4, "Detection merger + parser"))
+        progress(45, "Fusing detections with vector geometry…")
+        fused_data = await self.fusion.fuse(
+            vector_data,
+            col_dets,
+            {
+                "width":  image_data["width"],
+                "height": image_data["height"],
+                "dpi":    image_data.get("dpi", safe_dpi),
+            },
+        )
+        # Refined column detections from fusion; other agents appended as-is.
+        refined_detections = (
+            (fused_data.get("refined_px") or col_dets)
+            + wall_dets + sf_dets + stair_dets + lift_dets + slab_dets
+        )
+        emit(observer.stage_completed(job_id, 4, {"refined_count": len(refined_detections)}))
+        return refined_detections
+
+    def _align_grid(
+        self,
+        refined_detections: list,
+        grid_info: dict,
+        job_id: str,
+        emit: Callable,
+    ) -> tuple[dict, list]:
+        """Stage 4b: snap the grid's pixel reference onto detected column centres
+        (extracted from run_pipeline, no logic change). Returns
+        (grid_info, column_raw)."""
+        column_raw = [d for d in refined_detections if d.get("type") == "column"]
+        if len(column_raw) >= 2:
+            grid_info = self.grid_detector.align_pixels_to_columns(
+                grid_info, column_raw
+            )
+            logger.info(
+                f"Grid pixel alignment complete — "
+                f"{len(grid_info.get('x_lines_px',[]))} V × "
+                f"{len(grid_info.get('y_lines_px',[]))} H lines (PDF-authoritative)."
+            )
+        emit(observer.stage_completed(job_id, 5, {
+            "grid_source": grid_info.get("source"),
+            "x_lines": len(grid_info.get("x_lines_px", [])),
+            "y_lines": len(grid_info.get("y_lines_px", [])),
+            "confidence": grid_info.get("grid_confidence", 0.0),
+        }))
+        return grid_info, column_raw
 
     async def _export_rvt(
         self,
