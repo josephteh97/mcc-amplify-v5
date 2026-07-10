@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
 # Remote review access — expose the BUILT app (backend :8000, which already serves
-# frontend/dist at / plus /api and /ws) through a free Microsoft Dev Tunnels URL so
-# an external reviewer can use the full app from anywhere on mobile data.
-#
-# The office LAN dev flow (scripts/run.sh, Vite :5173) is untouched. We tunnel :8000,
-# never :5173. Command syntax per the devtunnel CLI reference (Microsoft Learn 2026-02):
-#   https://learn.microsoft.com/azure/developer/dev-tunnels/cli-commands
+# frontend/dist + /api + /ws) through a free Microsoft Dev Tunnels URL so an
+# external reviewer can use the full app from anywhere on mobile data. LAN dev
+# (scripts/run.sh, Vite :5173) is untouched; we tunnel :8000, never :5173.
+# devtunnel CLI ref: https://learn.microsoft.com/azure/developer/dev-tunnels/cli-commands
 #
 # One-time host setup (free GitHub account):   devtunnel user login -g
 #
-# Usage:
-#   ./scripts/share.sh              build-if-stale, verify backend, host the tunnel (Ctrl-C stops)
-#   ./scripts/share.sh --no-build   skip the frontend rebuild
-#   ./scripts/share.sh --status     report backend / dist / login / tunnel state, then exit
-#   ./scripts/share.sh --quick      zero-account cloudflared fallback (rotating URL)
-#   ./scripts/share.sh --recreate   drop the persistent tunnel and rebuild it next run
+# Default hosts a TEMPORARY tunnel (rotating URL) — reliable, always works.
+# Add --stable to try a PERSISTENT tunnel whose URL stays the same across runs
+# (a reusable link); it falls back to temporary if that setup can't complete.
 #
-# Preference: a persistent tunnel gives a STABLE url reused across restarts. If that
-# setup can't complete, the script falls back to a TEMPORARY tunnel that always works
-# but whose url changes each run. Override the persistent id:
-#   SHARE_TUNNEL_ID=your-unique-id ./scripts/share.sh
+# Usage:
+#   ./scripts/share.sh             host a temporary tunnel (rotating URL)
+#   ./scripts/share.sh --stable    try a persistent tunnel (stable URL), else temporary
+#   ./scripts/share.sh --no-build  skip the frontend rebuild
+#   ./scripts/share.sh --status    report backend / dist / login / tunnel state, then exit
+#   ./scripts/share.sh --quick     zero-account cloudflared fallback (rotating URL)
+#   ./scripts/share.sh --recreate  delete the persistent tunnel + its saved id
+# Override the persistent id:  SHARE_TUNNEL_ID=your-id ./scripts/share.sh --stable
 
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -28,6 +27,7 @@ PORT=8000
 ID_FILE="$ROOT/.devtunnel-id"
 DEFAULT_TUNNEL_ID=mcc-amplify
 BUILD=1
+STABLE=0
 
 c_red(){ printf '\033[31m%s\033[0m\n' "$*"; }
 c_grn(){ printf '\033[32m%s\033[0m\n' "$*"; }
@@ -38,19 +38,26 @@ share.sh — expose the built app (:8000) over a free Microsoft Dev Tunnels URL 
 an off-LAN reviewer. The LAN dev flow (scripts/run.sh, Vite :5173) is unaffected.
 
 Usage:
-  ./scripts/share.sh              build-if-stale, verify backend, host the tunnel (Ctrl-C stops)
-  ./scripts/share.sh --no-build   skip the frontend rebuild
-  ./scripts/share.sh --status     report backend / dist / login / tunnel state, then exit
-  ./scripts/share.sh --quick      zero-account cloudflared fallback (rotating URL)
-  ./scripts/share.sh --recreate   drop the persistent tunnel and rebuild it next run
+  ./scripts/share.sh             host a temporary tunnel (rotating URL) — reliable default
+  ./scripts/share.sh --stable    try a persistent tunnel (stable URL), else temporary
+  ./scripts/share.sh --no-build  skip the frontend rebuild
+  ./scripts/share.sh --status    report backend / dist / login / tunnel state, then exit
+  ./scripts/share.sh --quick     zero-account cloudflared fallback (rotating URL)
+  ./scripts/share.sh --recreate  delete the persistent tunnel + its saved id
 
 One-time setup:  devtunnel user login -g   (add -d if no browser opens)
-Override the persistent tunnel id:  SHARE_TUNNEL_ID=your-unique-id ./scripts/share.sh
+Override the persistent tunnel id:  SHARE_TUNNEL_ID=your-id ./scripts/share.sh --stable
 EOF
 }
 
+# Guard every devtunnel MANAGEMENT call against hangs: they can block on a hidden
+# confirmation / license prompt or a slow network. `</dev/null` denies any prompt
+# its stdin; `timeout` caps the wait. `devtunnel host` is intentionally NOT wrapped
+# (it runs until Ctrl-C).
+dt(){ timeout "$1" devtunnel "${@:2}" </dev/null; }
+
 # `devtunnel user show` exits 0 even when signed out, so detect it by text.
-devtunnel_signed_out(){ devtunnel user show 2>&1 | grep -qiE 'not logged in|logged out|no user|anonymous'; }
+devtunnel_signed_out(){ dt 15 user show 2>&1 | grep -qiE 'not logged in|logged out|no user|anonymous'; }
 
 backend_up(){
   curl -fsS --max-time 3 "http://localhost:$PORT/health"     >/dev/null 2>&1 ||
@@ -84,16 +91,23 @@ preflight(){
   backend_up || c_ylw "warning: backend not answering on :$PORT — start ./scripts/run.sh in another terminal, or the URL will load nothing."
 }
 
-# Host the app. Prefer a persistent tunnel (stable url); fall back to a temporary
-# tunnel (rotating url) that always works. Uses the canonical create -> port create
-# (last-used) -> host flow — no `devtunnel set`, which breaks the last-used context.
-host_tunnel(){
+# Bulletproof: one command creates + hosts a temporary tunnel. URL rotates per run.
+host_temp(){
+  c_ylw "Hosting a TEMPORARY tunnel on :$PORT — the URL changes each run (re-send it each session)."
+  c_grn "Copy the https://…devtunnels.ms URL printed below. Ctrl-C stops public access."
+  echo; exec devtunnel host -p "$PORT" --allow-anonymous
+}
+
+# Try a persistent tunnel for a STABLE url. exec-hosts on success; returns non-zero
+# to let the caller fall back to a temporary tunnel. All management calls are
+# hang-guarded via dt(). Canonical create -> port create (last-used) -> host flow.
+host_stable(){
   local id out
   # 1) Reuse a stored, still-existing persistent tunnel.
   if [ -f "$ID_FILE" ]; then
     id="$(cat "$ID_FILE")"
-    if devtunnel show "$id" >/dev/null 2>&1; then
-      devtunnel port create -p "$PORT" --protocol http >/dev/null 2>&1 || true  # ensure port; ignore "exists"
+    if dt 15 show "$id" >/dev/null 2>&1; then
+      dt 20 port create -p "$PORT" --protocol http >/dev/null 2>&1 || true  # ensure port; ignore "exists"
       c_grn "Hosting persistent tunnel '$id' (stable URL). Ctrl-C stops public access."
       echo; exec devtunnel host "$id"
     fi
@@ -101,12 +115,12 @@ host_tunnel(){
     rm -f "$ID_FILE"
   fi
 
-  # 2) Create a fresh persistent tunnel for a stable URL (clear any orphan first).
+  # 2) Create a fresh persistent tunnel (clear any orphan first).
   id="${SHARE_TUNNEL_ID:-$DEFAULT_TUNNEL_ID}"
   c_ylw "Setting up persistent tunnel '$id' (stable URL)…"
-  devtunnel delete "$id" >/dev/null 2>&1 || true
-  if out="$(devtunnel create "$id" -a --expiration 30d 2>&1)" \
-     && devtunnel port create -p "$PORT" --protocol http >/dev/null 2>&1; then
+  dt 20 delete "$id" >/dev/null 2>&1 || true
+  if out="$(dt 30 create "$id" -a --expiration 30d 2>&1)" \
+     && dt 20 port create -p "$PORT" --protocol http >/dev/null 2>&1; then
     echo "$id" > "$ID_FILE"
     c_grn "Persistent tunnel ready — this URL stays the same next time. Ctrl-C stops."
     echo; exec devtunnel host   # host the last-used tunnel (the one just created)
@@ -116,17 +130,15 @@ host_tunnel(){
   if printf '%s' "$out" | grep -qiE 'anonymous|unauthorized|not permitted|access scope|login'; then
     c_red "Not signed in — run once:  devtunnel user login -g"; exit 1
   fi
-
-  # 3) Bulletproof fallback: one-command temporary tunnel (url rotates per run).
-  c_ylw "Persistent setup didn't complete — hosting a TEMPORARY tunnel instead (URL changes each run)."
-  c_grn "Copy the https://…devtunnels.ms URL printed below. Ctrl-C stops."
-  echo; exec devtunnel host -p "$PORT" --allow-anonymous
+  c_ylw "Persistent setup didn't complete — falling back to a temporary tunnel."
+  return 1
 }
 
 # ── arg parse ───────────────────────────────────────────────────────────────
 MODE=host
 for arg in "$@"; do
   case "$arg" in
+    --stable)   STABLE=1 ;;
     --no-build) BUILD=0 ;;
     --status)   MODE=status ;;
     --quick)    MODE=quick ;;
@@ -147,9 +159,9 @@ case "$MODE" in
       else
         c_grn "devtunnel      : signed in"
         if [ -f "$ID_FILE" ]; then
-          id="$(cat "$ID_FILE")"; echo "stored tunnel  : $id"; devtunnel show "$id" 2>/dev/null || c_ylw "  (not on service — recreated on next host)"
+          id="$(cat "$ID_FILE")"; echo "stored tunnel  : $id (used by --stable)"; dt 15 show "$id" 2>/dev/null || c_ylw "  (not on service — recreated on next --stable host)"
         else
-          echo "stored tunnel  : none yet (created on first host)"
+          echo "stored tunnel  : none (default is a temporary tunnel; use --stable for a persistent one)"
         fi
       fi
     else
@@ -168,14 +180,18 @@ case "$MODE" in
     require_devtunnel
     id="${SHARE_TUNNEL_ID:-$(cat "$ID_FILE" 2>/dev/null || echo "$DEFAULT_TUNNEL_ID")}"
     c_ylw "Deleting persistent tunnel '$id'…"
-    devtunnel delete "$id" >/dev/null 2>&1 || true
+    dt 20 delete "$id" >/dev/null 2>&1 || true
     rm -f "$ID_FILE"
-    c_grn "Done. Run ./scripts/share.sh to create + host a fresh tunnel."
+    c_grn "Done. Run ./scripts/share.sh --stable to create + host a fresh persistent tunnel."
     ;;
 
   host)
     require_devtunnel
     preflight
-    host_tunnel
+    if [ "$STABLE" = 1 ]; then
+      host_stable || host_temp
+    else
+      host_temp
+    fi
     ;;
 esac
