@@ -59,19 +59,31 @@ require_devtunnel(){
     c_red "devtunnel CLI not found. Install it, then: devtunnel user login -g"
     c_red "  https://learn.microsoft.com/azure/developer/dev-tunnels/get-started"
     exit 1; }
-  devtunnel user show >/dev/null 2>&1 || {
-    c_red "Not signed in to Dev Tunnels. Run once:  devtunnel user login -g"
-    exit 1; }
+  # `devtunnel user show` exits 0 even when logged out, so parse its text.
+  if devtunnel user show 2>&1 | grep -qiE 'not logged in|logged out|no user|anonymous'; then
+    c_red "Not signed in to Dev Tunnels — creating a tunnel needs a (free) GitHub/Microsoft account."
+    c_red "Run once, then rerun this script:"
+    c_red "    devtunnel user login -g        # add -d for device-code login if no browser opens"
+    exit 1
+  fi
 }
 
 # Create the persistent tunnel + port + anonymous access if it doesn't exist yet.
 ensure_tunnel(){
-  local id="$1"
+  local id="$1" out
   if devtunnel show "$id" >/dev/null 2>&1; then return 0; fi
   c_ylw "Creating persistent tunnel '$id' (first run)…"
-  if ! devtunnel create "$id" -a --expiration 30d; then
-    c_red "Could not create tunnel id '$id' (already taken or invalid)."
-    c_red "Pick a unique id and rerun:  SHARE_TUNNEL_ID=your-unique-id ./scripts/share.sh"
+  if ! out="$(devtunnel create "$id" -a --expiration 30d 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    if printf '%s' "$out" | grep -qiE 'anonymous|unauthorized|not permitted|access scope|forbidden|login'; then
+      c_red "Not signed in to Dev Tunnels — creation needs a (free) GitHub/Microsoft account."
+      c_red "Run once, then rerun this script:   devtunnel user login -g"
+    elif printf '%s' "$out" | grep -qiE 'already|exists|taken|conflict|in use'; then
+      c_red "Tunnel id '$id' is taken. Rerun with a unique id:"
+      c_red "    SHARE_TUNNEL_ID=your-unique-id ./scripts/share.sh"
+    else
+      c_red "Tunnel creation failed (see the service error above)."
+    fi
     exit 1
   fi
   devtunnel set "$id" >/dev/null 2>&1 || true
