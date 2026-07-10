@@ -240,6 +240,10 @@ _ReSharper*/
 # DATA DIRECTORIES
 # ============================================
 
+# Per-job runtime artifacts — checkpoints, renders, exported RVT/glTF, jobs.db.
+# Regenerated per machine; never committed.
+backend/data/
+
 # Database files
 *.db
 *.sqlite
