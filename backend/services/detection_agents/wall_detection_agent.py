@@ -32,7 +32,7 @@ import numpy as np
 from loguru import logger
 
 from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
-from backend.services.walls.phase_filter import filter_magenta
+from backend.services.walls.phase_filter import filter_magenta, to_model_input
 from backend.services.walls.thickness import thickness_is_confident
 from backend.services.walls.unet import sha256_file
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
@@ -100,6 +100,7 @@ class WallDetectionAgent(DetectionAgent):
             model=model,
             model_checkpoint_id=meta["model_checkpoint_id"],
             device=meta["device"],
+            in_channels=meta["in_channels"],
         )
 
     # ── Detection ──────────────────────────────────────────────────────────
@@ -113,9 +114,11 @@ class WallDetectionAgent(DetectionAgent):
     def _detect_sync(self, image: np.ndarray) -> list[dict]:
         self._ensure_model()
 
-        gray = (filter_magenta(image, self.config) if self.config.magenta_filter
-                else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY))
-        image_sha = hashlib.sha256(np.ascontiguousarray(gray)).hexdigest()
+        in_channels = self._segmenter.in_channels
+        model_input = (filter_magenta(image, self.config, in_channels)
+                       if self.config.magenta_filter
+                       else to_model_input(image, in_channels))
+        image_sha = hashlib.sha256(np.ascontiguousarray(model_input)).hexdigest()
         cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
 
         cached = self._cache_load(cache_key, image)
@@ -123,7 +126,7 @@ class WallDetectionAgent(DetectionAgent):
             logger.info("WallDetectionAgent: cache hit ({}) — inference skipped", cache_key)
             return cached
 
-        mask = segment_plan(gray, self._segmenter, self.config)
+        mask = segment_plan(model_input, self._segmenter, self.config)
         traces, junctions = vectorize_mask(mask, self.config)
 
         detections = []

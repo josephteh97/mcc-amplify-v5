@@ -48,7 +48,8 @@ from backend.services.walls.types import JunctionPoint, WallTrace
 def segment_plan(
     image: np.ndarray, segmenter: WallSegmenter, config: WallConfig
 ) -> np.ndarray:
-    """Grayscale full-plan image -> stitched binary wall mask (uint8 {0,1})."""
+    """Full-plan model input (grayscale HxW or colour HxWxC) -> stitched binary
+    wall mask (uint8 {0,1})."""
     tiles, grid = tile_image(image, config.tile_size, config.tile_overlap)
     logger.info("Wall UNet: {} tiles of {}px", len(tiles), config.tile_size)
     masks = segment_tiles(segmenter, tiles, config.infer_threshold)

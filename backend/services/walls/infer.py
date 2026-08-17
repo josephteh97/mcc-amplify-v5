@@ -22,14 +22,23 @@ class WallSegmenter:
     model: object  # torch.nn.Module
     model_checkpoint_id: str
     device: str
+    in_channels: int = 1  # tiles must be fed with this many channels (1 = gray, 3 = colour)
 
     def infer_tile(self, tile_image: np.ndarray, threshold: float) -> np.ndarray:
-        """Return a binary (uint8 {0,1}) wall mask for one grayscale tile."""
+        """Return a binary (uint8 {0,1}) wall mask for one tile.
+
+        The tile is grayscale (HxW) for a 1-channel model or colour (HxWxC) for
+        a 3-channel one; shape drives the layout so the two paths share code.
+        """
         import torch
 
         with torch.no_grad():
-            x = torch.from_numpy(to_float01(tile_image))[None, None].to(self.device)
-            proba = torch.sigmoid(self.model(x))[0, 0].cpu().numpy()
+            arr = to_float01(tile_image)
+            if arr.ndim == 2:
+                x = torch.from_numpy(arr)[None, None]
+            else:  # HxWxC -> NCHW
+                x = torch.from_numpy(arr).permute(2, 0, 1)[None]
+            proba = torch.sigmoid(self.model(x.to(self.device)))[0, 0].cpu().numpy()
         return (proba >= threshold).astype(np.uint8)
 
 
