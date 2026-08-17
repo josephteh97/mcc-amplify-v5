@@ -26,13 +26,12 @@ from backend.services.walls.config import WallConfig
 def to_model_input(image_rgb: np.ndarray, in_channels: int) -> np.ndarray:
     """RGB drawing -> the model input array, no phase handling: grayscale (1-ch)
     or BGR colour (3-ch) to match the checkpoint's channel count."""
-    if in_channels == 3:
-        return cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
-    return cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    code = cv2.COLOR_RGB2BGR if in_channels == 3 else cv2.COLOR_RGB2GRAY
+    return cv2.cvtColor(image_rgb, code)
 
 
 def filter_magenta(image_rgb: np.ndarray, config: WallConfig,
-                   in_channels: int = 1) -> np.ndarray:
+                   in_channels: int) -> np.ndarray:
     """Model input with magenta (new construction) whitened out, matched to the
     checkpoint's channel count: grayscale (1-ch) or BGR colour (3-ch)."""
     hsv = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2HSV)
