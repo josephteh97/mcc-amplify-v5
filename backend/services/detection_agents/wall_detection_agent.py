@@ -2,7 +2,7 @@
 WallDetectionAgent — UNet raster wall detection (inference-only).
 
 Pipeline per drawing:
-  validate checkpoint (hard gate) -> grayscale -> tile -> per-tile UNet infer
+  validate checkpoint (hard gate) -> colour filters -> tile -> per-tile UNet infer
   -> stitch -> vectorize (skeleton -> prune -> polylines -> segments
   -> thickness) -> wall detection dicts.
 
@@ -40,7 +40,7 @@ from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
 from backend.services.walls.inspect import (
     WallInspectionThresholds, inspect as inspect_walls, mask_metrics, trace_metrics,
 )
-from backend.services.walls.phase_filter import filter_magenta, to_model_input
+from backend.services.walls.phase_filter import prepare_model_input
 from backend.services.walls.thickness import thickness_is_confident
 from backend.services.walls.unet import sha256_file
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
@@ -127,9 +127,7 @@ class WallDetectionAgent(DetectionAgent):
         self._ensure_model()
 
         in_channels = self._segmenter.in_channels
-        model_input = (filter_magenta(image, self.config, in_channels)
-                       if self.config.magenta_filter
-                       else to_model_input(image, in_channels))
+        model_input = prepare_model_input(image, self.config, in_channels)
         image_sha = hashlib.sha256(np.ascontiguousarray(model_input)).hexdigest()
         cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
 

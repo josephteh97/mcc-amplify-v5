@@ -26,6 +26,19 @@ class WallConfig:
     magenta_hsv_lo: tuple[int, int, int] = (140, 40, 60)
     magenta_hsv_hi: tuple[int, int, int] = (175, 255, 255)
 
+    # --- room-fill suppression (see phase_filter.whiten_area_fills) ---
+    # Pale room-function washes are not walls and appear on none of the sheets
+    # the checkpoint was trained on. Keyed on thickness, never on hue, so
+    # phase-coloured linework (cyan = existing) can never be caught by it.
+    # Joins config_hash(), so toggling or retuning invalidates the cache.
+    area_fill_filter: bool = True
+    area_fill_min_sat: int = 40          # OpenCV S, 0-255
+    area_fill_min_val: int = 150         # pale: bright enough to be a wash, not ink
+    # A region needs a core deeper than half of this to be whitened. Mirrors
+    # inspect.WallInspectionThresholds.max_wall_thickness_px — the same physical
+    # claim ("no wall is wider than this"), and they should move together.
+    area_fill_max_wall_px: float = 90.0
+
     # --- mask cleanup ---
     min_component_area: int = 32  # drop connected components smaller than this (px)
 
