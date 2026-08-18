@@ -52,6 +52,7 @@ from backend.services.exporters.gltf_exporter import GltfExporter
 from backend.services.vision_comparator import VisionComparator
 
 # ── Detection agents ──────────────────────────────────────────────────────────
+from backend.services.walls.off_plan import partition_off_plan, plan_bounds
 from backend.services.detection_agents import (
     DetectionContext,
     GridDetectionAgent,
@@ -387,6 +388,7 @@ class PipelineOrchestrator:
         self,
         wall_dets: list,
         inspection: dict,
+        grid_info: dict,
         job_id: str,
         progress: Callable[[int, str], None],
     ) -> list:
@@ -402,6 +404,22 @@ class PipelineOrchestrator:
         job d1a772db shipped 3247 wall stubs into Revit with nothing anywhere
         saying the mask was 36.6% pale room fill.
         """
+        # Detections off the plan are not walls: a sheet holds a title block, a
+        # legend and a key plan, and every one of them projects through the grid
+        # into world mm like anything else. 30.5% of this job's walls landed
+        # outside the gridded area, spanning -121 m to +92 m on a 92 m building.
+        bounds = plan_bounds(grid_info)
+        wall_dets, off_plan = partition_off_plan(wall_dets, bounds)
+        inspection["off_plan_dropped"] = len(off_plan)
+        inspection["off_plan_bounds"] = None if bounds is None else \
+            [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+        if off_plan:
+            logger.warning("Wall gate: dropped {} detection(s) outside the gridded plan area "
+                           "(title block, legend, key plan)", len(off_plan))
+        elif bounds is None:
+            logger.info("Wall gate: too few grid lines to judge what is off-plan — "
+                        "nothing dropped")
+
         self._save_job_checkpoint(job_id, "wall_inspection.json", inspection)
         verdict = inspection.get("verdict", "pass")
         codes = ", ".join(f["code"] for f in inspection.get("findings", []))
@@ -467,7 +485,8 @@ class PipelineOrchestrator:
             self._save_job_checkpoint(
                 job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
             wall_dets = self._gate_walls(
-                wall_dets, self.wall_agent.last_artifacts["inspection"], job_id, progress)
+                wall_dets, self.wall_agent.last_artifacts["inspection"], grid_info,
+                job_id, progress)
             # Free ~0.5 GB of full-resolution arrays — the agent instance
             # lives for the orchestrator's lifetime.
             self.wall_agent.last_artifacts = {}

@@ -88,6 +88,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from loguru import logger
 
+from backend.services.intelligence.grid_coords import cumulative_zero, interp_sorted
+
 
 class GridDimensionMissingError(ValueError):
     """Raised when grid lines are found but dimension annotations are missing."""
@@ -624,19 +626,37 @@ class GridDetector:
     def _interp_world(
         self, pos: float, lines: List[float], spacings: List[float]
     ) -> float:
+        """Pixel position -> page-local mm, by piecewise-linear grid interpolation.
+
+        Delegates to `grid_coords.interp_sorted`, which was already the tested
+        implementation of this contract. The copy that lived here was a second,
+        divergent one and it was ASYMMETRIC at the two ends:
+
+          * left of the first grid line it extrapolated without bound, so a
+            detection in the sheet margin landed metres outside the building —
+            measured on job d1a772db, walls at **x = -121542 mm** on a plan
+            92 m wide;
+          * right of the LAST grid line its extrapolation term was guarded by
+            `idx < len(lines) - 1`, which is false exactly there, so every
+            position beyond the last line collapsed onto it. 283 walls in that
+            job were pinned at precisely x = 92400 — distinct walls stacked onto
+            one line, which is not a rounding error but a loss of geometry.
+
+        Together those put 30.5% of that job's walls outside the gridded area,
+        which is what "the walls do not line up with the drawing" looked like
+        from Revit. Interpolation is monotonic across the whole axis now, so the
+        transform is at least invertible; keeping non-building detections out of
+        the model is a separate job and belongs to the caller.
+        """
         if not lines:
             return 0.0
-        idx = len(lines) - 1
-        for i in range(len(lines) - 1):
-            if pos < lines[i + 1]:
-                idx = i
-                break
-        world = sum(spacings[:idx]) if spacings and idx > 0 else 0.0
-        if idx < len(lines) - 1 and idx < len(spacings):
-            cell_px = lines[idx + 1] - lines[idx]
-            if cell_px > 0:
-                world += (pos - lines[idx]) / cell_px * spacings[idx]
-        return world
+        world = cumulative_zero(list(spacings or []))
+        if len(world) < len(lines):
+            # Fewer spacings than lines: hold the last known coordinate rather
+            # than invent bays, and let interp_sorted's duplicate-x guard handle
+            # the flat tail.
+            world = world + [world[-1]] * (len(lines) - len(world))
+        return interp_sorted(pos, list(lines), world[:len(lines)])
 
     def _estimate_page_bounds(self, paths: List[Dict]):
         xs0, ys0, xs1, ys1 = [], [], [], []
