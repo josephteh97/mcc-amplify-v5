@@ -74,14 +74,30 @@ def test_a_thin_wall_is_never_called_blobby():
     assert stats["deepest_px"] <= T.max_wall_thickness_px
 
 
-def test_a_mask_sitting_on_colour_fill_is_flagged():
-    """What actually happened on job d1a772db: 36.6% of the mask on room washes."""
+def test_colour_share_is_measured_but_never_gated():
+    """It does not discriminate, so it does not judge. Measured across three
+    checkpoints on one sheet: 0.258 for the best model, 0.366 for the
+    final-epoch one, and 0.248 for a model whose mask is visibly blobs — LOWER
+    on the garbage than on the good. It tracks how much of the plan is washed,
+    which is a property of the drawing. It stays in the report as context for
+    ink_share, and stops being a reason to stop the build."""
     m = _thin_wall_mask()
     on_colour = np.zeros(SHAPE, np.uint8)
-    on_colour[100:506, 100:506] = 1               # wash under most of the walls
+    on_colour[100:506, 100:506] = 1
     stats = mask_metrics(m, _white_page(on_colour, (150, 200, 240)), T)
-    assert stats["colour_share"] > T.max_colour_share
-    assert "mask_on_colour" in {f.code for f in inspect(stats, {}, T).findings}
+    assert stats["colour_share"] > 0.5, "the number is still reported"
+    assert not any(f.code == "mask_on_colour" for f in inspect(stats, {}, T).findings)
+
+
+def test_a_mask_that_is_not_on_linework_fails():
+    """THE ONE THAT MATTERS, and the replacement for the gate above: ink_share
+    is what separates a mask following walls from one following room interiors.
+    0.345 for the deployed checkpoint against 0.099 for the blobby one."""
+    m = _thin_wall_mask()
+    blank = _white_page()                          # nothing under the mask is ink
+    stats = mask_metrics(m, blank, T)
+    assert stats["ink_share"] < T.min_ink_share
+    assert "mask_not_on_ink" in {f.code for f in inspect(stats, {}, T).findings}
 
 
 def test_a_mask_on_plain_linework_is_not_flagged_for_colour():
@@ -138,6 +154,27 @@ def test_unconfident_thickness_warns_but_does_not_stop_the_build():
     r = inspect({}, trace_metrics(segs, thresholds=T), T)
     assert r.verdict == "warn"
     assert {f.code for f in r.findings} == {"thickness_unconfident"}
+
+
+def test_fragmentation_warns_where_it_used_to_stop_the_build():
+    """Recalibrated against the only ground truth there is — what Revit did.
+    A stub share of 0.509 built with ZERO pre-clash issues and four benign
+    warnings, so failing at 0.35 was crying wolf. It also barely separates:
+    0.512 best / 0.569 final-epoch / 0.735 garbage."""
+    stubs = [{"endpoints": [[10 * i, 10], [10 * i, 40]], "length_px": 30,
+              "thickness_px": 20, "is_orthogonal": True} for i in range(1, 12)]
+    r = inspect({}, trace_metrics(stubs, thresholds=T), T)
+    assert "traces_fragmented" in {f.code for f in r.findings}
+    assert r.verdict == "warn", "worth knowing, not worth blocking"
+
+
+def test_a_skeleton_following_blobs_rather_than_walls_fails():
+    """Promoted from warn: orthogonality DOES discriminate — 0.921 for the
+    deployed checkpoint, 0.658 for the one producing blobs."""
+    skew = [dict(s, is_orthogonal=False) for s in _thin_wall_segments()]
+    r = inspect({}, trace_metrics(skew, thresholds=T), T)
+    assert "traces_not_orthogonal" in {f.code for f in r.findings}
+    assert r.failed
 
 
 # ── the gate's own contract ───────────────────────────────────────────────────

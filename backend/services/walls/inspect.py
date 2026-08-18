@@ -55,10 +55,12 @@ class WallInspectionThresholds:
     max_wall_thickness_px: float = 90.0        # ~760 mm at 1:100 / 300 DPI
     max_blob_share: float = 0.15               # fail above this fraction of blob pixels
 
-    # Pale colour washes are room-function fills on every drawing in this family
-    # and are never walls. The training sheets are ~0.5-4.5% coloured; a mask
-    # sitting mostly on colour is a model outside its domain.
-    max_colour_share: float = 0.20
+    # Colour share is REPORTED, not gated. Measured across three checkpoints on
+    # one sheet it does not discriminate at all — 0.258 for the best model,
+    # 0.366 for the final-epoch one, 0.248 for a model whose mask is visibly
+    # garbage. It tracks how much of the plan area is washed, which is a
+    # property of the drawing. `min_ink_share` is the one that ranks masks.
+    min_ink_share: float = 0.20     # good 0.345 / poor 0.283 / garbage 0.099
 
     # A mask covering this much of the page is flooding, whatever it looks like.
     max_mask_fraction: float = 0.12
@@ -69,14 +71,21 @@ class WallInspectionThresholds:
     min_trace_iou: float = 0.45
 
     # A run shorter than this multiple of its own thickness is a stub, not a wall.
+    # WARN, not fail, and the limit is set from an outcome rather than a hunch:
+    # 0.509 built in Revit with zero pre-clash issues and four benign warnings,
+    # so blocking at 0.35 was crying wolf. It separates weakly in any case —
+    # 0.512 best / 0.569 final-epoch / 0.735 garbage — partly because the ratio
+    # is contaminated by the thickness estimate: a 150 mm wall measured at
+    # 339 mm halves its ratio without being any shorter.
     stub_length_ratio: float = 4.0
-    max_stub_share: float = 0.35
+    max_stub_share: float = 0.60
 
     # Thickness drives the Revit wall type; unconfident falls back to 200 mm.
     min_thickness_confident_share: float = 0.55
 
-    # Architectural plans are overwhelmingly orthogonal. A low share means the
-    # skeleton is following blob boundaries rather than walls.
+    # Architectural plans are overwhelmingly orthogonal, and this one DOES
+    # discriminate: 0.921 best / 0.833 final-epoch / 0.658 garbage. A low share
+    # means the skeleton is following blob boundaries rather than walls.
     min_orthogonal_share: float = 0.70
 
 
@@ -256,12 +265,13 @@ def inspect(
     _check(f, mask_stats, "blob_share", T.max_blob_share, "max", "fail", "mask_blobby",
            "Much of the mask is too thick to be a wall — filled rooms, flooded hatch or "
            "title-block artwork have been absorbed.")
-    _check(f, mask_stats, "colour_share", T.max_colour_share, "max", "fail", "mask_on_colour",
-           "Much of the mask sits on pale colour fill rather than on linework. Read it "
-           "with ink_share: a low ink share alongside this is a mask following room "
-           "interiors instead of walls. Whitening the fills does NOT fix it — measured, "
-           "the mask barely moves — so the colour is where the over-firing happens, not "
-           "why.")
+    _check(f, mask_stats, "ink_share", T.min_ink_share, "min", "fail", "mask_not_on_ink",
+           "Little of the mask sits on linework, so it is following room interiors "
+           "rather than walls. This is the measurement that ranks one checkpoint "
+           "against another: 0.345 for the deployed model against 0.099 for one whose "
+           "mask is visibly blobs. `colour_share` is reported beside it as context and "
+           "is deliberately not gated — it tracks how much of the plan is washed, and "
+           "scores no worse on a good mask than a bad one.")
     _check(f, mask_stats, "mask_fraction", T.max_mask_fraction, "max", "fail", "mask_flooded",
            "The mask covers an implausible share of the page.")
     if mask_stats.get("mask_pixels", 1.0) == 0.0:
@@ -271,14 +281,17 @@ def inspect(
     _check(f, trace_stats, "trace_iou", T.min_trace_iou, "min", "fail", "traces_unfaithful",
            "Redrawing the emitted segments does not reproduce the mask they came from — "
            "the vectorizer lost walls, invented them, or mismeasured thickness.")
-    _check(f, trace_stats, "stub_share", T.max_stub_share, "max", "fail", "traces_fragmented",
-           "Most segments are shorter than a few times their own thickness — the walls "
-           "have been shattered into stubs, and each stub becomes its own Revit wall.")
+    _check(f, trace_stats, "stub_share", T.max_stub_share, "max", "warn", "traces_fragmented",
+           "Many segments are shorter than a few times their own thickness. Worth "
+           "knowing — each becomes its own Revit wall — but not a reason to stop: at "
+           "0.509 the model built with no pre-clash issues at all.")
     _check(f, trace_stats, "thickness_confident_share", T.min_thickness_confident_share,
            "min", "warn", "thickness_unconfident",
            "Many segments have no confident thickness and will fall back to the 200 mm default.")
-    _check(f, trace_stats, "orthogonal_share", T.min_orthogonal_share, "min", "warn",
+    _check(f, trace_stats, "orthogonal_share", T.min_orthogonal_share, "min", "fail",
            "traces_not_orthogonal",
-           "Fewer segments are orthogonal than an architectural plan should produce.")
+           "Fewer segments are orthogonal than an architectural plan should produce — "
+           "the skeleton is following blob boundaries rather than walls. Promoted to a "
+           "failure because it discriminates where the two original gates did not.")
 
     return WallInspection(mask_metrics=mask_stats, trace_metrics=trace_stats, findings=f)
