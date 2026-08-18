@@ -23,6 +23,18 @@ Output (all local-only — every file in ml/weights/ is gitignored):
 The checkpoint must be a dict with at least {encoder_name, state_dict} whose
 state_dict rebuilds and strictly loads into smp.Unet — anything else is a
 hard failure and nothing is written.
+
+A `*_last` file is REFUSED (override with --allow-last). The trainer writes two
+checkpoints per run — the best-F1 one and the final epoch — differing by one word
+in a ~98 MB filename, and this pipeline has already run a whole job on the wrong
+one: `wall_unet.meta.json` recorded a source of `wall_unet_resnet34_last.zip`.
+GeometryStudio's "Save the trained model…" export deliberately never copies the
+`_last` sibling for the same reason; this is the other half of that guard.
+
+When a `model.json` sits beside the checkpoint (a GeometryStudio export folder),
+its `checkpointSha256` is VERIFIED before anything is copied, and its metrics are
+carried into the provenance file — so the receiving box can answer "how good is
+this model" without the training repo.
 """
 
 import argparse
@@ -71,12 +83,36 @@ def sync_sam_weights(source_dir: Path) -> None:
         print(f"Synced SAM weight -> {dest} ({src_stat.st_size / 1e6:.1f} MB)")
 
 
-def newest_checkpoint(source_dir: Path, pattern: str) -> Path:
+LAST_EPOCH_MARKER = "_last"
+
+
+def is_last_epoch(path: Path) -> bool:
+    """The final-epoch sibling, whatever extension it arrived with.
+
+    Matched on the STEM, not the whole name: the file that got imported by
+    mistake was `wall_unet_resnet34_last.zip` — torch's zip serialisation
+    downloaded under its archive extension — and an `endswith("_last.pt")`
+    test would have waved it straight through."""
+    return path.stem.endswith(LAST_EPOCH_MARKER)
+
+
+def newest_checkpoint(source_dir: Path, pattern: str, allow_last: bool) -> Path:
     if not source_dir.is_dir():
         fail(f"source directory not found: {source_dir}")
     candidates = sorted(source_dir.glob(pattern), key=lambda p: p.stat().st_mtime)
     if not candidates:
         fail(f"no checkpoint matching {pattern!r} found in {source_dir}")
+    if not allow_last:
+        kept = [c for c in candidates if not is_last_epoch(c)]
+        if not kept:
+            fail(f"the only checkpoint in {source_dir} is a final-epoch one "
+                 f"({candidates[-1].name}). The best-F1 checkpoint is the one to "
+                 f"deploy — get it from GeometryStudio's \"Save the trained "
+                 f"model…\" export, or pass --allow-last if you mean it.")
+        if len(kept) != len(candidates):
+            skipped = [c.name for c in candidates if is_last_epoch(c)]
+            print(f"Skipping final-epoch checkpoint(s): {', '.join(skipped)}")
+        candidates = kept
     return candidates[-1]
 
 
@@ -99,6 +135,36 @@ def validate_checkpoint(path: Path) -> dict:
     return {k: meta[k] for k in ("encoder_name", "in_channels", "model_checkpoint_id")}
 
 
+def export_provenance(src: Path, digest: str) -> dict:
+    """Metrics + integrity from a GeometryStudio export folder, when there is one.
+
+    `model.json` is written by TrainedModelExport at save time and carries the
+    checkpoint's own SHA-256. Verifying it here is the only place in this repo
+    that can catch a checkpoint truncated in transit — the agent's gate compares
+    the file against the meta THIS script wrote, so a bad copy imported cleanly
+    would be verified against its own corruption forever after.
+
+    Absent (a bare checkpoint from the training repo) is normal, not an error.
+    """
+    manifest = src.parent / "model.json"
+    if not manifest.exists():
+        return {}
+    try:
+        m = json.loads(manifest.read_text())
+    except (OSError, ValueError) as e:
+        print(f"WARNING: {manifest} is unreadable ({e}) — importing without its metrics")
+        return {}
+    recorded = m.get("checkpointSha256")
+    if recorded and recorded.lower() != digest.lower():
+        fail(f"{src.name} does not match the SHA-256 in {manifest.name}: the file is "
+             f"{digest[:16]}…, the export recorded {str(recorded)[:16]}… — the copy is "
+             f"damaged or the two files are from different runs")
+    if recorded:
+        print(f"Verified against {manifest.name}: SHA-256 matches the studio export")
+    return {k: m[k] for k in ("runId", "bestF1", "bestIou", "evalTiles", "trainTiles",
+                              "evalDigest", "appVersion", "exportedUtc") if k in m}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -106,10 +172,12 @@ def main() -> None:
                         help=f"directory holding trained checkpoints (default: {DEFAULT_SOURCE})")
     parser.add_argument("--pattern", default="*.pt",
                         help="glob for checkpoint files (default: *.pt)")
+    parser.add_argument("--allow-last", action="store_true",
+                        help="import a final-epoch (*_last) checkpoint anyway")
     args = parser.parse_args()
 
     source = args.source.expanduser()
-    src = newest_checkpoint(source, args.pattern)
+    src = newest_checkpoint(source, args.pattern, args.allow_last)
     print(f"Newest checkpoint: {src} "
           f"(mtime {datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec='seconds')})")
 
@@ -127,6 +195,7 @@ def main() -> None:
         "sha256": digest,
         "imported_at": datetime.now(timezone.utc).isoformat(),
         **arch_meta,
+        **export_provenance(src, digest),
     }
     meta_path = WEIGHTS_DIR / "wall_unet.meta.json"
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")

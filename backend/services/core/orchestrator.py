@@ -383,6 +383,40 @@ class PipelineOrchestrator:
         }))
         return vector_data, image_data, schedule_page_texts, is_scanned
 
+    def _gate_walls(
+        self,
+        wall_dets: list,
+        inspection: dict,
+        job_id: str,
+        progress: Callable[[int, str], None],
+    ) -> list:
+        """Stage 3 gate: score the wall detection before anything is built from it.
+
+        Persists `wall_inspection.json` and surfaces the verdict. On "fail" the
+        walls are dropped ONLY when WALL_INSPECTION_GATE=block; the default is
+        "warn", because a detection that is wrong and reported is more useful to
+        the person reviewing the job than a model that silently has no walls in
+        it, and choosing between those two is a policy call, not this function's.
+
+        Either way the verdict reaches the job result, which is the whole point:
+        job d1a772db shipped 3247 wall stubs into Revit with nothing anywhere
+        saying the mask was 36.6% pale room fill.
+        """
+        self._save_job_checkpoint(job_id, "wall_inspection.json", inspection)
+        verdict = inspection.get("verdict", "pass")
+        codes = ", ".join(f["code"] for f in inspection.get("findings", []))
+        if verdict == "pass":
+            logger.info("Wall inspection: PASS")
+            return wall_dets
+
+        logger.warning("Wall inspection: {} — {}", verdict.upper(), codes)
+        progress(35, f"Wall detection inspection: {verdict} ({codes})")
+        if verdict == "fail" and os.getenv("WALL_INSPECTION_GATE", "warn") == "block":
+            logger.error("Wall inspection gate is set to block — dropping {} wall detection(s)",
+                         len(wall_dets))
+            return []
+        return wall_dets
+
     async def _run_detection(
         self,
         pdf_path: str,
@@ -432,6 +466,8 @@ class PipelineOrchestrator:
                 job_id, "wall_overlay.png", self.wall_agent.last_artifacts["overlay"])
             self._save_job_checkpoint(
                 job_id, "wall_results.json", self.wall_agent.last_artifacts["results"])
+            wall_dets = self._gate_walls(
+                wall_dets, self.wall_agent.last_artifacts["inspection"], job_id, progress)
             # Free ~0.5 GB of full-resolution arrays — the agent instance
             # lives for the orchestrator's lifetime.
             self.wall_agent.last_artifacts = {}

@@ -17,8 +17,13 @@ Contract notes:
   * Results are cached content-addressed on (image SHA256, checkpoint SHA256,
     config hash) under data/cache/walls/ — re-runs on unchanged inputs skip
     model inference entirely.
-  * `last_artifacts` holds {mask, overlay, results} for the orchestrator to
-    persist into the job directory (the agent itself has no job_id).
+  * `last_artifacts` holds {mask, overlay, results, inspection} for the orchestrator
+    to persist into the job directory (the agent itself has no job_id).
+  * The inspection is computed HERE rather than from the written PNGs: the mask,
+    the RGB page and the segments are all already in memory at this point, and
+    re-reading a 140-MP sheet to score it would cost more than the scoring does.
+    A cache hit therefore carries no inspection — the same way it carries no mask
+    or overlay — because nothing was inferred to inspect.
 """
 from __future__ import annotations
 
@@ -32,6 +37,9 @@ import numpy as np
 from loguru import logger
 
 from backend.services.walls import WallConfig, WallSegmenter, load_wall_model
+from backend.services.walls.inspect import (
+    WallInspectionThresholds, inspect as inspect_walls, mask_metrics, trace_metrics,
+)
 from backend.services.walls.phase_filter import filter_magenta, to_model_input
 from backend.services.walls.thickness import thickness_is_confident
 from backend.services.walls.unet import sha256_file
@@ -42,6 +50,10 @@ IMPORT_HINT = "run `python scripts/import_wall_checkpoint.py` to (re)import the 
 
 # Kept alongside the other pipeline artefact trees (data/jobs, data/models).
 CACHE_DIR = Path("data/cache/walls")
+
+# One shared instance: the thresholds are a policy, not per-job state, and a
+# fresh dataclass per drawing would make retuning look per-job when it is not.
+INSPECTION_THRESHOLDS = WallInspectionThresholds()
 
 
 class WallDetectionAgent(DetectionAgent):
@@ -174,10 +186,23 @@ class WallDetectionAgent(DetectionAgent):
             "junction_count":      len(junctions),
             "segments":            segments_out,
         }
+        # Scored before anything is built from it: "is the mask trustworthy" and
+        # "do the segments represent it" fail separately, and until this existed
+        # a run that was wrong in either way reached Revit looking healthy.
+        inspection = inspect_walls(
+            mask_metrics(mask, image, INSPECTION_THRESHOLDS),
+            trace_metrics(segments_out, mask, INSPECTION_THRESHOLDS),
+            INSPECTION_THRESHOLDS,
+        ).to_dict()
+        results["inspection_verdict"] = inspection["verdict"]
+        logger.info("WallDetectionAgent: inspection {} ({})", inspection["verdict"].upper(),
+                    ", ".join(f["code"] for f in inspection["findings"]) or "nothing flagged")
+
         self.last_artifacts = {
-            "mask":    (mask > 0).astype(np.uint8) * 255,
-            "overlay": self._render_overlay(image, mask),
-            "results": results,
+            "mask":       (mask > 0).astype(np.uint8) * 255,
+            "overlay":    self._render_overlay(image, mask),
+            "results":    results,
+            "inspection": inspection,
         }
         self._cache_store(cache_key, detections)
         logger.info("WallDetectionAgent: {} wall segment(s) detected", len(detections))

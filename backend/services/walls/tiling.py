@@ -12,6 +12,10 @@ from typing import List, Tuple
 
 import numpy as np
 
+# White paper, matching the training tiler's DefaultPadValue.
+# Named rather than inlined so the disagreement is greppable from both repos.
+PAD_VALUE = 255
+
 
 @dataclass(frozen=True)
 class Tile:
@@ -65,7 +69,12 @@ def tile_image(image: np.ndarray, tile_size: int, overlap: int) -> Tuple[List[Ti
             crop = image[y0 : y0 + valid_h, x0 : x0 + valid_w]
             if (valid_h, valid_w) != (tile_size, tile_size):
                 shape = (tile_size, tile_size) if ch is None else (tile_size, tile_size, ch)
-                padded = np.zeros(shape, dtype=image.dtype)
+                # PAD WHITE, NOT BLACK. The training tiler (system-family-training,
+                # TilingParameters.DefaultPadValue = 255) pads edge tiles with white
+                # paper, so a black band is something the model has never seen and it
+                # responds to the false edge. np.zeros here disagreed with training on
+                # every right-hand and bottom tile of every sheet.
+                padded = np.full(shape, PAD_VALUE, dtype=image.dtype)
                 padded[:valid_h, :valid_w] = crop
                 crop = padded
             tiles.append(Tile(idx, x0, y0, crop, valid_w, valid_h))
