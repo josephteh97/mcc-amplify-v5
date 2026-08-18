@@ -19,11 +19,11 @@ Contract notes:
     model inference entirely.
   * `last_artifacts` holds {mask, overlay, results, inspection} for the orchestrator
     to persist into the job directory (the agent itself has no job_id).
-  * The inspection is computed HERE rather than from the written PNGs: the mask,
-    the RGB page and the segments are all already in memory at this point, and
-    re-reading a 140-MP sheet to score it would cost more than the scoring does.
-    A cache hit therefore carries no inspection — the same way it carries no mask
-    or overlay — because nothing was inferred to inspect.
+  * Every run is inspected, cache hit included (CLAUDE.md: "inspect every wall
+    run"). Scoring is cheap next to inference, so a cache hit recomputes it from
+    the reloaded mask + RGB page + cached segments rather than skipping the gate —
+    otherwise the orchestrator's `last_artifacts["inspection"]` read KeyErrors and
+    a wrong mask reaches Revit looking healthy.
 """
 from __future__ import annotations
 
@@ -187,11 +187,7 @@ class WallDetectionAgent(DetectionAgent):
         # Scored before anything is built from it: "is the mask trustworthy" and
         # "do the segments represent it" fail separately, and until this existed
         # a run that was wrong in either way reached Revit looking healthy.
-        inspection = inspect_walls(
-            mask_metrics(mask, image, INSPECTION_THRESHOLDS),
-            trace_metrics(segments_out, mask, INSPECTION_THRESHOLDS),
-            INSPECTION_THRESHOLDS,
-        ).to_dict()
+        inspection = self._inspect(mask, image, segments_out)
         results["inspection_verdict"] = inspection["verdict"]
         logger.info("WallDetectionAgent: inspection {} ({})", inspection["verdict"].upper(),
                     ", ".join(f["code"] for f in inspection["findings"]) or "nothing flagged")
@@ -205,6 +201,16 @@ class WallDetectionAgent(DetectionAgent):
         self._cache_store(cache_key, detections)
         logger.info("WallDetectionAgent: {} wall segment(s) detected", len(detections))
         return detections
+
+    @staticmethod
+    def _inspect(mask: np.ndarray, image: np.ndarray, segments: list[dict]) -> dict:
+        """Score the mask + segments (CLAUDE.md: inspect every wall run). Cheap
+        next to inference, so both the fresh and cache-hit paths run it."""
+        return inspect_walls(
+            mask_metrics(mask, image, INSPECTION_THRESHOLDS),
+            trace_metrics(segments, mask, INSPECTION_THRESHOLDS),
+            INSPECTION_THRESHOLDS,
+        ).to_dict()
 
     # ── Artifacts & cache ──────────────────────────────────────────────────
 
@@ -239,9 +245,10 @@ class WallDetectionAgent(DetectionAgent):
             logger.warning("Wall cache read failed ({}): {}", key, e)
             return None
         self.last_artifacts = {
-            "mask":    mask,
-            "overlay": self._render_overlay(image, mask),
-            "results": payload["results"],
+            "mask":       mask,
+            "overlay":    self._render_overlay(image, mask),
+            "results":    payload["results"],
+            "inspection": self._inspect(mask, image, payload["results"]["segments"]),
         }
         return payload["detections"]
 
