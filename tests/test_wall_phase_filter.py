@@ -104,3 +104,13 @@ def test_the_model_input_is_still_bgr_for_a_three_channel_checkpoint():
     img[0, 0] = (10, 20, 200)                     # RGB: mostly blue
     out = prepare_model_input(img, WallConfig(area_fill_filter=True, magenta_filter=False), 3)
     assert tuple(out[0, 0]) == (200, 20, 10)      # BGR
+
+
+def test_the_room_fill_filter_is_off_by_default():
+    """Pinned so turning it on is a decision with a measurement behind it. On the
+    deployed checkpoint it moves colour_share 0.258 -> 0.252 for ~30 s a job: the
+    model fires on the fixture linework inside the rooms, which the washes merely
+    sit under, so whitening them barely moves the mask. It earns its place on a
+    weaker checkpoint (0.370 -> 0.295 on the final-epoch one)."""
+    assert WallConfig().area_fill_filter is False
+    assert WallConfig().magenta_filter is True      # this one is load-bearing

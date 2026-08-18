@@ -27,11 +27,23 @@ class WallConfig:
     magenta_hsv_hi: tuple[int, int, int] = (175, 255, 255)
 
     # --- room-fill suppression (see phase_filter.whiten_area_fills) ---
-    # Pale room-function washes are not walls and appear on none of the sheets
-    # the checkpoint was trained on. Keyed on thickness, never on hue, so
-    # phase-coloured linework (cyan = existing) can never be caught by it.
-    # Joins config_hash(), so toggling or retuning invalidates the cache.
-    area_fill_filter: bool = True
+    # DEFAULT OFF, on the measurement rather than on the theory. Pale room
+    # washes appear on none of the sheets the checkpoint was trained on, so
+    # whitening them looked like the obvious domain fix. Measured on job
+    # d1a772db with the deployed best-F1 checkpoint it moves colour_share
+    # 0.258 -> 0.252 and mask_fraction 0.027 -> 0.026, for ~30 s a job.
+    #
+    # The mask barely changes because the model is not firing ON the colour: it
+    # fires on the fixture and furniture linework inside the rooms, which the
+    # washes merely sit under. colour_share is high because most of the plan
+    # area is washed — a correlation, not the cause. Worth more on a weaker
+    # checkpoint (0.370 -> 0.295 on the final-epoch one), which is a reason to
+    # keep it, not a reason to have it on.
+    #
+    # Keyed on thickness, never on hue, so phase-coloured linework (cyan =
+    # existing) can never be caught by it. Joins config_hash(), so toggling or
+    # retuning invalidates the cache.
+    area_fill_filter: bool = False
     area_fill_min_sat: int = 40          # OpenCV S, 0-255
     area_fill_min_val: int = 150         # pale: bright enough to be a wash, not ink
     # A region needs a core deeper than half of this to be whitened. Mirrors

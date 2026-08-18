@@ -4,11 +4,18 @@ Two questions fail separately and nothing in the pipeline told them apart, so
 this module answers them separately:
 
   1. **Is the mask any good?** — a UNet applied to a drawing family it was never
-     trained on does not fail loudly. It fills coloured room washes, floods
-     hatches, and returns a mask that looks plausible at sheet zoom. Measured on
-     job d1a772db: only 28.5% of the mask sat on ink, 36.6% on pale colour fill.
-     The checkpoint scored F1 0.000 on four of the six sheets in the training
-     repo's own held-out split, and 0.925 on the one family it had seen.
+     trained on does not fail loudly. It floods room interiors and hatches and
+     returns a mask that looks plausible at sheet zoom. Measured on job d1a772db:
+     only 28.5% of the mask sat on ink. The checkpoint scored F1 0.000 on four of
+     the six sheets in the training repo's own held-out split, and 0.925 on the
+     one family it had seen.
+
+     **`ink_share` is the metric that ranks checkpoints here, and it is why this
+     module exists.** On that sheet the narrowly-trained cloud checkpoint scores
+     ink 0.345 / orthogonal 0.921 / 2 findings, and the broadly-trained 6 Aug one
+     scores ink 0.099 / orthogonal 0.658 / 4 findings — the opposite of what
+     their training-set F1 numbers predict. No aggregate in either repo showed
+     that; this did.
 
   2. **Do the segments represent the mask?** — the vectorizer can shatter a good
      mask into rubble. Same job: 3247 segments / 4037 junctions, median segment
@@ -250,8 +257,11 @@ def inspect(
            "Much of the mask is too thick to be a wall — filled rooms, flooded hatch or "
            "title-block artwork have been absorbed.")
     _check(f, mask_stats, "colour_share", T.max_colour_share, "max", "fail", "mask_on_colour",
-           "Most of the mask sits on pale colour fill, not on linework. The model is "
-           "outside the drawing family it was trained on.")
+           "Much of the mask sits on pale colour fill rather than on linework. Read it "
+           "with ink_share: a low ink share alongside this is a mask following room "
+           "interiors instead of walls. Whitening the fills does NOT fix it — measured, "
+           "the mask barely moves — so the colour is where the over-firing happens, not "
+           "why.")
     _check(f, mask_stats, "mask_fraction", T.max_mask_fraction, "max", "fail", "mask_flooded",
            "The mask covers an implausible share of the page.")
     if mask_stats.get("mask_pixels", 1.0) == 0.0:
