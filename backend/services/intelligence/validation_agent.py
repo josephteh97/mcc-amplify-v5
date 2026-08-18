@@ -30,6 +30,8 @@ import os
 
 from loguru import logger
 
+from backend.services.walls.off_plan import partition_off_plan, plan_bounds
+
 from backend.services.intelligence.cross_element_validator import OFF_GRID, ISOLATED
 
 _MIN_BAY_MM = 3000.0
@@ -73,74 +75,45 @@ def remove_outside_grid(
     grid_info: dict,
     tolerance_px: float = _GRID_BOUNDS_TOLERANCE_PX,
 ) -> tuple[list[dict], list[str]]:
-    """
-    Drop detections whose centre falls outside the outer-grid rectangle.
+    """Drop detections that are not on the plan, using the one shared rule.
 
-    Grid rect (pixels) =
-      [min(x_lines_px) - tol, min(y_lines_px) - tol,
-       max(x_lines_px) + tol, max(y_lines_px) + tol]
+    Delegates to `walls.off_plan`, which was a second answer to this same
+    question — walls judged by either endpoint against a margin of one median
+    bay, columns judged by their centre against a fixed pixel tolerance. Two
+    rules meant a wall and the column inside it could disagree about whether
+    they were in the building.
 
-    `tolerance_px` absorbs drafting slop — a column sitting ON the outermost
-    grid line can land a few pixels outside due to YOLO jitter.
+    The shared rule also refuses to cull against an untrusted grid, which this
+    one could not: on job d1bf265f it removed **221 of 238 columns** for sitting
+    outside a rectangle derived from a legend column, and reported it as a
+    normal day's work.
 
-    For each detection, use `center` if present, otherwise the bbox midpoint.
-    Detections missing both fields are kept (something else will catch them).
+    `tolerance_px` is accepted for call-site compatibility and no longer used —
+    the margin is one median bay, which scales with the drawing where a pixel
+    constant does not.
 
-    Returns (kept, actions) where actions is a human-readable reason per
-    removal — mirrors recipe_sanitizer's return shape.
-
-    If grid_info is missing or has fewer than 2 lines on either axis, the
-    grid rect isn't well-defined — no-op and log a warning.
+    Returns (kept, actions), one human-readable reason per removal.
 
     TODO: polygon-aware culling — L-shaped / notched footprints have cells
     inside the outer grid rect but outside the building envelope. Extend with
     a boundary-polygon test once building-outline detection lands.
     """
-    x_lines = (grid_info or {}).get("x_lines_px") or []
-    y_lines = (grid_info or {}).get("y_lines_px") or []
-
-    if len(x_lines) < 2 or len(y_lines) < 2:
-        logger.warning(
-            "remove_outside_grid: grid rect undefined "
-            "(x_lines={}, y_lines={}) — no-op",
-            len(x_lines), len(y_lines),
+    bounds = plan_bounds(grid_info or {})
+    if bounds is None:
+        logger.info(
+            "remove_outside_grid: grid is untrusted or undefined — nothing culled"
         )
         return detections, []
 
-    x_lo = min(x_lines) - tolerance_px
-    x_hi = max(x_lines) + tolerance_px
-    y_lo = min(y_lines) - tolerance_px
-    y_hi = max(y_lines) + tolerance_px
-
-    kept: list[dict] = []
-    actions: list[str] = []
-
-    for det in detections:
-        center = det.get("center")
-        if center and len(center) >= 2:
-            cx, cy = float(center[0]), float(center[1])
-        else:
-            bbox = det.get("bbox")
-            if not bbox or len(bbox) < 4:
-                kept.append(det)
-                continue
-            cx = (float(bbox[0]) + float(bbox[2])) / 2.0
-            cy = (float(bbox[1]) + float(bbox[3])) / 2.0
-
-        if x_lo <= cx <= x_hi and y_lo <= cy <= y_hi:
-            kept.append(det)
-        else:
-            actions.append(
-                f"{det.get('type', '?')} id={det.get('id', '?')} "
-                f"@({cx:.0f},{cy:.0f}) outside grid rect "
-                f"[{x_lo:.0f},{y_lo:.0f}]-[{x_hi:.0f},{y_hi:.0f}]"
-            )
-
+    kept, dropped = partition_off_plan(detections, bounds)
+    actions = [
+        f"{d.get('type', '?')} id={d.get('id', '?')} outside the gridded plan area "
+        f"[{bounds.x0:.0f},{bounds.y0:.0f}]-[{bounds.x1:.0f},{bounds.y1:.0f}]"
+        for d in dropped
+    ]
     if actions:
-        logger.info(
-            "ValidationAgent: removed {} detection(s) outside grid rect",
-            len(actions),
-        )
+        logger.info("ValidationAgent: removed {} detection(s) outside the plan area",
+                    len(actions))
     return kept, actions
 
 

@@ -54,11 +54,22 @@ def _median(values: Sequence[float]) -> float:
 def plan_bounds(grid_info: dict, margin_bays: float = 1.0) -> Optional[PlanBounds]:
     """The gridded area grown by `margin_bays` median bays on every side.
 
-    Returns None when the grid cannot support the judgement — fewer than two
-    lines on an axis means there is no bay to measure a margin in, and a guess
-    there would delete real walls. No bounds means no dropping, which is the
-    behaviour this pipeline had before and is the safe direction to fail.
+    Returns None when the grid cannot support the judgement — an untrusted grid,
+    or fewer than two lines on an axis, which means there is no bay to measure a
+    margin in and a guess there would delete real walls. No bounds means no
+    dropping, which is the behaviour this pipeline had before and is the safe
+    direction to fail.
     """
+    # An untrusted grid may delete nothing. This is the whole lesson of job
+    # d1bf265f: a grid taken from a legend column culled 221 of 238 columns and
+    # 1587 of 3342 walls — about half the building — and every one of those
+    # deletions was reported as a success. `grid_trusted` is set by
+    # `grid_detector.grid_trust`; ABSENT counts as untrusted, so a caller that
+    # has not been taught about trust keeps everything rather than culling on a
+    # default it never chose.
+    if not grid_info.get("grid_trusted", False):
+        return None
+
     xs = [float(v) for v in grid_info.get("x_lines_px", []) or []]
     ys = [float(v) for v in grid_info.get("y_lines_px", []) or []]
     if len(xs) < 2 or len(ys) < 2:

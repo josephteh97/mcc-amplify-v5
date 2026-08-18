@@ -8,7 +8,8 @@ import pytest
 
 from backend.services.walls.off_plan import PlanBounds, partition_off_plan, plan_bounds
 
-GRID = {"x_lines_px": [1000.0, 2000.0, 3000.0], "y_lines_px": [500.0, 1500.0, 2500.0]}
+GRID = {"x_lines_px": [1000.0, 2000.0, 3000.0], "y_lines_px": [500.0, 1500.0, 2500.0],
+        "grid_trusted": True}
 
 
 def _wall(x0, y0, x1, y1):
@@ -62,7 +63,8 @@ def test_a_detection_with_no_position_is_kept():
 
 
 def test_unsorted_grid_lines_still_give_the_right_box():
-    shuffled = {"x_lines_px": [3000.0, 1000.0, 2000.0], "y_lines_px": [2500.0, 500.0, 1500.0]}
+    shuffled = {"x_lines_px": [3000.0, 1000.0, 2000.0], "y_lines_px": [2500.0, 500.0, 1500.0],
+                "grid_trusted": True}
     assert plan_bounds(shuffled) == plan_bounds(GRID)
 
 
@@ -75,3 +77,26 @@ def test_the_bounds_box_is_inclusive_on_its_edge():
 @pytest.mark.parametrize("margin,expected_x1", [(0.0, 3000.0), (2.0, 5000.0)])
 def test_the_margin_is_tunable(margin, expected_x1):
     assert plan_bounds(GRID, margin_bays=margin).x1 == expected_x1
+
+
+# ── an untrusted grid may delete nothing ──────────────────────────────────────
+
+def test_an_untrusted_grid_culls_nothing():
+    """THE ONE THAT MATTERS. Job d1bf265f derived a grid from a legend column,
+    scored it 0.555, and used it to delete 221 of 238 columns and 1587 of 3342
+    walls. Bounds are refused before any of that arithmetic runs."""
+    assert plan_bounds(dict(GRID, grid_trusted=False)) is None
+    far = _wall(99999.0, 99999.0, 99999.0, 99999.0)
+    kept, dropped = partition_off_plan([far], plan_bounds(dict(GRID, grid_trusted=False)))
+    assert len(kept) == 1 and not dropped
+
+
+def test_a_grid_that_never_declared_trust_culls_nothing():
+    """Absent counts as untrusted. A caller that has not been taught about trust
+    keeps everything rather than culling on a default it never chose."""
+    no_key = {k: v for k, v in GRID.items() if k != "grid_trusted"}
+    assert plan_bounds(no_key) is None
+
+
+def test_a_trusted_grid_still_culls():
+    assert plan_bounds(GRID) is not None

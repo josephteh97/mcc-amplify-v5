@@ -96,13 +96,197 @@ class GridDimensionMissingError(ValueError):
 
 
 # ── Constants ──────────────────────────────────────────────────────────────────
-DEFAULT_BAY_MM  = 6000
-FALLBACK_BAY_MM = 8400
+DEFAULT_BAY_MM  = 6000   # fallback-grid only; never used to fill a real bay
 _DIM_RE         = re.compile(r'^\s*(\d{3,5})\s*$')
 _H_LABEL_RE     = re.compile(r'^[A-Za-z]{1,2}$')
 
 
 # ── Main class ─────────────────────────────────────────────────────────────────
+
+# ── grid label runs ───────────────────────────────────────────────────────────
+# A grid margin is a LONG row or column of labels standing at ONE coordinate and
+# running most of the length of the plan. A legend is a short list; scattered
+# room text is neither. Finding it geometrically is what separates them — and the
+# alternative, a blacklist of the offending strings (NS, FA, DB, MG, MA, WR, UP,
+# DN, IR on the sheet that exposed this), would not travel to the next drawing.
+#
+# Before this, `BX0`/`BX1` were the MEDIAN x of every 1-2 character alphabetic
+# text in each half of the page. On job d1bf265f that put both margins in the
+# middle of the drawing — 5563 and 8360, against real margins at 780 and 12087 —
+# and every V-line was then filtered to that band (12 of 42 survived) while the
+# H-lines came from a legend column whose entries sit 31 px apart.
+#
+# Deliberately NOT a regular-pitch test. An even lattice does describe the sheet
+# that exposed this (248 px throughout), but a real structural grid has unequal
+# bays and would be shredded by it. Both tests below hold for any grid.
+
+RUN_MIN_MEMBERS   = 4     # below this a "run" is a coincidence, not a margin
+RUN_ACROSS_PT     = 6.0   # margin band half-width in POINTS (x scale at the call site)
+RUN_MIN_SPAN_FRAC = 0.25  # a margin runs this much of the page; a legend does not
+RUN_MIN_PITCH_PT  = 15.0  # grid lines are never printed this close — their bubbles
+                          # would overlap. ~5 mm on paper.
+RUN_MAX_PITCH_RATIO = 10.0  # widest bay / narrowest, within one margin
+
+
+def _median_of(vals: List[float]) -> float:
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
+def _cluster_sorted(values: List[float], tol: float) -> List[List[int]]:
+    """Indices of `values` grouped where consecutive sorted values differ by <= tol."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    groups: List[List[int]] = []
+    for i in order:
+        if groups and values[i] - values[groups[-1][-1]] <= tol:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
+
+
+def dominant_label_run(
+    points: List[Tuple[str, float, float]],
+    across_band: float,
+    min_span: float,
+    min_pitch: float,
+    min_members: int = RUN_MIN_MEMBERS,
+) -> List[Tuple[str, float, float]]:
+    """The longest label run standing at one coordinate and spanning the plan.
+
+    `points` are `(label, along, across)` — `along` runs down the margin,
+    `across` is perpendicular to it. Returns [] when nothing qualifies, which
+    the caller must treat as "no margin found" rather than substituting a guess.
+
+    Two tests, both assumption-free about bay sizes:
+
+      * **one coordinate.** Members are kept within `across_band` of the cluster's
+        MEDIAN across-coordinate, not merely inside the cluster. The sheet that
+        exposed this prints structural letters D, E, F, G at x=12006-12055 beside
+        the dimensioned grid's A..DD at x=12087; any workable cluster tolerance
+        merges them, and a label appearing in BOTH (D, E, F, G all do) would then
+        take the MEDIAN of its two positions — a coordinate on neither line. The
+        band is set in POINTS, not as a page fraction, because it is a drafting
+        tolerance: those two columns are 32 px apart at 300 DPI, and 6 pt (25 px)
+        separates them while still absorbing the ~2 px jitter measured within the
+        real column.
+      * **it spans the plan, its lines are far enough apart to be drawn, and its
+        bays are within an order of magnitude of each other.** The real column
+        runs 1551..8496 of a 9933 px page on a 248 px pitch. The legend mistaken
+        for it has entries 31 px apart — closer than two grid bubbles could be
+        printed — and, once the tight band splits it, a surviving subset whose
+        bays range 44 px to 4150 px, a spread of 94x.
+
+    None of these says bays must be EQUAL. A deliberate omission: real structural
+    grids are unequally bayed and a regular-pitch test would shred them. The
+    dispersion bound is 10x, generous enough for a 3 m bay beside a 30 m atrium
+    span and still an order of magnitude tighter than a list of unrelated codes.
+
+    Scoring is by member count among those that pass, so the legend's 24 labels
+    lose to the margin's 29 on the first test and to nothing at all on the second.
+    """
+    if not points:
+        return []
+    band = max(1.0, across_band)
+    best: List[Tuple[str, float, float]] = []
+    for g in _cluster_sorted([p[2] for p in points], band * 4.0):
+        if len(g) < min_members:
+            continue
+        members = [points[i] for i in g]
+        mid = _median_of([m[2] for m in members])
+        members = [m for m in members if abs(m[2] - mid) <= band]
+        if len(members) < min_members or len(members) <= len(best):
+            continue
+        alongs = sorted(m[1] for m in members)
+        if (alongs[-1] - alongs[0]) < min_span:
+            continue
+        gaps = [b - a for a, b in zip(alongs, alongs[1:])]
+        if gaps and _median_of(gaps) < min_pitch:
+            continue
+        if gaps and min(gaps) > 0 and max(gaps) / min(gaps) > RUN_MAX_PITCH_RATIO:
+            continue
+        best = members
+    return sorted(best, key=lambda m: m[1])
+
+
+# ── how much the grid can be trusted ──────────────────────────────────────────
+# `grid_confidence` was set only on the fallback path, so a text-derived grid
+# reported 0.0 by DEFAULT and the UI showed "Unknown (0%)" while the pipeline
+# built a model from it regardless. Job d1bf265f culled 221 of 238 columns and
+# 1587 of 3342 walls against a grid taken from a legend column, at confidence
+# 0.00, with nothing anywhere able to act on that number.
+
+TRUST_MIN_LINES   = 4     # fewer lines than this on an axis is not a grid
+TRUST_MIN_SPAN    = 0.35  # a grid rings the plan; this much of the page, per axis
+TRUST_CULL_FLOOR  = 0.60  # below this, nothing may be deleted for being off-grid
+
+
+def grid_trust(
+    x_lines: List[float], y_lines: List[float],
+    dropped: int, img_w: float, img_h: float,
+) -> Tuple[float, str]:
+    """Confidence in the grid, from evidence the detector already has.
+
+    Three factors, each the answer to "could this be a legend rather than a grid":
+
+      * **completeness** — the share of detected lines that kept a printed bay.
+        Anything dropped by `trim_to_read_bays` was undimensioned.
+      * **line count** — a legend column can be long, but four lines per axis is
+        the floor below which the word grid means nothing.
+      * **span** — the grid rings the plan. The legend mistaken for one on
+        d1bf265f covered 7% of the page height; the real margin covered 70%.
+
+    Returns `(confidence, label)`. The label vocabulary is the frontend's
+    (`Layout.jsx`): High / Medium / Low / Fallback.
+    """
+    nx, ny = len(x_lines), len(y_lines)
+    if nx < 2 or ny < 2:
+        return 0.0, "Fallback"
+
+    kept = nx + ny
+    completeness = kept / (kept + max(0, dropped))
+    count = min(1.0, min(nx, ny) / TRUST_MIN_LINES)
+    span = min(1.0, min((max(x_lines) - min(x_lines)) / max(img_w, 1.0),
+                        (max(y_lines) - min(y_lines)) / max(img_h, 1.0)) / TRUST_MIN_SPAN)
+
+    # Product, not a mean: these are conjunctive. A grid that is complete and
+    # numerous but covers a tenth of the sheet is a legend, and averaging lets
+    # two good factors carry the one that says so.
+    conf = completeness * count * span
+    label = ("High" if conf >= 0.85 else
+             "Medium" if conf >= TRUST_CULL_FLOOR else
+             "Low" if conf > 0.0 else "Fallback")
+    return round(conf, 3), label
+
+
+def trim_to_read_bays(
+    lines: List[float], labels: List[str], spacings: List[Optional[float]],
+) -> Tuple[List[float], List[str], List[float], int]:
+    """Keep the longest stretch of grid whose every bay carries a printed size.
+
+    A line beyond an unread bay has no knowable world position — the distance to
+    it is exactly the number the drawing does not print. Dropping those lines is
+    the only way to emit a grid in which every coordinate came off the sheet.
+
+    Returns `(lines, labels, spacings, dropped)`. With nothing unread this is the
+    input unchanged and `dropped == 0`, which is the case on every sheet where
+    the dimension bands are found — the drawing that prompted this prints one
+    figure per bay, 69 of them, for 41 + 28 bays.
+    """
+    if len(lines) < 2 or not spacings:
+        return lines, labels, [v for v in spacings if v is not None], 0
+    best_start, best_len, start = 0, 0, 0
+    for i, v in enumerate(spacings + [None]):        # sentinel closes the last run
+        if v is None:
+            if i - start > best_len:
+                best_start, best_len = start, i - start
+            start = i + 1
+    if best_len == len(spacings):
+        return lines, labels, [float(v) for v in spacings], 0
+    a, b = best_start, best_start + best_len
+    return (lines[a:b + 1], labels[a:b + 1],
+            [float(v) for v in spacings[a:b]], len(lines) - (best_len + 1))
+
 
 class GridDetector:
 
@@ -159,6 +343,25 @@ class GridDetector:
             y_lines_px, "y", texts, scale, disp_w_pt, disp_h_pt, page_rotation
         )
 
+        x_lines_px, x_labels, x_spacings_mm, x_dropped = trim_to_read_bays(
+            x_lines_px, x_labels, x_spacings_mm)
+        y_lines_px, y_labels, y_spacings_mm, y_dropped = trim_to_read_bays(
+            y_lines_px, y_labels, y_spacings_mm)
+        for axis, dropped in (("x", x_dropped), ("y", y_dropped)):
+            if dropped:
+                logger.warning(
+                    f"{axis}-axis: dropped {dropped} grid line(s) beyond an undimensioned "
+                    f"bay — their world position is not printed on the drawing"
+                )
+        if len(x_lines_px) < 2 or len(y_lines_px) < 2:
+            logger.warning("Too few dimensioned grid lines survive — falling back")
+            return self._fallback_grid(img_w, img_h)
+
+        confidence, conf_label = grid_trust(
+            x_lines_px, y_lines_px, x_dropped + y_dropped, img_w, img_h)
+        logger.info(f"Grid trust: {conf_label} ({confidence:.2f})"
+                    f"{'' if confidence >= TRUST_CULL_FLOOR else '  — nothing will be culled for being off-grid'}")
+
         px_per_mm_x = self._compute_px_per_mm(x_lines_px, x_spacings_mm)
         px_per_mm_y = self._compute_px_per_mm(y_lines_px, y_spacings_mm)
 
@@ -169,7 +372,13 @@ class GridDetector:
             "y_labels":        y_labels,
             "x_spacings_mm":   x_spacings_mm,
             "y_spacings_mm":   y_spacings_mm,
+            "undimensioned_lines_dropped": x_dropped + y_dropped,
             "origin_px":       (x_lines_px[0], y_lines_px[0]),
+            # TEMPORARY, AND FOR SIZES ONLY — wall thickness, opening width and
+            # height. A POSITION never comes from a ratio: it is read off the
+            # printed bays via `pixel_to_world`, because a ratio is a measurement
+            # and a bay is a figure the drawing states. `tests/
+            # test_px_per_mm_is_sizes_only.py` holds that line.
             "px_per_mm_x":     px_per_mm_x,
             "px_per_mm_y":     px_per_mm_y,
             "pixels_per_mm":   (px_per_mm_x + px_per_mm_y) / 2.0,
@@ -177,6 +386,12 @@ class GridDetector:
             "has_grid":        True,
             "source":          "text_labels",
             "scale_string":    "grid-derived",
+            "grid_confidence":       confidence,
+            "grid_confidence_label": conf_label,
+            # The cull gates on this boolean, never on the label string — a
+            # string comparison is how `blockOnFallback` came to guard only the
+            # one path that already refused to build.
+            "grid_trusted":          confidence >= TRUST_CULL_FLOOR,
         }
 
     def pixel_to_world(self, px: float, py: float, grid_info: Dict) -> Tuple[float, float]:
@@ -256,9 +471,6 @@ class GridDetector:
         -------
         (v_positions, v_labels, h_positions, h_labels)
         """
-        MARGIN_X_TOL = int(round(40 * scale))   # ~83 px at 150 DPI
-        LABEL_Y_TOL  = 50                        # px — margin band half-width
-
         def to_px(t):
             bbox = t.get("bbox")
             if not bbox or len(bbox) < 4:
@@ -269,165 +481,72 @@ class GridDetector:
             s = sorted(vals)
             return s[len(s) // 2]
 
-        def median_filter_x(group, tol):
-            if not group:
-                return group
-            med_x = _median([x for _, x, _ in group])
-            return [(t, x, y) for t, x, y in group if abs(x - med_x) <= tol]
+        # ── Steps 1-2: find each margin as a label RUN, then read the lines off it ──
+        # One pass per axis. `dominant_label_run` returns the labels standing at
+        # one coordinate and spanning the plan, which IS the margin — so there is
+        # no longer a BX0/BX1 estimate for anything downstream to inherit.
+        across_band = RUN_ACROSS_PT * scale
 
-        def median_filter_y(group, tol=LABEL_Y_TOL):
-            if len(group) < 2:
-                return group
-            med_y = _median([y for _, _, y in group])
-            return [(t, x, y) for t, x, y in group if abs(y - med_y) <= tol]
-
-        # ── Step 1: H-labels (1-2 char alphabetic) → establish margin X bounds ──
-        h_raw = []
+        h_raw: List[Tuple[str, float, float]] = []   # (label, along=y, across=x)
+        v_raw: List[Tuple[str, float, float]] = []   # (label, along=x, across=y)
         for t in texts:
             raw = t.get("text", "").strip()
-            if not raw or not _H_LABEL_RE.match(raw):
+            if not raw:
                 continue
             coords = to_px(t)
             if coords is None:
                 continue
             ix, iy = coords
-            if 0 < ix < img_w and 0 < iy < img_h:
-                h_raw.append((raw, ix, iy))
-
-        mid_x   = img_w / 2.0
-        left_h  = median_filter_x([(t, x, y) for t, x, y in h_raw if x < mid_x],  MARGIN_X_TOL)
-        right_h = median_filter_x([(t, x, y) for t, x, y in h_raw if x >= mid_x], MARGIN_X_TOL)
-
-        BX0 = int(_median([x for _, x, _ in left_h]))  if left_h  else int(img_w * 0.08)
-        BX1 = int(_median([x for _, x, _ in right_h])) if right_h else int(img_w * 0.88)
-
-        all_h_ys = sorted(y for _, _, y in (left_h + right_h))
-        BY0 = int(all_h_ys[0])  if all_h_ys else int(img_h * 0.15)
-        BY1 = int(all_h_ys[-1]) if all_h_ys else int(img_h * 0.92)
-
-        # ── Step 2: V-label pass to find V_TOP_Y / V_BOT_Y ─────────────────────
-        v_all = []
-        for t in texts:
-            raw = t.get("text", "").strip()
-            try:
-                val = int(raw)
-            except ValueError:
+            if not (0 < ix < img_w and 0 < iy < img_h):
                 continue
-            if val < 1 or val > 99:
-                continue
-            coords = to_px(t)
-            if coords is None:
-                continue
-            ix, iy = coords
-            if BX0 - 200 < ix < BX1 + 200:
-                v_all.append((raw, ix, iy))
+            if _H_LABEL_RE.match(raw):
+                h_raw.append((raw, iy, ix))
+            else:
+                try:
+                    val = int(raw)
+                except ValueError:
+                    continue
+                if 1 <= val <= 99:
+                    v_raw.append((raw, ix, iy))
 
-        v_top_raw = [(t, x, y) for t, x, y in v_all if y < img_h * 0.5]
-        v_bot_raw = [(t, x, y) for t, x, y in v_all if y >= img_h * 0.5]
-        v_top = median_filter_y(v_top_raw)
-        v_bot = median_filter_y(v_bot_raw)
+        min_pitch = RUN_MIN_PITCH_PT * scale
+        h_run = dominant_label_run(h_raw, across_band, img_h * RUN_MIN_SPAN_FRAC, min_pitch)
+        v_run = dominant_label_run(v_raw, across_band, img_w * RUN_MIN_SPAN_FRAC, min_pitch)
 
-        V_BOT_Y = int(_median([y for _, _, y in v_bot])) if v_bot else BY1 + 50
-        V_TOP_Y = int(_median([y for _, _, y in v_top])) if v_top else BY0 - 50
+        # A label may be printed more than once along its own margin; its position
+        # is the median of those occurrences. Ordering is by pixel coordinate and
+        # never by label string, so sequences like Z, AA, BB stay correct.
+        def _pairs(run: List[Tuple[str, float, float]]):
+            by_label: Dict[str, List[float]] = {}
+            for lbl, along, _ in run:
+                by_label.setdefault(lbl, []).append(along)
+            pairs = sorted(((_median(v), k) for k, v in by_label.items()), key=lambda q: q[0])
+            return [q[0] for q in pairs], [q[1] for q in pairs]
 
-        logger.info(
-            f"H-labels: left={len(left_h)}, right={len(right_h)}  "
-            f"BX0={BX0} BX1={BX1}  V_TOP_Y={V_TOP_Y} V_BOT_Y={V_BOT_Y}"
-        )
-        logger.info(
-            f"V-labels: top={len(v_top)}, bottom={len(v_bot)}  "
-            f"V_TOP_Y={V_TOP_Y} V_BOT_Y={V_BOT_Y}"
-        )
-        _h_left_count  = len(left_h)
-        _h_right_count = len(right_h)
-        _h_confirmed   = max(_h_left_count, _h_right_count)
-        _h_delta       = abs(_h_left_count - _h_right_count)
-        if _h_delta == 0:
-            logger.info(f"H-lines: dual left+right confirmation → {_h_confirmed}")
-        else:
+        v_positions, v_labels = _pairs(v_run)
+        h_positions, h_labels = _pairs(h_run)
+
+        # Only ONE margin is used, deliberately. The previous code merged a
+        # label's left- and right-margin occurrences by taking their median,
+        # which is right when both are the same grid line and catastrophic when
+        # they are not: this sheet prints D, E, F, G in BOTH the structural
+        # column and the dimensioned grid's, and the median of those two lands
+        # on neither. A margin that labels its lines once labels them correctly.
+        if h_run:
             logger.info(
-                f"H-lines: dual left+right confirmation → {_h_confirmed}"
-                f"  (right={_h_right_count}, delta={_h_delta})"
+                f"H-margin: {len(h_positions)} line(s) at x≈{_median([a for _, _, a in h_run]):.0f}, "
+                f"spanning y {min(p for p, _ in zip(h_positions, h_labels)):.0f}"
+                f"..{max(h_positions):.0f}"
             )
-        if not left_h:
-            logger.warning("No left-margin H-labels — BX0 is a fallback estimate")
-        if not right_h:
-            logger.warning("No right-margin H-labels — BX1 is a fallback estimate")
-        if not v_top:
-            logger.warning("No top V-labels — V_TOP_Y is a fallback estimate")
-        if not v_bot:
-            logger.warning("No bottom V-labels — V_BOT_Y is a fallback estimate")
-
-        # ── Step 3: V-lines — pair each label with its median X position ─────────
-        # For every unique numeric label, collect image_x from all occurrences
-        # that fall in the top or bottom margin band.  Position = median image_x.
-        # Sorting is by pixel coordinate, never by label string.
-        v_label_xs: Dict[str, List[float]] = {}
-        for t in texts:
-            raw = t.get("text", "").strip()
-            try:
-                val = int(raw)
-            except ValueError:
-                continue
-            if val < 1 or val > 99:
-                continue
-            coords = to_px(t)
-            if coords is None:
-                continue
-            ix, iy = coords
-            if ix < BX0 or ix > BX1:
-                continue
-            # Must be in top or bottom margin band
-            in_top = abs(iy - V_TOP_Y) <= LABEL_Y_TOL
-            in_bot = abs(iy - V_BOT_Y) <= LABEL_Y_TOL
-            if not (in_top or in_bot):
-                continue
-            v_label_xs.setdefault(raw, []).append(ix)
-
-        v_pairs = sorted(
-            [(_median(xs), lbl) for lbl, xs in v_label_xs.items()],
-            key=lambda p: p[0],
-        )
-        v_positions = [p[0] for p in v_pairs]
-        v_labels    = [p[1] for p in v_pairs]
-
-        logger.info(
-            f"V-lines: {len(v_pairs)} unique labels paired at detection time"
-        )
-        logger.info(f"V-lines: dual top+bot confirmation → {len(v_positions)}")
-
-        # ── Step 4: H-lines — pair each label with its median Y position ─────────
-        # For every unique alpha label, collect image_y from all occurrences
-        # that fall near the left or right margin column AND within the grid
-        # vertical extent.  Position = median image_y.
-        # Labels that appear in only one margin (e.g. "AA", "BB" on one side
-        # only) are handled correctly — their single occurrence is used as-is.
-        # Sorting is by pixel coordinate, never by label string.
-        h_label_ys: Dict[str, List[float]] = {}
-        for t in texts:
-            raw = t.get("text", "").strip()
-            if not raw or not _H_LABEL_RE.match(raw):
-                continue
-            coords = to_px(t)
-            if coords is None:
-                continue
-            ix, iy = coords
-            # Must be within the vertical grid extent
-            if iy < V_TOP_Y or iy > V_BOT_Y:
-                continue
-            # Must be near the left OR right margin column
-            near_left  = abs(ix - BX0) <= MARGIN_X_TOL
-            near_right = abs(ix - BX1) <= MARGIN_X_TOL
-            if not (near_left or near_right):
-                continue
-            h_label_ys.setdefault(raw, []).append(iy)
-
-        h_pairs = sorted(
-            [(_median(ys), lbl) for lbl, ys in h_label_ys.items()],
-            key=lambda p: p[0],
-        )
-        h_positions = [p[0] for p in h_pairs]
-        h_labels    = [p[1] for p in h_pairs]
+        else:
+            logger.warning("No H-margin label run found — this axis has no lines")
+        if v_run:
+            logger.info(
+                f"V-margin: {len(v_positions)} line(s) at y≈{_median([a for _, _, a in v_run]):.0f}, "
+                f"spanning x {min(v_positions):.0f}..{max(v_positions):.0f}"
+            )
+        else:
+            logger.warning("No V-margin label run found — this axis has no lines")
 
         logger.info(f"Final: {len(v_positions)} V-lines, {len(h_positions)} H-lines")
         logger.info(
@@ -486,7 +605,7 @@ class GridDetector:
         disp_w_pt: float,
         disp_h_pt: float,
         rotation: int,
-    ) -> List[float]:
+    ) -> List[Optional[float]]:
         """
         Find dimension annotation text (3-5 digit integers, e.g. "8400") whose
         image-space centre falls in each bay, and record it as the bay spacing.
@@ -499,8 +618,10 @@ class GridDetector:
         most commonly occurring annotation, which is the individual bay dimension
         for uniform grids.
 
-        Missing bays are inferred from the annotated px/mm ratio (±50% tolerance),
-        then fall back to FALLBACK_BAY_MM.
+        A bay with no printed annotation is returned as **None**. It is neither
+        inferred from a px/mm ratio nor filled with a constant: a ratio is a
+        measurement, and this is held to figures the drawing prints. `trim_to_read_bays`
+        decides what to do with the Nones.
         """
         n_gaps = max(0, len(line_positions) - 1)
         if n_gaps == 0:
@@ -573,40 +694,19 @@ class GridDetector:
                         f"implausible (expected ≈{expected_mm:.0f} mm) — will infer"
                     )
 
-        # Infer missing spacings from annotated px/mm ratio (±50% tolerance)
-        annotated = [
-            (abs(line_positions[i + 1] - line_positions[i]), s)
-            for i, s in enumerate(spacings) if s is not None
-        ]
-        if annotated:
-            avg_ratio = sum(px / mm for px, mm in annotated if mm > 0) / len(annotated)
-            for i in range(n_gaps):
-                if spacings[i] is not None:
-                    continue
-                gap_px    = abs(line_positions[i + 1] - line_positions[i])
-                best_mm, best_err = None, float("inf")
-                for _, mm in annotated:
-                    expected = mm * avg_ratio
-                    if expected <= 0:
-                        continue
-                    ratio = gap_px / expected
-                    if 0.50 <= ratio <= 1.50:
-                        err = abs(ratio - 1.0)
-                        if err < best_err:
-                            best_err, best_mm = err, mm
-                if best_mm is not None:
-                    spacings[i] = best_mm
-
-        missing = [i for i, s in enumerate(spacings) if s is None]
+        # NOTHING IS SUBSTITUTED FOR AN UNREAD BAY. A bay whose dimension is not
+        # printed has no known width, and the constant that used to be filled in
+        # here (FALLBACK_BAY_MM = 8400) turned a 31 px gap in a legend column
+        # into 8400 mm — an 8x scale error that then extrapolated a wall 490 m
+        # off the bottom of a plan whose true depth is 61 m. `trim_to_read_bays`
+        # is what the caller does with the Nones.
+        missing = [i for i, v in enumerate(spacings) if v is None]
         if missing:
             logger.warning(
-                f"{len(missing)}/{n_gaps} {axis}-axis gaps missing annotation "
-                f"→ using {FALLBACK_BAY_MM} mm"
+                f"{len(missing)}/{n_gaps} {axis}-axis bay(s) carry no printed "
+                f"dimension — they will not be given one"
             )
-            for i in missing:
-                spacings[i] = float(FALLBACK_BAY_MM)
-
-        return [float(s) for s in spacings]
+        return [None if v is None else float(v) for v in spacings]
 
     # ------------------------------------------------------------------
     # Helpers
@@ -722,5 +822,6 @@ class GridDetector:
             "scale_string":          "fallback-grid",
             "grid_confidence":       0.0,
             "grid_confidence_label": "Fallback",
+            "grid_trusted":          False,
         }
 
