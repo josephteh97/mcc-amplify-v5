@@ -243,6 +243,9 @@ _ReSharper*/
 # Per-job runtime artifacts — checkpoints, renders, exported RVT/glTF, jobs.db.
 # Regenerated per machine; never committed.
 backend/data/
+# The wall inference cache resolves relative to the CWD, which is the repo
+# root when the server runs — so it lands here rather than under backend/.
+data/cache/
 
 # Database files
 *.db
