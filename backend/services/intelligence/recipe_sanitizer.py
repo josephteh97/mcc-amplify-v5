@@ -45,6 +45,7 @@ from backend.services.intelligence.grid_coords import (
     rect_xyxy,
 )
 from backend.services.intelligence.wall_column_reconciler import reconcile_walls_columns
+from backend.services.intelligence.wall_wall_reconciler import reconcile_walls_walls
 
 _MIN_BEAM_MM:           float = float(os.getenv("MIN_BEAM_MM",       "500"))
 # _COL_MIN_MM moved to columns/sanitize.py with `clamp_column_min_size` (Phase 5).
@@ -99,11 +100,16 @@ def sanitize_recipe(
 
     recipe, a1, drop_reasons, rejected = _snap_and_filter_framing(recipe, ctx)
     recipe, a2 = clamp_column_min_size(recipe)
+    # Walls settle among themselves BEFORE meeting the columns: one physical wall
+    # traced as several overlapping centrelines becomes one, and corners that
+    # missed each other close. Doing it after would let a weld pull an end back
+    # across a cut the column pass had just made — the column has the last word.
+    a3 = reconcile_walls_walls(recipe)
     # Reconcile walls against columns last, on the final (post-clamp) column
     # footprints — column wins on a clash, gaps within reach close to the face.
-    a3 = reconcile_walls_columns(recipe, _col_centers(recipe))
+    a4 = reconcile_walls_columns(recipe, _col_centers(recipe))
 
-    actions = a1 + a2 + a3
+    actions = a1 + a2 + a3 + a4
     if actions:
         logger.info("RecipeSanitizer: {} fix(es) applied before export", len(actions))
         for a in actions:
