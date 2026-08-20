@@ -5,6 +5,14 @@ import {
 } from '../constants/flags';
 import { meshName } from '../constants/meshNames';
 
+// Mesh-type (singular, as emitted by gltf_exporter and used in meshName) →
+// recipe array key. Only the types that don't take a bare "+s" need an entry;
+// everything else falls back to `${type}s`.
+const RECIPE_KEY = {
+  column: 'columns', wall: 'walls', slab: 'slabs', door: 'doors', window: 'windows',
+  structural_framing: 'structural_framing', staircase: 'stairs', lift: 'lifts',
+};
+
 /**
  * useModelSession — consolidates the job / model / human-in-the-loop /
  * project-profile state that used to live directly inside Layout.jsx as
@@ -160,7 +168,10 @@ export function useModelSession() {
 
   const handleElementSelect = useCallback((type, index) => {
     if (!recipe) return;
-    const pluralType = type + 's';
+    // Most mesh types pluralize with a bare "s", but the recipe key is the
+    // source of truth — structural_framing/stairs/lifts don't, and a wrong
+    // key here silently fails to open the EditPanel (and mis-addresses PATCH).
+    const pluralType = RECIPE_KEY[type] || `${type}s`;
     const data = (recipe[pluralType] || [])[index];
     if (!data) return;
     setSelectedElement({ type, pluralType, index, data });

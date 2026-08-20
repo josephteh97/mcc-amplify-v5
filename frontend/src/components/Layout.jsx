@@ -4,6 +4,7 @@ import ChatPanel from './ChatPanel';
 import Viewer from './Viewer';
 import EditPanel from './EditPanel';
 import ReviewQueueBanner from './ReviewQueueBanner';
+import ElementSearch from './ElementSearch';
 import { useModelSession } from '../hooks/useModelSession';
 
 const Layout = () => {
@@ -228,6 +229,13 @@ const Layout = () => {
               onSend={s.requestRebuild}
               onFocus={s.focusFlagged}
             />
+          )}
+
+          {/* Element search — locate any element by index and jump to it */}
+          {s.modelReady && s.recipe && (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10">
+              <ElementSearch recipe={s.recipe} onFind={s.focusElement} />
+            </div>
           )}
 
           {/* Controls hint */}
