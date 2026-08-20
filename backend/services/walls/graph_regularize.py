@@ -40,7 +40,14 @@ Order of operations on the welded graph:
      axis component. A hairpin (both traces leaving the junction in the
      same direction) is never merged.
 
-  After each collapse, three trace-removing reductions run: min-length,
+  After each collapse, short connectors are dissolved — a trace below
+  `min_segment_length_px` carrying arms at BOTH ends is the chamfer the
+  skeleton leaves where two thick walls turn a corner, and the min-length
+  filter below would delete it, leaving both arms ending in mid-air with
+  nothing shared for Revit to join to (a trimmed corner). Its two junctions
+  become one instead, which the next solve squares off exactly.
+
+  Then three trace-removing reductions run: min-length,
   phantom thickness (traces thinner than `min_thickness_px` are pen
   strokes/leaders, not walls), and parallel-duplicate dedup (two traces
   whose bodies interpenetrate beyond joint scale describe ONE wall — the
@@ -301,6 +308,106 @@ def _consolidate_junctions(
     return merged
 
 
+def _dissolve_short_connectors(
+    traces: List[WallTrace],
+    jmap: Dict[int, JunctionPoint],
+    max_len: float,
+) -> int:
+    """Collapse a short trace that CARRIES OTHER TRACES AT BOTH ENDS into one junction.
+
+    The min-length filter below deletes short traces. That is right for a
+    stub and wrong for a corner. Skeletonizing an L where two thick walls
+    meet leaves a short chamfer trace between the two arms; the chain
+    collapse refuses to merge it (the arms genuinely turn, which is the
+    whole point of a corner); the filter then deletes it and both arms are
+    left ending in mid-air, near each other, sharing nothing — which is
+    what Revit shows as a trimmed corner and cannot join.
+
+    Measured on job 4ab002dd: of the 5720 traces the filter removed, 4478
+    (78.3%) had degree >= 2 at BOTH ends — each one a hole punched in the
+    graph — and 4398 of those were thicker than `min_thickness_px`, i.e.
+    solidly inside a wall body rather than a pen stroke. Nor could the
+    corner closure below repair them: it scans free ends, and the junctions
+    a deleted connector leaves behind still carry their arms, so they are
+    degree >= 2 and it never looks at them.
+
+    Dissolving keeps the corner instead: both arms end on one shared
+    junction, and the next component solve lands that junction on
+    (x_vertical, y_horizontal) exactly. Strictly decreases the junction
+    count, and every dissolved trace becomes zero-length so the filter that
+    follows removes it — so the loop still shrinks and still terminates.
+
+    A run of short traces is NOT swallowed whole: merging moves a junction
+    to the midpoint, so without a bound each merge drags the cluster toward
+    the next vertex and it walks the entire chain. A merge is refused once
+    the cluster it would create spans more than `max_len`, the same length
+    that defines "short". That bound is per pass — the loop calls this stage
+    again with a fresh cluster map — which is enough in practice: dropping
+    it costs job 4ab002dd 327 junctions and 5.7 kpx of wall length.
+    """
+    if not traces:
+        return 0
+
+    degree: Dict[int, int] = {}
+    for t in traces:
+        degree[t.start_junction_id] = degree.get(t.start_junction_id, 0) + 1
+        degree[t.end_junction_id] = degree.get(t.end_junction_id, 0) + 1
+
+    dsu = _DSU()
+    # Every original junction position merged into each cluster, so the
+    # cluster's own span can veto the next merge.
+    extent: Dict[int, List[Point]] = {}
+
+    def span_of(pts: List[Point]) -> float:
+        return max(
+            (hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(pts)
+             for b in pts[i + 1:]),
+            default=0.0,
+        )
+
+    dissolved = 0
+    for t in traces:
+        if degree.get(t.start_junction_id, 0) < 2:
+            continue  # a free end — the min-length filter's own business
+        if degree.get(t.end_junction_id, 0) < 2:
+            continue
+        a, b = dsu.find(t.start_junction_id), dsu.find(t.end_junction_id)
+        if a == b or a not in jmap or b not in jmap:
+            continue
+        pa, pb = jmap[a].position, jmap[b].position
+        # One rule for "this is a corner, not a wall and not a whole run":
+        # every point the merged cluster would hold — the two current
+        # positions, plus every original position already merged into
+        # either side — has to fit inside `max_len`. For two untouched
+        # junctions that reduces exactly to "the connector is shorter than
+        # max_len", which is what separates a chamfer from a wall. Once a
+        # cluster has drifted toward what it already ate, the same test is
+        # what stops it walking the rest of the chain.
+        pts = extent.setdefault(a, [pa]) + extent.setdefault(b, [pb])
+        if span_of(pts + [pa, pb]) > max_len:
+            continue
+        jmap[a].position = ((pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0)
+        extent[a] = pts
+        extent.pop(b, None)
+        dsu.parent[b] = a
+        del jmap[b]
+        dissolved += 1
+
+    if dissolved:
+        for t in traces:
+            t.start_junction_id = dsu.find(t.start_junction_id)
+            t.end_junction_id = dsu.find(t.end_junction_id)
+            j0, j1 = jmap.get(t.start_junction_id), jmap.get(t.end_junction_id)
+            if j0 is not None and j1 is not None:
+                # Resync: the filter that follows measures the CENTERLINE,
+                # and a dissolved trace only reads as zero-length here.
+                t.centerline = [j0.position, j1.position]
+        logger.debug(
+            "graph_regularize: {} short connector(s) dissolved", dissolved
+        )
+    return dissolved
+
+
 def _close_corners(
     traces: List[WallTrace],
     jmap: Dict[int, JunctionPoint],
@@ -501,6 +608,14 @@ def graph_regularize(
         # runs first each iteration so short stubs in chains are rescued into
         # longer walls before filtering. All strictly reducing → terminates.
         before = len(traces)
+
+        # 0) dissolve short connectors BEFORE the min-length filter can
+        #    delete them: a short trace carrying arms at both ends is a
+        #    corner, and deleting a corner is what leaves two walls ending
+        #    near each other with nothing shared to join.
+        _dissolve_short_connectors(
+            traces, jmap, config.min_segment_length_px
+        )
 
         # 1) min length
         traces = [
