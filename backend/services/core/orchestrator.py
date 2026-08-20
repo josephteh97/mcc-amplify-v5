@@ -953,12 +953,21 @@ class PipelineOrchestrator:
                             "attempt": _attempt + 1,
                             "actions": det_actions,
                         }))
-                        with open(transaction_path, "w") as f:
-                            json.dump(current_recipe, f)
 
                         if not unresolved:
-                            # All warnings handled — retry Revit without AI call
+                            # All warnings handled — persist and retry Revit
+                            # without an AI call.
+                            with open(transaction_path, "w") as f:
+                                json.dump(current_recipe, f)
                             continue
+                        # Unresolved warnings remain: do NOT persist the partial
+                        # fix here. The AI step below persists (det + AI) only
+                        # when it applies a correction and we rebuild. If it
+                        # dead-ends and we break without rebuilding, the on-disk
+                        # transaction.json must stay the last built+stamped one —
+                        # writing the un-stamped current_recipe now would erase
+                        # revit_id (and leave the file out of sync with the RVT
+                        # that actually shipped).
 
                     # ── Step 2: AI for remaining unresolved warnings ───────
                     # When nothing matched at all (no fixes, no accepts) pass the

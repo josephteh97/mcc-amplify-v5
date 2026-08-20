@@ -3318,8 +3318,11 @@ namespace RevitModelBuilderAddin
 
                     if (inst != null)
                     {
-                        ApplyRCFramingPlacementDefaults(inst);
+                        // Record the id BEFORE applying defaults — if that call
+                        // throws, the beam still exists in the doc and must stay
+                        // searchable by revit_id (matches CreateColumns' order).
                         _ids[_i] = inst.Id.IntegerValue;
+                        ApplyRCFramingPlacementDefaults(inst);
                     }
                     placed++;
                 }

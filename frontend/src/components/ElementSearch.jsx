@@ -85,7 +85,12 @@ const ElementSearch = ({ recipe, onFind }) => {
 
     let type = null;
     if (parsed.token) {
-      const hit = ALIAS_LOOKUP.find(([a]) => a === parsed.token || parsed.token.startsWith(a));
+      // Exact alias first (so "w" → wall, not window), then a partial prefix
+      // ("col" → column via "column".startsWith("col")). Deliberately NOT
+      // token.startsWith(alias), which would let "corridor"/"stair" match the
+      // single-letter aliases c/s and hide the "Unknown type" error.
+      const hit = ALIAS_LOOKUP.find(([a]) => a === parsed.token)
+               ?? ALIAS_LOOKUP.find(([a]) => a.startsWith(parsed.token));
       if (!hit) return { error: `Unknown type "${parsed.token}"` };
       type = hit[1];
     }
@@ -105,9 +110,13 @@ const ElementSearch = ({ recipe, onFind }) => {
     const count = recipe?.[type.key]?.length ?? 0;
     if (count === 0) return { error: `No ${type.label.toLowerCase()}s in this model` };
     if (parsed.index >= count) {
-      // A big number that matched no revit_id is almost certainly a Revit
-      // ElementId the model wasn't stamped with — say so instead of "out of range".
-      if (parsed.index > count && revitIdIndex.size === 0) {
+      // A number past the array is almost certainly a Revit ElementId, not an
+      // index — tailor the message to whether this model carries revit_ids.
+      const looksLikeRevitId = parsed.index > count;
+      if (looksLikeRevitId && revitIdIndex.size > 0) {
+        return { error: `Revit id ${parsed.index} not found in this model` };
+      }
+      if (looksLikeRevitId && revitIdIndex.size === 0) {
         return { error: `No Revit ids on this model — rebuild the add-in to search warning ids. (Index 0–${count - 1})` };
       }
       return { error: `${type.label} #${parsed.index} out of range (0–${count - 1})` };

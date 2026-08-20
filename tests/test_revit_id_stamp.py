@@ -76,6 +76,21 @@ def test_stamp_empty_map_is_noop(tmp_path):
     assert path.read_text() == before  # file untouched
 
 
+def test_stamp_non_dict_element_skipped_not_break(tmp_path):
+    # A stray non-dict in the middle of an array must be skipped, and the dict
+    # elements AFTER it must still get stamped (continue, not break).
+    path = tmp_path / "tx.json"
+    path.write_text(json.dumps({
+        "walls": [{"id": "w0"}, None, {"id": "w2"}],
+    }))
+    n = _stamp_revit_ids(str(path), {"walls": [211000, 211001, 211002]})
+    assert n == 2                                   # w0 and w2, None skipped
+    out = json.loads(path.read_text())
+    assert out["walls"][0]["revit_id"] == 211000
+    assert out["walls"][1] is None                  # untouched
+    assert out["walls"][2]["revit_id"] == 211002    # NOT lost to an early break
+
+
 def test_stamp_extra_ids_dont_overrun_recipe(tmp_path):
     # More ids than elements (recipe truncated after build) → stamp what fits,
     # never IndexError.

@@ -152,8 +152,10 @@ def _stamp_revit_ids(transaction_path: str, id_map: dict) -> int:
         if not isinstance(elems, list) or not isinstance(ids, list):
             continue
         for i, rid in enumerate(ids):
-            if i >= len(elems) or not isinstance(elems[i], dict):
-                break
+            if i >= len(elems):
+                break                       # past the recipe array — nothing more to stamp
+            if not isinstance(elems[i], dict):
+                continue                    # skip a stray non-dict; later dicts still stamp
             if isinstance(rid, int) and rid >= 0:
                 elems[i]["revit_id"] = rid
                 stamped += 1
