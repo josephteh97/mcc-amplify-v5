@@ -2624,10 +2624,9 @@ namespace RevitModelBuilderAddin
             var _ids = Enumerable.Repeat(-1, columns.Count).ToList();
             CreatedElementIds["columns"] = _ids;
             int placed = 0, skipped = 0;
-            int _i = -1;
-            foreach (var col in columns)
+            for (int _i = 0; _i < columns.Count; _i++)
             {
-                _i++;
+                var col = columns[_i];
                 if (col.Location == null)
                 {
                     Log($"Column {col.Id}: no location data — skipped.");
@@ -3284,10 +3283,9 @@ namespace RevitModelBuilderAddin
             var _ids = Enumerable.Repeat(-1, framings.Count).ToList();
             CreatedElementIds["structural_framing"] = _ids;
             int placed = 0, skipped = 0;
-            int _i = -1;
-            foreach (var beam in framings)
+            for (int _i = 0; _i < framings.Count; _i++)
             {
-                _i++;
+                var beam = framings[_i];
                 if (beam.StartPoint == null || beam.EndPoint == null) { skipped++; continue; }
 
                 XYZ start = Pt(beam.StartPoint);
@@ -3484,10 +3482,9 @@ namespace RevitModelBuilderAddin
 
             var _ids = Enumerable.Repeat(-1, walls.Count).ToList();
             CreatedElementIds["walls"] = _ids;
-            int _i = -1;
-            foreach (var w in walls)
+            for (int _i = 0; _i < walls.Count; _i++)
             {
-                _i++;
+                var w = walls[_i];
                 if (w.StartPoint == null || w.EndPoint == null) continue;
                 XYZ start = Pt(w.StartPoint); XYZ end = Pt(w.EndPoint);
                 if (start.DistanceTo(end) < 1e-9) continue;
@@ -3513,10 +3510,9 @@ namespace RevitModelBuilderAddin
 
             var _ids = Enumerable.Repeat(-1, slabs.Count).ToList();
             CreatedElementIds["slabs"] = _ids;
-            int _i = -1;
-            foreach (var sl in slabs)
+            for (int _i = 0; _i < slabs.Count; _i++)
             {
-                _i++;
+                var sl = slabs[_i];
                 if (sl.BoundaryPoints == null || sl.BoundaryPoints.Count < 3) continue;
                 Level level = GetLevel(doc, sl.Level ?? "Level 0");
                 if (level == null) continue;

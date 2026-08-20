@@ -76,8 +76,8 @@ const ElementSearch = ({ recipe, onFind }) => {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Resolve the current query to a concrete { type, count, index } or an error
-  // string, without firing anything — drives both the live hint and submit.
+  // Resolve the current query to a concrete { type, index, revitId? } or an
+  // error string, without firing anything — drives both the live hint and submit.
   const resolved = useMemo(() => {
     if (!q.trim()) return null;
     const parsed = parseQuery(q);
