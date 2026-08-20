@@ -91,6 +91,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -454,6 +455,12 @@ namespace RevitModelBuilderAddin
             string warningsJson = JsonConvert.SerializeObject(warningsV2);
             string familiesJson = JsonConvert.SerializeObject(_buildHandler.ResultFamilies);
 
+            // Per-element ElementIds, gzip+base64'd: a full build is thousands of
+            // near-sequential ints (~26 KB raw for 3 k walls) which would blow the
+            // client's 16 KB header-block limit; compressed it stays ~1–2 KB.
+            string elementIdsJson = GzipBase64(
+                JsonConvert.SerializeObject(_buildHandler.ResultElementIds));
+
             string respHeader =
                 $"HTTP/1.1 200 OK\r\n" +
                 $"Content-Type: application/octet-stream\r\n" +
@@ -462,12 +469,28 @@ namespace RevitModelBuilderAddin
                 $"X-Revit-Warnings: {warningsJson}\r\n" +
                 $"X-Revit-Warnings-Version: 2\r\n" +
                 $"X-Revit-Families: {familiesJson}\r\n" +
+                $"X-Revit-Element-Ids: {elementIdsJson}\r\n" +
+                $"X-Revit-Element-Ids-Encoding: gzip+base64\r\n" +
                 $"Connection: close\r\n\r\n";
 
             byte[] headerBytes = Encoding.UTF8.GetBytes(respHeader);
             stream.Write(headerBytes, 0, headerBytes.Length);
             stream.Write(rvtBytes, 0, rvtBytes.Length);
             Console.WriteLine($"[RevitModelBuilderAddin] Built: {buildReq.JobId} ({rvtBytes.Length:N0} bytes)");
+        }
+
+        // gzip + base64 a string for transport in an HTTP header value (base64
+        // is CR/LF-free, so it is header-safe). Used for the element-id map,
+        // which is too large to send as raw JSON in a header.
+        private static string GzipBase64(string s)
+        {
+            byte[] raw = Encoding.UTF8.GetBytes(s);
+            using (var ms = new MemoryStream())
+            {
+                using (var gz = new GZipStream(ms, CompressionLevel.Optimal, true))
+                    gz.Write(raw, 0, raw.Length);
+                return Convert.ToBase64String(ms.ToArray());
+            }
         }
 
         // =========================================================================
@@ -1981,6 +2004,8 @@ namespace RevitModelBuilderAddin
             = new List<(string, List<int>)>();
         public Dictionary<string, List<string>> ResultFamilies { get; private set; }
             = new Dictionary<string, List<string>>();
+        public Dictionary<string, List<int>> ResultElementIds { get; private set; }
+            = new Dictionary<string, List<int>>();
 
         public void Prepare(string transactionJson, string outputPath)
         {
@@ -1989,6 +2014,7 @@ namespace RevitModelBuilderAddin
             BuildError           = null;
             ResultWarningDetails = new List<(string, List<int>)>();
             ResultFamilies       = new Dictionary<string, List<string>>();
+            ResultElementIds     = new Dictionary<string, List<int>>();
             Done.Reset();
         }
 
@@ -1999,11 +2025,13 @@ namespace RevitModelBuilderAddin
             // Pass log path so every warning/error is written immediately
             // as Revit raises it, including which element IDs are affected.
             var warningCollector = new WarningCollector(BUILD_LOG);
+            ModelBuilder builder = null;
             try
             {
-                var builder = new ModelBuilder(app.Application);
+                builder = new ModelBuilder(app.Application);
                 builder.BuildModel(_transactionJson, _outputPath, warningCollector);
                 ResultWarningDetails = warningCollector.WarningDetails;
+                ResultElementIds     = builder.CreatedElementIds;
 
                 // Write post-build summary to build log
                 warningCollector.LogSummary("BuildHandler summary");
@@ -2024,6 +2052,9 @@ namespace RevitModelBuilderAddin
             {
                 BuildError           = ex;
                 ResultWarningDetails = warningCollector.WarningDetails;
+                // Keep whatever ids were placed before the failure — a partial
+                // build still exports a partial .rvt the UI can inspect.
+                if (builder != null) ResultElementIds = builder.CreatedElementIds;
                 Console.WriteLine($"[BuildHandler] Error: {ex}");
             }
             finally { Done.Set(); }
@@ -2116,6 +2147,16 @@ namespace RevitModelBuilderAddin
             try { File.AppendAllText(BUILD_LOG, $"[{DateTime.Now:HH:mm:ss}] {msg}\r\n"); }
             catch { }
         }
+
+        // Revit ElementIds of the elements this builder created, keyed by recipe
+        // type ("columns", "walls", "structural_framing", "slabs") and stored in
+        // the SAME order as the recipe arrays — so CreatedElementIds[type][i] is
+        // the ElementId of recipe[type][i]. -1 marks an element that was skipped
+        // or failed to place, keeping the list index-aligned with the recipe.
+        // The backend stamps these back onto each element as `revit_id` so the UI
+        // can resolve a Revit warning id (e.g. 210445) to its mesh.
+        public Dictionary<string, List<int>> CreatedElementIds { get; }
+            = new Dictionary<string, List<int>>();
 
         public void BuildModel(string transactionJson, string outputPath,
                                WarningCollector warningCollector = null)
@@ -2578,9 +2619,15 @@ namespace RevitModelBuilderAddin
             if (rectSym  != null) { Log($"Rect column family: '{rectSym.FamilyName}', base type: '{rectSym.Name}'");   LogEditableDoubleParams(rectSym); }
             if (roundSym != null) { Log($"Round column family: '{roundSym.FamilyName}', base type: '{roundSym.Name}'"); LogEditableDoubleParams(roundSym); }
 
+            // -1-filled so a column that `continue`s below stays index-aligned
+            // with the recipe; set to the real ElementId only on a placement.
+            var _ids = Enumerable.Repeat(-1, columns.Count).ToList();
+            CreatedElementIds["columns"] = _ids;
             int placed = 0, skipped = 0;
+            int _i = -1;
             foreach (var col in columns)
             {
+                _i++;
                 if (col.Location == null)
                 {
                     Log($"Column {col.Id}: no location data — skipped.");
@@ -2656,6 +2703,7 @@ namespace RevitModelBuilderAddin
                         skipped++;
                         continue;
                     }
+                    _ids[_i] = inst.Id.IntegerValue;
 
                     // Set top-level constraint so column spans floor-to-floor.
                     Level topLevel = GetLevel(doc, col.TopLevel ?? "Level 1");
@@ -3233,9 +3281,13 @@ namespace RevitModelBuilderAddin
             }
             Log($"Framing family: '{baseSym.FamilyName}', base type: '{baseSym.Name}'");
 
+            var _ids = Enumerable.Repeat(-1, framings.Count).ToList();
+            CreatedElementIds["structural_framing"] = _ids;
             int placed = 0, skipped = 0;
+            int _i = -1;
             foreach (var beam in framings)
             {
+                _i++;
                 if (beam.StartPoint == null || beam.EndPoint == null) { skipped++; continue; }
 
                 XYZ start = Pt(beam.StartPoint);
@@ -3267,7 +3319,10 @@ namespace RevitModelBuilderAddin
                         line, beamSym, level, StructuralType.Beam);
 
                     if (inst != null)
+                    {
                         ApplyRCFramingPlacementDefaults(inst);
+                        _ids[_i] = inst.Id.IntegerValue;
+                    }
                     placed++;
                 }
                 catch (Exception ex)
@@ -3427,16 +3482,21 @@ namespace RevitModelBuilderAddin
                 .OfClass(typeof(WallType)).Cast<WallType>().FirstOrDefault();
             if (defaultType == null) return;
 
+            var _ids = Enumerable.Repeat(-1, walls.Count).ToList();
+            CreatedElementIds["walls"] = _ids;
+            int _i = -1;
             foreach (var w in walls)
             {
+                _i++;
                 if (w.StartPoint == null || w.EndPoint == null) continue;
                 XYZ start = Pt(w.StartPoint); XYZ end = Pt(w.EndPoint);
                 if (start.DistanceTo(end) < 1e-9) continue;
                 Level baseLevel = GetLevel(doc, w.Level ?? "Level 0");
                 if (baseLevel == null) continue;
                 double height = (w.Height > 0 ? w.Height : 2800) * MM;
-                Wall.Create(doc, Line.CreateBound(start, end),
+                Wall _wall = Wall.Create(doc, Line.CreateBound(start, end),
                             defaultType.Id, baseLevel.Id, height, 0.0, false, w.IsStructural);
+                if (_wall != null) _ids[_i] = _wall.Id.IntegerValue;
             }
         }
 
@@ -3451,8 +3511,12 @@ namespace RevitModelBuilderAddin
                 .OfClass(typeof(FloorType)).Cast<FloorType>().FirstOrDefault();
             if (defaultFloorType == null) return;
 
+            var _ids = Enumerable.Repeat(-1, slabs.Count).ToList();
+            CreatedElementIds["slabs"] = _ids;
+            int _i = -1;
             foreach (var sl in slabs)
             {
+                _i++;
                 if (sl.BoundaryPoints == null || sl.BoundaryPoints.Count < 3) continue;
                 Level level = GetLevel(doc, sl.Level ?? "Level 0");
                 if (level == null) continue;
@@ -3467,7 +3531,8 @@ namespace RevitModelBuilderAddin
                         new XYZ(p1.X * MM, p1.Y * MM, sl.Elevation * MM),
                         new XYZ(p2.X * MM, p2.Y * MM, sl.Elevation * MM)));
                 }
-                Floor.Create(doc, new List<CurveLoop> { loop }, defaultFloorType.Id, level.Id);
+                Floor _floor = Floor.Create(doc, new List<CurveLoop> { loop }, defaultFloorType.Id, level.Id);
+                if (_floor != null) _ids[_i] = _floor.Id.IntegerValue;
             }
         }
 

@@ -21,6 +21,8 @@ Two integration modes:
 """
 
 import asyncio
+import base64
+import gzip
 import httpx
 import json as _json
 import os
@@ -101,6 +103,69 @@ def _parse_warning_header(headers) -> list[WarningDetail]:
 
     # v1 — plain string list
     return [{"text": str(w), "element_ids": []} for w in parsed]
+
+
+def _parse_element_ids_header(headers) -> dict:
+    """Decode X-Revit-Element-Ids → {recipe_key: [revit_id, …]}.
+
+    The add-in gzip+base64's the map (thousands of near-sequential ints would
+    otherwise overflow the client's 16 KB header-block limit). Absent header
+    (add-in not yet rebuilt) or any decode failure → {}, so the build is never
+    broken by the stamp being unavailable. Each list is index-aligned with the
+    recipe array, with -1 for an element the add-in did not place.
+    """
+    raw = headers.get("x-revit-element-ids", "")
+    if not raw:
+        return {}
+    encoding = headers.get("x-revit-element-ids-encoding", "").lower()
+    try:
+        if "gzip" in encoding:
+            raw = gzip.decompress(base64.b64decode(raw)).decode("utf-8")
+        parsed = _json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as e:
+        logger.warning(f"Could not decode X-Revit-Element-Ids header: {e}")
+        return {}
+
+
+def _stamp_revit_ids(transaction_path: str, id_map: dict) -> int:
+    """Write each created element's Revit ElementId onto the recipe as `revit_id`.
+
+    `id_map[key][i]` is the ElementId of `recipe[key][i]` — same order the add-in
+    iterated the arrays and the glTF exporter names its meshes, so stamping by
+    index keeps the three in lock-step. This is what lets the UI resolve a Revit
+    warning id (e.g. 210445) back to a mesh. -1 (skipped) and out-of-range are
+    left unstamped. Best-effort: a failure here never fails the build.
+    """
+    if not id_map:
+        return 0
+    try:
+        with open(transaction_path, "r") as f:
+            recipe = _json.load(f)
+    except Exception as e:
+        logger.warning(f"Could not load transaction for id-stamping: {e}")
+        return 0
+
+    stamped = 0
+    for key, ids in id_map.items():
+        elems = recipe.get(key)
+        if not isinstance(elems, list) or not isinstance(ids, list):
+            continue
+        for i, rid in enumerate(ids):
+            if i >= len(elems) or not isinstance(elems[i], dict):
+                break
+            if isinstance(rid, int) and rid >= 0:
+                elems[i]["revit_id"] = rid
+                stamped += 1
+
+    if stamped:
+        try:
+            with open(transaction_path, "w") as f:
+                _json.dump(recipe, f)
+        except Exception as e:
+            logger.warning(f"Could not persist stamped revit_ids: {e}")
+            return 0
+    return stamped
 
 
 def _print_revit_warnings(job_id: str, warnings: list) -> None:
@@ -260,6 +325,17 @@ class RevitClient:
                     )
                 except Exception as _e:
                     logger.warning(f"Could not persist warning details: {_e}")
+
+                # Stamp each created element's Revit ElementId back onto the
+                # recipe (`revit_id`) so the UI can search a warning id → mesh.
+                # No-op until the add-in is rebuilt to emit the header.
+                try:
+                    id_map = _parse_element_ids_header(response.headers)
+                    n = _stamp_revit_ids(transaction_path, id_map)
+                    if n:
+                        logger.info(f"Stamped revit_id onto {n} recipe element(s) for job {job_id}")
+                except Exception as _e:
+                    logger.warning(f"revit_id stamping skipped: {_e}")
 
                 # Extract and cache available Revit families for the family
                 # manifest endpoint (GET /api/revit/families).
