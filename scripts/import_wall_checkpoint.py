@@ -131,8 +131,10 @@ def validate_checkpoint(path: Path) -> dict:
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Validated: smp.Unet({meta['encoder_name']!r}, "
-          f"in_channels={meta['in_channels']}), {n_params:,} params")
-    return {k: meta[k] for k in ("encoder_name", "in_channels", "model_checkpoint_id")}
+          f"in_channels={meta['in_channels']}, classes={meta['classes']}), "
+          f"{n_params:,} params, norm_scheme={meta['norm_scheme']!r}")
+    return {k: meta[k] for k in
+            ("encoder_name", "in_channels", "classes", "norm_scheme", "model_checkpoint_id")}
 
 
 def export_provenance(src: Path, digest: str) -> dict:

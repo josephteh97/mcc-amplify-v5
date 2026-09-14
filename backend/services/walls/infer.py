@@ -14,7 +14,7 @@ import numpy as np
 from loguru import logger
 
 from backend.services.walls.tiling import Tile
-from backend.services.walls.unet import to_float01
+from backend.services.walls.unet import DEFAULT_NORM_SCHEME, to_model_chw
 
 
 @dataclass
@@ -23,22 +23,28 @@ class WallSegmenter:
     model_checkpoint_id: str
     device: str
     in_channels: int = 1  # tiles must be fed with this many channels (1 = gray, 3 = colour)
+    classes: int = 1      # head width: 1 = stroke only, 2 = stroke + rectangular mask
+    norm_scheme: str = DEFAULT_NORM_SCHEME  # must match what the checkpoint was trained under
+    channel: int = 0      # which head to read: 0 = stroke mask (what the vectorizer consumes)
 
     def infer_tile(self, tile_image: np.ndarray, threshold: float) -> np.ndarray:
         """Return a binary (uint8 {0,1}) wall mask for one tile.
 
-        The tile is grayscale (HxW) for a 1-channel model or colour (HxWxC) for
-        a 3-channel one; shape drives the layout so the two paths share code.
+        The tile is grayscale (HxW) for a 1-channel model or colour (HxWxC) for a
+        3-channel one; `to_model_chw` applies the checkpoint's normalization and channel
+        order. `self.channel` picks the head — asking a 1-class checkpoint for channel 1
+        raises rather than returning channel 0 with a different meaning.
         """
         import torch
 
+        if self.channel >= self.classes:
+            raise ValueError(
+                f"checkpoint {self.model_checkpoint_id} has {self.classes} output channel(s); "
+                f"channel {self.channel} was asked for"
+            )
         with torch.no_grad():
-            arr = to_float01(tile_image)
-            if arr.ndim == 2:
-                x = torch.from_numpy(arr)[None, None]
-            else:  # HxWxC -> NCHW
-                x = torch.from_numpy(arr).permute(2, 0, 1)[None]
-            proba = torch.sigmoid(self.model(x.to(self.device)))[0, 0].cpu().numpy()
+            x = torch.from_numpy(to_model_chw(tile_image, self.norm_scheme))[None]
+            proba = torch.sigmoid(self.model(x.to(self.device)))[0, self.channel].cpu().numpy()
         return (proba >= threshold).astype(np.uint8)
 
 

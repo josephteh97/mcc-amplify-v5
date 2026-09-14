@@ -113,6 +113,8 @@ class WallDetectionAgent(DetectionAgent):
             model_checkpoint_id=meta["model_checkpoint_id"],
             device=meta["device"],
             in_channels=meta["in_channels"],
+            classes=meta["classes"],
+            norm_scheme=meta["norm_scheme"],
         )
 
     # ── Detection ──────────────────────────────────────────────────────────
