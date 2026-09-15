@@ -3494,7 +3494,18 @@ namespace RevitModelBuilderAddin
                 Level baseLevel = GetLevel(doc, w.Level ?? "Level 0");
                 if (baseLevel == null) continue;
                 double height = (w.Height > 0 ? w.Height : 2800) * MM;
-                Wall _wall = Wall.Create(doc, Line.CreateBound(start, end),
+                Curve wallCurve;
+                if (w.Kind == "arc" && w.MidPoint != null)
+                {
+                    XYZ mid = Pt(w.MidPoint);
+                    XYZ v1 = end - start, v2 = mid - start;
+                    bool collinear = v1.CrossProduct(v2).GetLength() < 1e-6;
+                    wallCurve = collinear ? (Curve)Line.CreateBound(start, end)
+                                          : (Curve)Arc.Create(start, end, mid);
+                }
+                else { wallCurve = Line.CreateBound(start, end); }
+
+                Wall _wall = Wall.Create(doc, wallCurve,
                             defaultType.Id, baseLevel.Id, height, 0.0, false, w.IsStructural);
                 if (_wall != null) _ids[_i] = _wall.Id.IntegerValue;
             }
@@ -3625,6 +3636,8 @@ namespace RevitModelBuilderAddin
         [JsonProperty("height")]        public double    Height       { get; set; } = 2800;
         [JsonProperty("level")]         public string    Level        { get; set; } = "Level 0";
         [JsonProperty("is_structural")] public bool      IsStructural { get; set; }
+        [JsonProperty("kind")]          public string    Kind         { get; set; } = "line";
+        [JsonProperty("mid_point")]     public PointData MidPoint     { get; set; }
     }
 
     public class SlabItem
