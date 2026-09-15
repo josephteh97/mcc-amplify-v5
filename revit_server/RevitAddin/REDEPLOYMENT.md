@@ -41,15 +41,16 @@ Select-String -Path .\App.cs -Pattern "Arc.Create","MidPoint"   # your change's 
 ```
 If this prints nothing, your edit is not in this file — stop and fix that first.
 
-### 2. Build
+### 2. Build (Release)
 ```powershell
 dotnet clean
-dotnet build
+dotnet build -c Release
 ```
-A successful build produces `bin\Debug\net48\RevitModelBuilderAddin.dll`.
-Note its timestamp — you'll verify it lands:
+A successful build produces `bin\Release\net48\RevitModelBuilderAddin.dll`.
+**Use the Release build for deployment, not Debug.** Note its timestamp — you'll
+verify it lands:
 ```powershell
-Get-Item ".\bin\Debug\net48\RevitModelBuilderAddin.dll" | Select LastWriteTime
+Get-Item ".\bin\Release\net48\RevitModelBuilderAddin.dll" | Select LastWriteTime
 ```
 
 ### 3. Deploy the DLL (and manifest, first time only)
@@ -57,7 +58,7 @@ Get-Item ".\bin\Debug\net48\RevitModelBuilderAddin.dll" | Select LastWriteTime
 $addins = "C:\ProgramData\Autodesk\Revit\Addins\2023"
 New-Item -ItemType Directory -Force -Path $addins | Out-Null
 Copy-Item ".\RevitModelBuilder.addin" $addins -Force                       # first time only
-Copy-Item ".\bin\Debug\net48\RevitModelBuilderAddin.dll" $addins -Force
+Copy-Item ".\bin\Release\net48\RevitModelBuilderAddin.dll" $addins -Force
 # Verify the DEPLOYED copy is the one you just built (timestamps must match):
 Get-Item "$addins\RevitModelBuilderAddin.dll" | Select LastWriteTime
 ```
