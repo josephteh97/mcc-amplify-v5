@@ -88,7 +88,10 @@ class WallConfig:
 
     # --- orthogonal regularization ---
     ortho_tolerance_deg: float = 12.0
-    ortho_snap_max_dist: float = 18.0
+    # Was 18 px (610 mm at 1:400 and 300 DPI). In wall-detector most detected vertical "grid axes" on
+    # L101 are wall faces and column edges, and the 18 px snap pulled real walls onto them: recall
+    # 76.2% at 0-3 px against 69.7% at 18, precision flat. 3 px absorbs rasterisation wobble only.
+    ortho_snap_max_dist: float = 3.0
     ortho_classify_tol_deg: float = 1.0
 
     # Phantom suppression: traces measuring thinner than this are pen
@@ -108,8 +111,11 @@ class WallConfig:
     # v4: phantom-thickness filter + parallel-duplicate dedup in the stage;
     # v5: free-end corner closure (unjoined corner overshoots merged onto the
     # neighboring wall's end junction at the true line intersection);
-    # v6: arc fitting (fit_runs) — curved runs become kind="arc" traces.
-    vectorize_version: int = 6
+    # v6: arc fitting (fit_runs) — curved runs become kind="arc" traces;
+    # v7: wall-detector's vectorizer vendored under walls/runtime/ (run rejoin, bridging, mid-span
+    # attach, kink rejection, grid-bounded off-plan drop). Fields shared by name with its
+    # RuntimeConfig are passed through (vectorize.runtime_config); the rest use its defaults.
+    vectorize_version: int = 7
 
     # --- thickness ---
     thickness_sample_stride: int = 3
@@ -118,6 +124,14 @@ class WallConfig:
     # detection omits `thickness` and geometry_generator applies its 200 mm default.
     thickness_max_rel_spread: float = 0.35  # IQR / median above this -> unconfident
     min_segment_length_px: float = 20.0     # segments shorter than this are dropped
+
+    # --- title block ---
+    # Blank the sheet's title-block strip out of the stitched mask before vectorizing
+    # (title_block.py). The strip is found from the sheet's own full-height rules. In
+    # wall-detector, blanking it lifted held-out F1 by 1.2-2 points with recall unchanged.
+    # A sheet with no detectable title block is untouched. Part of config_hash(), so turning it
+    # on or off invalidates cached detections.
+    suppress_title_block: bool = True
 
     def config_hash(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True).encode()

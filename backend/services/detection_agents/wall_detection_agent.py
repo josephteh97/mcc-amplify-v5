@@ -15,7 +15,7 @@ Contract notes:
   * `thickness` (px) is only emitted when the EDT estimate is confident, so
     geometry_generator falls back to its 200 mm default otherwise.
   * Results are cached content-addressed on (image SHA256, checkpoint SHA256,
-    config hash) under data/cache/walls/ — re-runs on unchanged inputs skip
+    config hash, head channel) under data/cache/walls/ — re-runs on unchanged inputs skip
     model inference entirely.
   * `last_artifacts` holds {mask, overlay, results, inspection} for the orchestrator
     to persist into the job directory (the agent itself has no job_id).
@@ -42,6 +42,7 @@ from backend.services.walls.inspect import (
 )
 from backend.services.walls.phase_filter import prepare_model_input
 from backend.services.walls.thickness import thickness_is_confident
+from backend.services.walls.title_block import blank_strip, find_title_block_strip
 from backend.services.walls.unet import sha256_file
 from backend.services.walls.vectorize import segment_plan, vectorize_mask
 from .base import DetectionAgent, DetectionContext
@@ -115,6 +116,10 @@ class WallDetectionAgent(DetectionAgent):
             in_channels=meta["in_channels"],
             classes=meta["classes"],
             norm_scheme=meta["norm_scheme"],
+            # A 2-class checkpoint's channel 1 is the rectangular wall mask, the head wall-detector
+            # scores and vectorizes; channel 0 is the stroke mask it was derived from. A 1-class
+            # checkpoint only has channel 0.
+            channel=1 if meta["classes"] >= 2 else 0,
         )
 
     # ── Detection ──────────────────────────────────────────────────────────
@@ -131,7 +136,10 @@ class WallDetectionAgent(DetectionAgent):
         in_channels = self._segmenter.in_channels
         model_input = prepare_model_input(image, self.config, in_channels)
         image_sha = hashlib.sha256(np.ascontiguousarray(model_input)).hexdigest()
-        cache_key = f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
+        # The head is part of the key: a checkpoint's channel-0 (stroke) result must never be served
+        # for a channel-1 (rect) run of the same image, checkpoint and config.
+        cache_key = (f"{image_sha[:16]}_{self._checkpoint_sha[:8]}_{self._cfg_hash[:8]}"
+                     f"_ch{self._segmenter.channel}")
 
         cached = self._cache_load(cache_key, image)
         if cached is not None:
@@ -139,7 +147,18 @@ class WallDetectionAgent(DetectionAgent):
             return cached
 
         mask = segment_plan(model_input, self._segmenter, self.config)
-        traces, junctions = vectorize_mask(mask, self.config)
+        # Blank the sheet's title-block strip before vectorizing: the model paints walls into its
+        # logos and tables, and the strip is found from the sheet's own rules (walls/title_block.py).
+        # The grayscale page also feeds grid detection, which bounds the plan and anchors the snap.
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+        strip = None
+        if self.config.suppress_title_block:
+            strip = find_title_block_strip(gray)
+            if strip is not None:
+                logger.info("WallDetectionAgent: blanking the title-block strip x {}-{}", *strip)
+                mask = blank_strip(mask, strip)
+        traces, junctions = vectorize_mask(mask, self.config, grid_image=gray)
+        del gray
 
         detections = []
         segments_out = []
@@ -196,6 +215,7 @@ class WallDetectionAgent(DetectionAgent):
             "config_hash":         self._cfg_hash,
             "mask_file":           "wall_mask.png",
             "junction_count":      len(junctions),
+            "title_block_strip":   list(strip) if strip else None,
             "segments":            segments_out,
         }
         # Scored before anything is built from it: "is the mask trustworthy" and
