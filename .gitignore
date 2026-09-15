@@ -218,10 +218,13 @@ _ReSharper*/
 *.model
 *.weights
 
-# Model weights directory
+# Model weights directory (top-level and any subdir, e.g. weights/archive/ rollbacks)
 **/weights/*.pt
 **/weights/*.pth
 **/weights/*.meta.json
+**/weights/**/*.pt
+**/weights/**/*.pth
+**/weights/**/*.meta.json
 **/models/*.pt
 **/models/*.pth
 
