@@ -58,6 +58,29 @@ class WallConfig:
     prune_min_length: float = 12.0        # spurs shorter than this (px) are removed
     collinear_merge_angle_deg: float = 6.0
     polyline_simplify_eps: float = 2.0    # Douglas-Peucker tolerance (px)
+    # A run passes THROUGH a junction if it turns less than this; a sharper turn ends it.
+    through_max_turn_deg: float = 6.0
+
+    # --- curved wall detection (arc fitting) ---
+    # When on, each traced run is fitted into straight lines AND circular arcs
+    # (fitting.fit_run_segments) instead of Douglas-Peucker straightening, so a
+    # curved wall survives as an arc rather than fragmenting into short chords that
+    # min_segment_length_px then drops. Ported from wall_runtime; OFF until the arc
+    # pass is validated on this repo's sheets, then flip to True.
+    fit_runs: bool = False
+    arc_max_turn_deg: float = 30.0     # turns sharper than this are hard corners, not arcs
+    arc_max_residual_px: float = 1.5   # max RMS fit residual (px) for Kåsa circle acceptance
+    arc_min_sweep_deg: float = 25.0    # minimum total arc sweep; shorter = straight wall
+    arc_max_radius_px: float = 1500.0  # larger radius approaches a straight line
+    arc_min_radius_px: float = 40.0    # tighter than this is a door swing / fixture, not a curved wall
+    arc_min_vertices: int = 4          # a curve turns at several vertices; a corner at one
+    arc_turn_uniformity: float = 2.5   # max/median per-vertex turn; a corner concentrates the turn
+    arc_vs_lines_ratio: float = 0.5    # arc RMS must beat two-line RMS by this factor
+    arc_on_wall_min_frac: float = 0.4  # a fitted arc must stay on the wall over this fraction
+    arc_min_sagitta_thickness_mult: float = 1.5  # arc bow must exceed this * local thickness
+    # After the fixpoint, a trace whose interior vertices sit within this many px of its own
+    # chord is rewritten as that chord (moves no junction). Straight walls only; arcs exempt.
+    straighten_final_eps: float = 2.0
 
     # --- junction welding ---
     junction_weld_radius: float = 3.0

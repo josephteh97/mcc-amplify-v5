@@ -27,7 +27,9 @@ from typing import List, Tuple
 import numpy as np
 from loguru import logger
 
+from backend.services.walls.arc_traces import attach_arc_traces, split_curved_runs
 from backend.services.walls.config import WallConfig
+from backend.services.walls.fitting import fit_run_segments
 from backend.services.walls.graph_regularize import graph_regularize
 from backend.services.walls.infer import WallSegmenter, segment_tiles
 from backend.services.walls.polylines import (
@@ -66,11 +68,27 @@ def vectorize_mask(
     skel = prune_spurs(skel, config.prune_min_length)
 
     polylines = trace_polylines(skel)
-    segments = to_segments(polylines, config.polyline_simplify_eps)
 
     # EDT once for the whole job — the stage samples it for phantom/duplicate
-    # decisions and the final thickness measurement reuses it.
+    # decisions, the final thickness measurement reuses it, and (when fit_runs is
+    # on) the arc fitter reads it for the sagitta-vs-thickness gate.
     dt = distance_transform_edt(cleaned > 0)
+
+    # Arc fitting (fit_runs) decomposes each run into lines + circular arcs so a curve
+    # survives instead of fragmenting into short chords the min-length filter drops.
+    # Curved runs are pulled out here and reassembled AFTER graph_regularize — arcs never
+    # enter the straight-wall regularizer, so the straight path is byte-identical to before.
+    if config.fit_runs:
+        dh, dw = dt.shape
+
+        def thick_at(x: float, y: float) -> float:
+            return 2.0 * float(dt[int(min(max(y, 0), dh - 1)), int(min(max(x, 0), dw - 1))])
+
+        segs, run_ids, curved = fit_run_segments(polylines, config, thick_at=thick_at)
+        segments, curved_runs = split_curved_runs(segs, run_ids, curved)
+    else:
+        segments = to_segments(polylines, config.polyline_simplify_eps)
+        curved_runs = []
 
     def thickness_of(trace) -> float:
         return sample_thickness(
@@ -84,6 +102,9 @@ def vectorize_mask(
         segments, weld_radius=config.junction_weld_radius
     )
     traces, junctions = graph_regularize(traces, junctions, config, thickness_of)
+
+    if curved_runs:
+        traces, junctions = attach_arc_traces(traces, junctions, curved_runs, config)
 
     # Min-length / phantom / duplicate filtering happens INSIDE
     # graph_regularize: removing traces changes junction degrees, so those

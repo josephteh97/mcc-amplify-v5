@@ -28,7 +28,14 @@ class JunctionPoint:
 
 @dataclass
 class WallTrace:
-    """A single wall as a 2-point centerline plus pixel-space thickness."""
+    """A single wall as a centerline polyline plus pixel-space thickness.
+
+    `kind` is "line" (default) or "arc". Arc traces additionally carry
+    `arc_center`, `arc_radius`, `arc_start_deg`, `arc_end_deg` (angles in degrees
+    from +x, image coords +y down; signed sweep = end − start, negative = clockwise
+    in image coords), and their `centerline` is a densely-sampled arc polyline so a
+    consumer reading only `centerline` still shows the true curve.
+    """
 
     id: int
     centerline: List[Point]
@@ -39,3 +46,14 @@ class WallTrace:
     thickness_samples: List[float] = field(default_factory=list)
     start_junction_id: Optional[int] = None
     end_junction_id: Optional[int] = None
+    kind: str = "line"  # "line" | "arc"
+    arc_center: Optional[Point] = None
+    arc_radius: Optional[float] = None
+    arc_start_deg: Optional[float] = None
+    arc_end_deg: Optional[float] = None
+    # The traced run this piece came from — the solver cuts a run into 2-point
+    # segments and rejoins them BY THIS ID, never re-guessed from geometry. Internal.
+    run_id: Optional[int] = None
+    # The tracer saw this run bending steadily one way; a curved wall is never
+    # snapped onto a grid axis. Internal bookkeeping, like run_id.
+    curved_run: bool = False
