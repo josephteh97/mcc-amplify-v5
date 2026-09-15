@@ -65,9 +65,10 @@ class WallConfig:
     # When on, each traced run is fitted into straight lines AND circular arcs
     # (fitting.fit_run_segments) instead of Douglas-Peucker straightening, so a
     # curved wall survives as an arc rather than fragmenting into short chords that
-    # min_segment_length_px then drops. Ported from wall_runtime; OFF until the arc
-    # pass is validated on this repo's sheets, then flip to True.
-    fit_runs: bool = False
+    # min_segment_length_px then drops. Ported from wall_runtime; enabled once the
+    # recipe/geometry_generator emit arcs (Layer 2) and the C# add-in builds
+    # Arc.Create walls (Layer 3).
+    fit_runs: bool = True
     arc_max_turn_deg: float = 30.0     # turns sharper than this are hard corners, not arcs
     arc_max_residual_px: float = 1.5   # max RMS fit residual (px) for Kåsa circle acceptance
     arc_min_sweep_deg: float = 25.0    # minimum total arc sweep; shorter = straight wall
@@ -106,8 +107,9 @@ class WallConfig:
     # consistency stage: chain collapse + classification + component solve);
     # v4: phantom-thickness filter + parallel-duplicate dedup in the stage;
     # v5: free-end corner closure (unjoined corner overshoots merged onto the
-    # neighboring wall's end junction at the true line intersection).
-    vectorize_version: int = 5
+    # neighboring wall's end junction at the true line intersection);
+    # v6: arc fitting (fit_runs) — curved runs become kind="arc" traces.
+    vectorize_version: int = 6
 
     # --- thickness ---
     thickness_sample_stride: int = 3

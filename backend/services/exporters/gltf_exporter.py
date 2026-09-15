@@ -172,6 +172,10 @@ class GltfExporter:
         try:
             thickness = float(wall.get("thickness", 200))
             height    = float(wall.get("height", 2800))
+            if wall.get("kind") == "arc" and wall.get("mid_point") is not None:
+                arc = self._arc_wall_mesh(wall, thickness, height)
+                if arc is not None:
+                    return arc  # collinear/degenerate falls through to the straight box
             return self._axis_box_mesh(
                 wall["start_point"], wall["end_point"],
                 thickness, height, height / 2,
@@ -179,6 +183,50 @@ class GltfExporter:
         except Exception as exc:
             logger.debug(f"Wall mesh skipped: {exc}")
             return None
+
+    def _arc_wall_mesh(self, wall: dict, thickness: float, height: float):
+        """Curved wall: rebuild the arc from start/end/mid (3-point) and sweep a box
+        along a sampled polyline so the web preview shows the true curve, not its chord."""
+        pts = self._arc_polyline(wall["start_point"], wall["end_point"], wall["mid_point"])
+        if pts is None or len(pts) < 2:
+            return None
+        segs = []
+        for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+            box = self._axis_box_mesh({"x": x0, "y": y0}, {"x": x1, "y": y1},
+                                      thickness, height, height / 2)
+            if box is not None:
+                segs.append(box)
+        if not segs:
+            return None
+        return trimesh.util.concatenate(segs)
+
+    @staticmethod
+    def _arc_polyline(s: dict, e: dict, m: dict, n: int = 28):
+        """Sample the circle through start→mid→end into a polyline of world-mm points.
+
+        Returns None on (near-)collinear input, so the caller draws a straight wall.
+        """
+        ax, ay = float(s["x"]), float(s["y"])
+        bx, by = float(m["x"]), float(m["y"])
+        cx_, cy_ = float(e["x"]), float(e["y"])
+        d = 2.0 * (ax * (by - cy_) + bx * (cy_ - ay) + cx_ * (ay - by))
+        if abs(d) < 1e-6:
+            return None
+        a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx_ * cx_ + cy_ * cy_
+        ux = (a2 * (by - cy_) + b2 * (cy_ - ay) + c2 * (ay - by)) / d
+        uy = (a2 * (cx_ - bx) + b2 * (ax - cx_) + c2 * (bx - ax)) / d
+        r = float(np.hypot(ax - ux, ay - uy))
+        a0 = float(np.arctan2(ay - uy, ax - ux))
+        a1 = float(np.arctan2(cy_ - uy, cx_ - ux))
+        am = float(np.arctan2(by - uy, bx - ux))
+        two_pi = 2.0 * np.pi
+        d_end = (a1 - a0) % two_pi
+        d_mid = (am - a0) % two_pi
+        # Sweep the way that actually passes through the mid point.
+        ccw = d_mid <= d_end
+        sweep = d_end if ccw else -(two_pi - d_end)
+        return [(ux + r * float(np.cos(a0 + sweep * t)), uy + r * float(np.sin(a0 + sweep * t)))
+                for t in np.linspace(0.0, 1.0, n + 1)]
 
     # `_column_mesh` moved to columns/mesh.py (Phase 5).
 
