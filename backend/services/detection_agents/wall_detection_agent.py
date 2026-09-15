@@ -153,11 +153,18 @@ class WallDetectionAgent(DetectionAgent):
             confidence = round(float(np.mean([s > 0 for s in samples])), 3) if samples \
                 else self.config.infer_threshold
 
+            # A curve bows away from its chord, so its bbox is the whole centerline,
+            # not just the two ends; geometry_generator gets a mid point to rebuild the arc.
+            is_arc = t.kind == "arc"
+            xs = [p[0] for p in t.centerline]
+            ys = [p[1] for p in t.centerline]
+            bx0, by0, bx1, by1 = (min(xs), min(ys), max(xs), max(ys)) if is_arc \
+                else (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
             det = {
                 "id":         f"wall_{i}",
                 "type":       "wall",
-                "bbox":       [min(x0, x1) - half, min(y0, y1) - half,
-                               max(x0, x1) + half, max(y0, y1) + half],
+                "bbox":       [bx0 - half, by0 - half, bx1 + half, by1 + half],
                 "center":     [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
                 "confidence": confidence,
                 "endpoints":  [[x0, y0], [x1, y1]],
@@ -165,6 +172,10 @@ class WallDetectionAgent(DetectionAgent):
             }
             if confident:
                 det["thickness"] = t.thickness_px
+            if is_arc:
+                mx, my = t.centerline[len(t.centerline) // 2]
+                det["kind"] = "arc"
+                det["arc_mid"] = [mx, my]
             detections.append(det)
             segments_out.append({
                 "id":                  det["id"],
@@ -175,6 +186,7 @@ class WallDetectionAgent(DetectionAgent):
                 "orientation_deg":     round(t.orientation_deg, 1),
                 "is_orthogonal":       t.is_orthogonal,
                 "confidence":          confidence,
+                "kind":                t.kind,
             })
 
         results = {

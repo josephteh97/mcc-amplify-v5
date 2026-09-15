@@ -357,7 +357,7 @@ class GeometryGenerator:
             else:
                 thickness_mm = self.default_wall_thickness
 
-            walls_params.append({
+            params = {
                 "id":            wall.get("id"),
                 "start_point":   {"x": sx_mm, "y": sy_mm, "z": 0.0},
                 "end_point":     {"x": ex_mm, "y": ey_mm, "z": 0.0},
@@ -367,7 +367,16 @@ class GeometryGenerator:
                 "is_structural": wall.get("structural", False),
                 "function":      wall.get("wall_function", "Interior"),
                 "level":         "Level 0",
-            })
+            }
+            # Curved wall: carry a third point ON the arc so the add-in can rebuild it via
+            # Arc.Create(start, end, mid). Same px->world+Y-flip as the endpoints — no angle
+            # math crosses the language boundary. Absent/`line` stays a straight Line.CreateBound.
+            arc_mid = wall.get("arc_mid")
+            if wall.get("kind") == "arc" and arc_mid is not None:
+                mx_mm, my_mm = self._px_to_world(arc_mid[0], arc_mid[1], grid_info)
+                params["kind"] = "arc"
+                params["mid_point"] = {"x": mx_mm, "y": my_mm, "z": 0.0}
+            walls_params.append(params)
         return walls_params
 
     def _build_opening_parameters(

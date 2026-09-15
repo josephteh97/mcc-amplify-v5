@@ -132,6 +132,9 @@ def reconcile_walls_columns(
             hosted.setdefault(h, []).append(op)
 
     for i, wall in enumerate(walls):
+        if wall.get("kind") == "arc":       # curved walls are not straight segments — untouched
+            new_walls.append(wall)
+            continue
         sp, ep = wall.get("start_point") or {}, wall.get("end_point") or {}
         sx, sy = float(sp.get("x", 0.0)), float(sp.get("y", 0.0))
         ex, ey = float(ep.get("x", 0.0)), float(ep.get("y", 0.0))

@@ -1215,6 +1215,11 @@ class PipelineOrchestrator:
                     if det.get("thickness"):
                         base["thickness"] = det["thickness"]
                     base["structural"] = det.get("structural", False)
+                    # Curved wall: carry the arc's third point through to
+                    # geometry_generator, which turns it into the recipe mid_point.
+                    if det.get("kind") == "arc" and det.get("arc_mid") is not None:
+                        base["kind"] = "arc"
+                        base["arc_mid"] = det["arc_mid"]
                 else:
                     # Axis inferred from bounding-box aspect ratio
                     if w >= h:

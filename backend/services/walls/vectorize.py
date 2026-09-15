@@ -27,7 +27,11 @@ from typing import List, Tuple
 import numpy as np
 from loguru import logger
 
-from backend.services.walls.arc_traces import attach_arc_traces, split_curved_runs
+from backend.services.walls.arc_traces import (
+    attach_arc_traces,
+    drop_thin_arcs,
+    split_curved_runs,
+)
 from backend.services.walls.config import WallConfig
 from backend.services.walls.fitting import fit_run_segments
 from backend.services.walls.graph_regularize import graph_regularize
@@ -116,5 +120,9 @@ def vectorize_mask(
         smooth_window=config.thickness_smooth_window,
         dt=dt,
     )
+    # Arcs bypass graph_regularize's phantom filter, so apply the thickness floor to them
+    # here, once thickness is measured (straight walls were already filtered in the stage).
+    if curved_runs:
+        traces = drop_thin_arcs(traces, junctions, config.min_thickness_px)
     logger.info("Wall vectorize: {} traces, {} junctions", len(traces), len(junctions))
     return traces, junctions

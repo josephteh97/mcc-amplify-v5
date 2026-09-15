@@ -309,9 +309,17 @@ def reconcile_walls_walls(
     anything (closing one corner can bring a third end into reach), so the cap is
     load-bearing rather than defensive. Reaching it is logged, never silent.
     """
-    walls = recipe.get("walls")
-    if not walls or len(walls) < 2:
+    all_walls = recipe.get("walls")
+    if not all_walls or len(all_walls) < 2:
         return []
+
+    # Curved walls are not straight segments: keep them out of collinear-merge / corner-weld
+    # and re-append untouched. Merging an arc against a line by its chord would delete it.
+    arcs = [w for w in all_walls if w.get("kind") == "arc"]
+    walls = [w for w in all_walls if w.get("kind") != "arc"]
+    if len(walls) < 2:
+        return []
+    recipe["walls"] = walls
 
     before = len(walls)
     actions: list[str] = []
@@ -329,4 +337,6 @@ def reconcile_walls_walls(
     if before != len(recipe["walls"]):
         logger.info("wall↔wall: {} wall(s) merged away ({} -> {})",
                     before - len(recipe["walls"]), before, len(recipe["walls"]))
+    if arcs:
+        recipe["walls"] = recipe["walls"] + arcs
     return actions

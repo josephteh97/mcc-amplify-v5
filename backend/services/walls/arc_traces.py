@@ -141,6 +141,27 @@ def attach_arc_traces(
     return traces, junctions
 
 
+def drop_thin_arcs(
+    traces: List[WallTrace], junctions: List[JunctionPoint], min_thickness_px: float
+) -> List[WallTrace]:
+    """Drop arc traces measured thinner than a wall (the phantom filter, for curves).
+
+    Straight walls get this inside graph_regularize; arcs bypass it, so apply the same
+    floor here after compute_thickness. Only a POSITIVE measured thickness under the floor
+    is dropped — an unmeasured (0.0) thickness is left alone, as for straight walls.
+    Junction member lists lose the dropped ids so degrees stay honest.
+    """
+    dropped = {t.id for t in traces
+               if t.kind == "arc" and 0.0 < t.thickness_px < min_thickness_px}
+    if not dropped:
+        return traces
+    for j in junctions:
+        if any(m in dropped for m in j.member_trace_ids):
+            j.member_trace_ids = [m for m in j.member_trace_ids if m not in dropped]
+            j.degree = len(j.member_trace_ids)
+    return [t for t in traces if t.id not in dropped]
+
+
 def _straight_fallback(pts: Sequence[Point], start_id: int) -> List[WallTrace]:
     """A rejected curve, re-emitted as its polyline chords (no arc, no data lost)."""
     out: List[WallTrace] = []
