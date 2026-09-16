@@ -274,6 +274,35 @@ async def download_render(job_id: str):
     return FileResponse(render_path, media_type="image/png")
 
 
+@router.get("/download/render-source/{job_id}")
+async def download_render_source(job_id: str):
+    """Serve the SOURCE floor-plan raster (the rasterized PDF, `render.jpg`) for use
+    as the web viewer's ground-plane texture — distinct from `/download/render`, which
+    is the Revit-generated render. Downscaled (longest edge 4096 px) and cached; UVs are
+    normalized, so the smaller image samples identically."""
+    if not job_store.contains(job_id):
+        raise HTTPException(404, "Job not found")
+    src = Path(f"data/jobs/{job_id}/render.jpg")
+    if not src.exists():
+        raise HTTPException(404, "Source render not found")
+
+    _MAX_EDGE = 4096
+    cache = src.with_name("render_texture.jpg")
+    try:
+        if not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
+            from PIL import Image
+            with Image.open(src) as im:
+                im = im.convert("RGB")
+                scale = min(1.0, _MAX_EDGE / max(im.width, im.height))
+                if scale < 1.0:
+                    im = im.resize((round(im.width * scale), round(im.height * scale)))
+                im.save(cache, "JPEG", quality=85)
+    except Exception as e:
+        logger.warning(f"Floor-plan texture downscale failed ({e}) — serving source render")
+        return FileResponse(src, media_type="image/jpeg")
+    return FileResponse(cache, media_type="image/jpeg")
+
+
 # ── Chat model info ────────────────────────────────────────────────────────────
 
 @router.get("/chat/models")

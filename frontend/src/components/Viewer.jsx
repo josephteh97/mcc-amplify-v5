@@ -1,7 +1,7 @@
-import React, { Suspense, useRef, useCallback, useEffect } from 'react';
+import React, { Suspense, useRef, useState, useMemo, useCallback, useEffect } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
 import {
-  OrbitControls, Stage, useGLTF, Environment,
+  OrbitControls, Stage, useGLTF, useTexture, Environment,
   GizmoHelper, GizmoViewcube, GizmoViewport,
 } from '@react-three/drei';
 import * as THREE from 'three';
@@ -220,8 +220,43 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
   return <primitive object={scene} onClick={handleClick} />;
 };
 
-const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, focusNonce }) => {
+// Floor-plan ground plane: the source drawing laid flat under the model. The
+// backend placed every vertex with the same px->world transform the walls use, and
+// UV = normalized pixel, so the plan aligns with the model at every grid line.
+// rotation-x=-90° matches the exporter's Z-up->Y-up so it lies on the ground; a
+// small drop keeps it just under the grid lines to avoid z-fighting. Lives inside
+// <Stage> so Stage's auto-fit transforms it together with the model.
+function FloorPlanMesh({ floorPlan, imageUrl }) {
+  const texture = useTexture(imageUrl);
+  const geometry = useMemo(() => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(floorPlan.vertices.flat()), 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(floorPlan.uvs.flat()), 2));
+    g.setIndex(floorPlan.indices);
+    g.computeVertexNormals();
+    return g;
+  }, [floorPlan]);
+
+  useEffect(() => () => geometry.dispose(), [geometry]);
+  useEffect(() => {
+    // glTF/normalized-UV convention: DON'T flip, so uv=(px/W,py/H) samples image
+    // pixel (px,py) — the texel lands exactly where geometry from that pixel sits.
+    texture.flipY = false;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.needsUpdate = true;
+  }, [texture]);
+
+  return (
+    <mesh geometry={geometry} rotation-x={-Math.PI / 2} position={[0, -5, 0]} renderOrder={-1}>
+      <meshBasicMaterial map={texture} side={THREE.DoubleSide} toneMapped={false} />
+    </mesh>
+  );
+}
+
+const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, focusNonce, floorPlan, floorPlanImageUrl }) => {
   const frameModelRef = useRef(null);
+  const [showFloorPlan, setShowFloorPlan] = useState(true);
+  const hasFloorPlan = !!(floorPlan && floorPlanImageUrl);
   const lastMmbTs = useRef(0);
 
   const handlePointerDown = (e) => {
@@ -274,6 +309,20 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
         >
           🏠 Home
         </button>
+        {hasFloorPlan && (
+          <label
+            className="bg-slate-800/70 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-md backdrop-blur transition flex items-center gap-2 cursor-pointer"
+            title="Show the source floor plan under the model"
+          >
+            <input
+              type="checkbox"
+              checked={showFloorPlan}
+              onChange={(e) => setShowFloorPlan(e.target.checked)}
+              className="w-3.5 h-3.5 accent-indigo-500"
+            />
+            🗺️ Floor plan
+          </label>
+        )}
       </div>
       <ViewerErrorBoundary>
         <Canvas
@@ -292,6 +341,9 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
                 focusNonce={focusNonce}
                 frameModelRef={frameModelRef}
               />
+              {hasFloorPlan && showFloorPlan && (
+                <FloorPlanMesh floorPlan={floorPlan} imageUrl={floorPlanImageUrl} />
+              )}
             </Stage>
           </Suspense>
           <NavControls />

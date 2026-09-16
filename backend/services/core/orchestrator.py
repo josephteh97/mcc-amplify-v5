@@ -819,6 +819,7 @@ class PipelineOrchestrator:
             zone_labels_mm=zone_labels_mm,
             slab_legend=vector_data.get("slab_legend") or {},
             path_centroids_mm=path_centroids_mm,
+            plan_image_size=(image_data.get("width"), image_data.get("height")),
         )
 
         # ColumnPipeline owns: BIM enrichment, location-dedup, v5

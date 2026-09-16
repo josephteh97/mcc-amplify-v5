@@ -147,6 +147,7 @@ class GeometryGenerator:
         zone_labels_mm: Optional[List[Tuple[str, float, float]]] = None,
         slab_legend: Optional[Dict[str, float]] = None,
         path_centroids_mm: Optional[List[Tuple[float, float]]] = None,
+        plan_image_size: Optional[Tuple[int, int]] = None,
     ) -> Dict:
         """
         Build Semantic 3D parameters from enriched analysis data.
@@ -179,6 +180,10 @@ class GeometryGenerator:
         geometry = {
             "levels":   levels,
             "grids":    self._build_grid_commands(grid_info),
+            # Viewer-only: a textured ground plane placed by the SAME px->world
+            # transform as every element, so the web preview can lay the source
+            # floor plan flat under the model. The C# add-in ignores this key.
+            "floor_plan": self._build_floor_plan_overlay(grid_info, plan_image_size),
 
             # ── Structural elements ────────────────────────────────────
             "columns":            self._build_column_parameters(
@@ -331,6 +336,52 @@ class GeometryGenerator:
         x_mm, raw_y_mm = self.grid_detector.pixel_to_world(px, py, grid_info)
         total_y_mm = sum(grid_info.get("y_spacings_mm", []))
         return x_mm, total_y_mm - raw_y_mm
+
+    def _build_floor_plan_overlay(
+        self, grid_info: Dict, plan_image_size: Optional[Tuple[int, int]] = None
+    ) -> Optional[Dict]:
+        """Viewer-only ground-plane mesh carrying the source floor plan.
+
+        Subdivides a plane at the grid lines and places every vertex with the SAME
+        `_px_to_world` transform the geometry uses, so the textured plan aligns with the
+        model at every grid intersection (unequal bays and the Y-flip included). UVs are
+        the normalized pixel coords, so the served texture may be downscaled freely.
+        Returns None when the grid has no lines to anchor to, or the image size is unknown.
+        """
+        x_lines = grid_info.get("x_lines_px") or []
+        y_lines = grid_info.get("y_lines_px") or []
+        if not x_lines or not y_lines or not plan_image_size:
+            return None
+        W, H = float(plan_image_size[0]), float(plan_image_size[1])
+        if W <= 0 or H <= 0:
+            return None
+
+        # Subdivide at the grid lines (+ image borders); dedup + sort.
+        xs = sorted({0.0, W, *(float(x) for x in x_lines)})
+        ys = sorted({0.0, H, *(float(y) for y in y_lines)})
+
+        vertices: List[List[float]] = []
+        uvs: List[List[float]] = []
+        for py in ys:
+            for px in xs:
+                x_mm, y_mm = self._px_to_world(px, py, grid_info)
+                vertices.append([x_mm, y_mm, 0.0])
+                uvs.append([px / W, py / H])
+
+        nx = len(xs)
+        indices: List[int] = []
+        for r in range(len(ys) - 1):
+            for c in range(nx - 1):
+                a = r * nx + c
+                b, d, e = a + 1, a + nx, a + nx + 1
+                indices.extend([a, d, b, b, d, e])   # two triangles per cell
+
+        return {
+            "vertices": vertices,
+            "uvs": uvs,
+            "indices": indices,
+            "size_px": [int(W), int(H)],
+        }
 
     def pt_to_world(
         self, x_pt: float, y_pt: float, grid_info: Dict, image_dpi: float,

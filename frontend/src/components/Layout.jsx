@@ -253,6 +253,8 @@ const Layout = () => {
             selectedMesh={s.selectedElement}
             focusElementName={s.focusElementName}
             focusNonce={s.focusNonce}
+            floorPlan={s.recipe?.floor_plan}
+            floorPlanImageUrl={s.jobId ? `/api/download/render-source/${s.jobId}` : null}
           />
 
           {/* EditPanel — absolute overlay, top-right of center column */}
