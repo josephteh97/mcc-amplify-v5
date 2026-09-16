@@ -45,6 +45,7 @@ from backend.services.intelligence.grid_coords import (
     rect_xyxy,
 )
 from backend.services.intelligence.wall_column_reconciler import reconcile_walls_columns
+from backend.services.intelligence.wall_core_wall_reconciler import reconcile_walls_core_walls
 from backend.services.intelligence.wall_wall_reconciler import reconcile_walls_walls
 
 _MIN_BEAM_MM:           float = float(os.getenv("MIN_BEAM_MM",       "500"))
@@ -108,8 +109,13 @@ def sanitize_recipe(
     # Reconcile walls against columns last, on the final (post-clamp) column
     # footprints — column wins on a clash, gaps within reach close to the face.
     a4 = reconcile_walls_columns(recipe, _col_centers(recipe))
+    # Core walls have the last word over ordinary walls: after columns win, any
+    # ordinary wall still overlapping a core-wall (shear/lift-core) region yields
+    # — trimmed to the face, split, or dropped. No-op until the core-wall model
+    # populates recipe["core_walls"], so it is always safe to run.
+    a5 = reconcile_walls_core_walls(recipe, _core_wall_polygons(recipe))
 
-    actions = a1 + a2 + a3 + a4
+    actions = a1 + a2 + a3 + a4 + a5
     if actions:
         logger.info("RecipeSanitizer: {} fix(es) applied before export", len(actions))
         for a in actions:

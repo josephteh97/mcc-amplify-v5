@@ -53,6 +53,12 @@ class GltfExporter:
                 m.visual.face_colors = [200, 200, 200, 255]
                 scene.add_geometry(m, geom_name=f"wall_{idx}")
 
+        for idx, core_wall in enumerate(geometry_data.get("core_walls", [])):
+            m = self._core_wall_mesh(core_wall)
+            if m is not None:
+                m.visual.face_colors = [110, 110, 120, 255]  # dark grey — structural core
+                scene.add_geometry(m, geom_name=f"core_wall_{idx}")
+
         column_bucket_counts = add_column_meshes_to_scene(
             scene, geometry_data.get("columns", []), level_elev,
         )
@@ -144,6 +150,7 @@ class GltfExporter:
             f"buckets:{column_bucket_counts} "
             f"framing:{len(geometry_data.get('structural_framing', []))} "
             f"walls:{len(geometry_data.get('walls', []))} "
+            f"core-walls:{len(geometry_data.get('core_walls', []))} "
             f"slabs:{len(geometry_data.get('slabs', []))} "
             f"grids:{len(geometry_data.get('grids', []))} "
             f"joint-segments:{n_joint_segments}"
@@ -199,6 +206,26 @@ class GltfExporter:
         if not segs:
             return None
         return trimesh.util.concatenate(segs)
+
+    def _core_wall_mesh(self, core_wall: dict):
+        """Core wall (filled poché ring): sweep a box along each `edges` segment at
+        the wall thickness, so the preview shows the same closed loop of walls the
+        Revit add-in builds. One mesh per core wall (all edges concatenated)."""
+        try:
+            thickness = float(core_wall.get("thickness", 200))
+            height    = float(core_wall.get("height", 2800))
+            segs = []
+            for edge in core_wall.get("edges", []):
+                box = self._axis_box_mesh(
+                    edge["start_point"], edge["end_point"],
+                    thickness, height, height / 2,
+                )
+                if box is not None:
+                    segs.append(box)
+            return trimesh.util.concatenate(segs) if segs else None
+        except Exception as exc:
+            logger.debug(f"Core-wall mesh skipped: {exc}")
+            return None
 
     @staticmethod
     def _arc_polyline(s: dict, e: dict, m: dict, n: int = 28):

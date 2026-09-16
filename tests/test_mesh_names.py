@@ -14,7 +14,7 @@ _COLUMN_MESH = _REPO / "backend/services/columns/mesh.py"
 _MESHNAMES_JS = _REPO / "frontend/src/constants/meshNames.js"
 
 # Element mesh prefixes that must be click-selectable in the 3D viewer.
-SELECTABLE_PREFIXES = ["column", "wall", "slab", "structural_framing", "door", "window"]
+SELECTABLE_PREFIXES = ["column", "wall", "core_wall", "slab", "structural_framing", "door", "window"]
 
 
 def _frontend_regex():

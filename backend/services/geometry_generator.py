@@ -186,7 +186,8 @@ class GeometryGenerator:
                                       path_centroids_mm=path_centroids_mm),
             "walls":              self._build_wall_parameters(
                                       enriched_data.get("walls", []), grid_info),
-            "core_walls":         list(enriched_data.get("core_walls", [])),
+            "core_walls":         self._build_core_wall_parameters(
+                                      enriched_data.get("core_walls", []), grid_info),
             "structural_framing": self._build_structural_framing_parameters(
                                       enriched_data.get("structural_framing", []),
                                       grid_info, level0_elev,
@@ -378,6 +379,40 @@ class GeometryGenerator:
                 params["mid_point"] = {"x": mx_mm, "y": my_mm, "z": 0.0}
             walls_params.append(params)
         return walls_params
+
+    def _build_core_wall_parameters(
+        self, core_walls_2d: List[Dict], grid_info: Dict
+    ) -> List[Dict]:
+        """A core wall is a filled poché region. Convert its pixel `outline` to a
+        world-mm ring and emit `edges` (consecutive world point pairs, closing the
+        loop) so the Revit add-in builds one wall per edge — plus the `outline`
+        itself for the glTF prism. Same px->world + Y-flip as ordinary walls, so
+        core walls and walls can never mirror relative to each other."""
+        DEFAULT_CORE_WALL_THICKNESS_MM = 200.0
+        out: List[Dict] = []
+        for cw in core_walls_2d:
+            raw = cw.get("outline") or cw.get("polygon") or cw.get("points") or []
+            world_pts: List[Dict] = []
+            for p in raw:
+                px, py = (p.get("x"), p.get("y")) if isinstance(p, dict) else (p[0], p[1])
+                x_mm, y_mm = self._px_to_world(float(px), float(py), grid_info)
+                world_pts.append({"x": x_mm, "y": y_mm, "z": 0.0})
+            if len(world_pts) < 3:
+                continue
+            edges = [
+                {"start_point": world_pts[i], "end_point": world_pts[(i + 1) % len(world_pts)]}
+                for i in range(len(world_pts))
+            ]
+            out.append({
+                "id":        cw.get("id"),
+                "outline":   world_pts,
+                "edges":     edges,
+                "thickness": cw.get("thickness", DEFAULT_CORE_WALL_THICKNESS_MM),
+                "height":    cw.get("height", self.default_wall_height),
+                "material":  cw.get("material", "Concrete"),
+                "level":     "Level 0",
+            })
+        return out
 
     def _build_opening_parameters(
         self, openings_2d: List[Dict], grid_info: Dict, o_type: str

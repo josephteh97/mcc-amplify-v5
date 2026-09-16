@@ -148,3 +148,43 @@ Wall.Create(doc, wallCurve, defaultType.Id, baseLevel.Id, height, 0.0, false, w.
 ```
 `Arc` and `Curve` live in `Autodesk.Revit.DB` (same namespace as `Line`) — no new
 `using` needed. Straight walls are unchanged.
+
+---
+
+## Appendix — worked example: core walls (filled poché regions)
+
+A **core wall** (shear / lift-core wall) is a filled region, not a stroke. The
+pipeline emits it as a **closed loop of world-mm edges** under a separate recipe
+array `core_walls` (NOT `walls`), so the add-in builds it as a ring of straight
+walls — one `Wall.Create` per edge. No new geometry primitive: it reuses the exact
+straight-wall path.
+
+> ⚠️ Status: the Linux side ships this array today but it is **empty** until the
+> 2-channel core-wall model is deployed. Wiring the C# now is safe (it simply
+> builds nothing until `core_walls` is non-empty) but not yet urgent.
+
+**Recipe shape** (each entry):
+```json
+{ "id": "core_wall_0",
+  "edges": [ {"start_point": {"x":..,"y":..,"z":0}, "end_point": {"x":..,"y":..,"z":0}}, … ],
+  "outline": [ {"x":..,"y":..,"z":0}, … ],   // same ring as points (glTF uses this)
+  "thickness": 200.0, "height": 2800.0, "material": "Concrete", "level": "Level 0" }
+```
+
+**Add a `CoreWallItem` DTO** (mirrors `WallItem`'s point fields) and a
+`[JsonProperty("core_walls")] public List<CoreWallItem> CoreWalls`.
+
+**Build loop** — one bound wall per edge, same call as a straight wall:
+```csharp
+foreach (var cw in recipe.CoreWalls ?? new List<CoreWallItem>())
+    foreach (var e in cw.Edges ?? new List<EdgeItem>())
+    {
+        XYZ s = Pt(e.StartPoint), t = Pt(e.EndPoint);
+        if ((t - s).GetLength() < 1e-6) continue;      // skip degenerate edge
+        Wall.Create(doc, Line.CreateBound(s, t), defaultType.Id, baseLevel.Id,
+                    height, 0.0, false, /*structural*/ true);
+    }
+```
+Stamp created ids under `CreatedElementIds["core_walls"]` to match the recipe key
+(see the cross-language mirror in the repo `CLAUDE.md`). RVT file-size canary
+applies as usual: with a non-empty `core_walls`, the size moves.

@@ -61,6 +61,9 @@ from backend.services.detection_agents import (
     UntrainedDetectionAgent,
     WallDetectionAgent,
 )
+from backend.services.detection_agents.core_wall_detection_agent import (
+    CoreWallDetectionAgent,
+)
 from backend.services.cnn_classifier import load_cnn
 
 # ── Intelligence layer ────────────────────────────────────────────────────────
@@ -146,6 +149,7 @@ class PipelineOrchestrator:
             imgsz=640,            # framing model trained at 640 (column at 1280)
         )
         self.wall_agent  = WallDetectionAgent(weights)        # UNet raster walls (hard-fail gate)
+        self.core_wall_agent = CoreWallDetectionAgent(weights)  # filled-region core walls (inert until its model ships)
         self.stairs_agent = UntrainedDetectionAgent("stairs")
         self.lift_agent   = UntrainedDetectionAgent("lift")
         self.slab_agent   = UntrainedDetectionAgent("slab")
@@ -197,7 +201,8 @@ class PipelineOrchestrator:
 
             # ── Stage 3: Parallel detection agents ────────────────────────────
             (
-                grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets,
+                grid_info, col_dets, wall_dets, core_wall_dets, sf_dets,
+                stair_dets, lift_dets, slab_dets,
             ) = await self._run_detection(
                 pdf_path, image_data, vector_data, schedule_page_texts, safe_dpi,
                 job_id, progress, emit,
@@ -217,6 +222,7 @@ class PipelineOrchestrator:
                 vector_data, col_dets, image_data, safe_dpi,
                 wall_dets, sf_dets, stair_dets, lift_dets, slab_dets,
                 job_id, progress, emit,
+                core_wall_dets=core_wall_dets,
             )
 
             # ── Stage 4b: Align grid pixel reference to column centres ─────────
@@ -448,7 +454,8 @@ class PipelineOrchestrator:
     ) -> tuple:
         """Stage 3: parallel per-element detection agents (extracted from
         run_pipeline, no logic change). Returns
-        (grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets)."""
+        (grid_info, col_dets, wall_dets, core_wall_dets, sf_dets, stair_dets,
+        lift_dets, slab_dets)."""
         emit(observer.stage_started(job_id, 3, "Parallel element detection agents"))
         progress(30, "Running element detection agents…")
         ctx = DetectionContext(
@@ -462,6 +469,7 @@ class PipelineOrchestrator:
             grid_info,
             col_dets,
             wall_dets,
+            core_wall_dets,
             sf_dets,
             stair_dets,
             lift_dets,
@@ -470,6 +478,7 @@ class PipelineOrchestrator:
             self.grid_agent.detect_grid(ctx),
             self.column_agent.detect(ctx),
             self.wall_agent.detect(ctx),
+            self.core_wall_agent.detect(ctx),
             self.structural_framing_agent.detect(ctx),
             self.stairs_agent.detect(ctx),
             self.lift_agent.detect(ctx),
@@ -495,6 +504,7 @@ class PipelineOrchestrator:
         for _dets, _lbl in (
             (col_dets,   "column"),
             (wall_dets,  "wall"),
+            (core_wall_dets, "core_wall"),
             (sf_dets,    "structural_framing"),
             (stair_dets, "stairs"),
             (lift_dets,  "lift"),
@@ -516,7 +526,8 @@ class PipelineOrchestrator:
         # intermediate copies inside run_yolo have already been returned
         # as tensors and can be GC'd now.
         gc.collect()
-        return grid_info, col_dets, wall_dets, sf_dets, stair_dets, lift_dets, slab_dets
+        return (grid_info, col_dets, wall_dets, core_wall_dets, sf_dets,
+                stair_dets, lift_dets, slab_dets)
 
     async def _detect_enlarged_joints(
         self,
@@ -563,10 +574,12 @@ class PipelineOrchestrator:
         job_id: str,
         progress: Callable[[int, str], None],
         emit: Callable,
+        core_wall_dets: list | None = None,
     ) -> list:
         """Stage 4: fuse column detections with vector geometry, then append the
         other agents' detections as-is (extracted from run_pipeline, no logic
         change). Returns refined_detections."""
+        core_wall_dets = core_wall_dets or []
         emit(observer.stage_started(job_id, 4, "Detection merger + parser"))
         progress(45, "Fusing detections with vector geometry…")
         fused_data = await self.fusion.fuse(
@@ -581,7 +594,7 @@ class PipelineOrchestrator:
         # Refined column detections from fusion; other agents appended as-is.
         refined_detections = (
             (fused_data.get("refined_px") or col_dets)
-            + wall_dets + sf_dets + stair_dets + lift_dets + slab_dets
+            + wall_dets + core_wall_dets + sf_dets + stair_dets + lift_dets + slab_dets
         )
         emit(observer.stage_completed(job_id, 4, {"refined_count": len(refined_detections)}))
         return refined_detections
@@ -1175,6 +1188,7 @@ class PipelineOrchestrator:
         """
         output = {
             "walls":               [],
+            "core_walls":          [],
             "columns":             [],
             "structural_framing":  [],
             "stairs":              [],
@@ -1230,6 +1244,12 @@ class PipelineOrchestrator:
                         thickness = w
                     base.update({"endpoints": endpoints, "thickness": thickness})
                 output["walls"].append(base)
+
+            elif el_type == "core_wall":
+                # Filled poché region — carry the pixel outline through; geometry
+                # turns it into a world-mm edge loop. (Empty until the model ships.)
+                base["outline"] = det.get("outline", [])
+                output["core_walls"].append(base)
 
             elif el_type == "column":
                 base["dimensions"] = {"width_px": w, "height_px": h}
