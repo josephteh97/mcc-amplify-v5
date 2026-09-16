@@ -291,6 +291,10 @@ async def download_render_source(job_id: str):
     try:
         if not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
             from PIL import Image
+            # These renders are our own (upstream secure_renderer already gates page
+            # size); a floor-plan sheet is legitimately >89 MP, so lift PIL's
+            # untrusted-image DoS guard instead of tripping its warning/error.
+            Image.MAX_IMAGE_PIXELS = None
             with Image.open(src) as im:
                 im = im.convert("RGB")
                 scale = min(1.0, _MAX_EDGE / max(im.width, im.height))
