@@ -90,7 +90,7 @@ const NavControls = () => {
   );
 };
 
-const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName, focusNonce, frameModelRef }) => {
+const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName, focusNonce, frameModelRef, modelOpacity = 1 }) => {
   const { scene } = useGLTF(url);
   const { camera, controls } = useThree();
   const prevRef = useRef(null);
@@ -217,6 +217,23 @@ const SelectableModel = ({ url, onElementSelect, selectedMesh, focusElementName,
     }
   }, [focusNonce, focusElementName, scene, camera, controls]);
 
+  // Live model transparency: the toolbar slider sets it and it applies to every
+  // glb material, so you can see through the model to the floor plan / interior.
+  // depthWrite off while translucent so overlapping parts show through too.
+  useEffect(() => {
+    if (!scene) return;
+    scene.traverse((o) => {
+      if (!o.isMesh || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach((m) => {
+        m.transparent = modelOpacity < 1;
+        m.opacity = modelOpacity;
+        m.depthWrite = modelOpacity >= 1;
+        m.needsUpdate = true;
+      });
+    });
+  }, [scene, modelOpacity]);
+
   return <primitive object={scene} onClick={handleClick} />;
 };
 
@@ -256,6 +273,7 @@ function FloorPlanMesh({ floorPlan, imageUrl }) {
 const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, focusNonce, floorPlan, floorPlanImageUrl }) => {
   const frameModelRef = useRef(null);
   const [showFloorPlan, setShowFloorPlan] = useState(true);
+  const [modelOpacity, setModelOpacity] = useState(1);
   const hasFloorPlan = !!(floorPlan && floorPlanImageUrl);
   const lastMmbTs = useRef(0);
 
@@ -323,6 +341,22 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
             🗺️ Floor plan
           </label>
         )}
+        <div
+          className="bg-slate-800/70 text-slate-200 text-xs px-3 py-1.5 rounded-md backdrop-blur flex items-center gap-2"
+          title="Model opacity — drag to see through the model to the floor plan / interior"
+        >
+          🫥 Opacity
+          <input
+            type="range"
+            min="10"
+            max="100"
+            step="5"
+            value={Math.round(modelOpacity * 100)}
+            onChange={(e) => setModelOpacity(Number(e.target.value) / 100)}
+            className="w-24 accent-indigo-500 cursor-pointer"
+          />
+          <span className="tabular-nums w-9 text-right">{Math.round(modelOpacity * 100)}%</span>
+        </div>
       </div>
       <ViewerErrorBoundary>
         <Canvas
@@ -340,6 +374,7 @@ const Viewer = ({ modelUrl, onElementSelect, selectedMesh, focusElementName, foc
                 focusElementName={focusElementName}
                 focusNonce={focusNonce}
                 frameModelRef={frameModelRef}
+                modelOpacity={modelOpacity}
               />
               {hasFloorPlan && showFloorPlan && (
                 <FloorPlanMesh floorPlan={floorPlan} imageUrl={floorPlanImageUrl} />
