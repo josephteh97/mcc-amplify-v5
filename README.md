@@ -124,7 +124,9 @@ flowchart TB
                     FRAME["Framing Agent
                     structural-framing-detect.pt  ✅"]
                     WALL["Wall Agent
-                    wall_unet.pt  ✅ UNet"]
+                    wall_unet.pt  ✅ UNet (2-class)"]
+                    CORE["Core Wall Agent
+                    core_wall_unet.pt  🚧 scaffolded"]
                     STAIR["Stairs Agent  🚧"]
                     LIFT["Lift Agent  🚧"]
                     SLAB["Slab Agent
@@ -175,6 +177,8 @@ flowchart TB
         GEO["Stage 6 — Geometry Generation
         _px_to_world → columns.geometry.build_column_parameters
         Beam Z = Level 0 (beam top and slab top both flush with Level 0)
+        curved walls → 3-point arc (kind:arc → C# Arc.Create)
+        + floor_plan overlay mesh (grid-aligned) for the web viewer
         Admittance-rejected elements skipped; material tag → family name"]
 
         subgraph BTEBOX["Stage 6.5 — ColumnPipeline.run_post_processing"]
@@ -212,6 +216,7 @@ flowchart TB
 
         subgraph SANBOX["Stage 6.7 — Pre-Export Sanitizer"]
             SAN["sanitize_recipe()
+            wall↔wall merge · wall↔column (column wins) · wall↔core-wall (core wins)
             Snap beam endpoints to column centres, then trim to column faces
             Reject floating / same-column / diagonal / post-trim &lt; 500 mm beams
             Clamp column size ≥ 200 mm (Revit extrusion floor)"]
@@ -236,8 +241,9 @@ flowchart TB
                 GLTF["GltfExporter
                 Z-up → Y-up rotation
                 Columns extrude to top_level elevation
-                columns · framing · walls · slabs
-                <b>+ red construction-joint polylines</b>"]
+                columns · framing · walls (+ arcs) · core walls · slabs
+                <b>+ red construction-joint polylines</b>
+                <b>+ floor-plan ground-plane mesh</b>"]
             end
         end
 
@@ -254,7 +260,8 @@ flowchart TB
         native Revit model
         data/models/rvt/{job}.rvt"])
         GLB(["🌐 <b>.glb file</b>
-        web 3D preview
+        web 3D preview · floor-plan overlay toggle
+        + model opacity slider · click-to-edit
         data/models/gltf/{job}.glb"])
         RJSON(["📝 <b>review.json</b>
         operator review queue
