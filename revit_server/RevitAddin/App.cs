@@ -3507,7 +3507,23 @@ namespace RevitModelBuilderAddin
 
                 Wall _wall = Wall.Create(doc, wallCurve,
                             defaultType.Id, baseLevel.Id, height, 0.0, false, w.IsStructural);
-                if (_wall != null) _ids[_i] = _wall.Id.IntegerValue;
+                if (_wall != null)
+                {
+                    // Top-constrain the wall to a level (like columns), then drop it by
+                    // one beam depth via top_offset so the top sits at the beam soffit.
+                    // Once WALL_HEIGHT_TYPE is a level, the unconnected `height` no
+                    // longer governs — the wall tracks the level and re-extrudes if it moves.
+                    if (!string.IsNullOrEmpty(w.TopLevel))
+                    {
+                        Level top = GetLevel(doc, w.TopLevel);
+                        if (top != null && top.Elevation > baseLevel.Elevation + 1e-6)
+                        {
+                            _wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.Set(top.Id);
+                            _wall.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET)?.Set(w.TopOffset * MM);
+                        }
+                    }
+                    _ids[_i] = _wall.Id.IntegerValue;
+                }
             }
         }
 
@@ -3635,6 +3651,8 @@ namespace RevitModelBuilderAddin
         [JsonProperty("thickness")]     public double    Thickness    { get; set; } = 200;
         [JsonProperty("height")]        public double    Height       { get; set; } = 2800;
         [JsonProperty("level")]         public string    Level        { get; set; } = "Level 0";
+        [JsonProperty("top_level")]     public string    TopLevel     { get; set; }         // null → unconnected height
+        [JsonProperty("top_offset")]    public double    TopOffset    { get; set; } = 0.0;  // mm, negative drops below top_level
         [JsonProperty("is_structural")] public bool      IsStructural { get; set; }
         [JsonProperty("kind")]          public string    Kind         { get; set; } = "line";
         [JsonProperty("mid_point")]     public PointData MidPoint     { get; set; }

@@ -193,11 +193,15 @@ applies as usual: with a non-empty `core_walls`, the size moves.
 
 ## Appendix — worked example: wall top constraint (Level 1 − beam depth)
 
-Walls should bind their top to **Level 1** (like columns), then drop by one **beam
-depth** so the wall top sits at the beam soffit — leaving room for the structural
-framing. The Linux side now emits two new fields on every wall **and** core-wall
-entry (already live in the recipe; the current add-in ignores them and falls back
-to the numeric `height`, so nothing breaks until you make this edit):
+Walls bind their top to **Level 1** (like columns), then drop by one **beam depth**
+so the wall top sits at the beam soffit — leaving room for the structural framing.
+
+> ✅ **This is already implemented in `App.cs`** (`WallItem.TopLevel`/`TopOffset` +
+> the `WALL_HEIGHT_TYPE`/`WALL_TOP_OFFSET` set in `CreateWalls`). Just **pull +
+> rebuild (Release) + redeploy** — no hand-editing. The snippets below are the
+> reference for what landed. The Linux side emits these two fields on every wall
+> **and** core-wall entry; an add-in that predates this edit simply ignores them and
+> falls back to the numeric `height`, so nothing breaks on an old build:
 
 ```jsonc
 { "start_point": …, "end_point": …, "thickness": …,

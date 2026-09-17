@@ -178,7 +178,10 @@ class GltfExporter:
     def _wall_mesh(self, wall: dict):
         try:
             thickness = float(wall.get("thickness", 200))
-            height    = float(wall.get("height", 2800))
+            # top_offset (mm, negative) drops the wall top to the beam soffit; the
+            # preview mirrors Revit's top constraint so glTF and RVT agree.
+            height    = float(wall.get("height", 2800)) + float(wall.get("top_offset", 0.0))
+            height    = max(height, 100.0)
             if wall.get("kind") == "arc" and wall.get("mid_point") is not None:
                 arc = self._arc_wall_mesh(wall, thickness, height)
                 if arc is not None:
@@ -213,7 +216,8 @@ class GltfExporter:
         Revit add-in builds. One mesh per core wall (all edges concatenated)."""
         try:
             thickness = float(core_wall.get("thickness", 200))
-            height    = float(core_wall.get("height", 2800))
+            height    = float(core_wall.get("height", 2800)) + float(core_wall.get("top_offset", 0.0))
+            height    = max(height, 100.0)
             segs = []
             for edge in core_wall.get("edges", []):
                 box = self._axis_box_mesh(
