@@ -168,6 +168,10 @@ class GeometryGenerator:
 
         levels = self._build_default_levels(enriched_data)
         level0_elev = level_elevation(levels, "Level 0", 0.0)
+        # Walls (and core walls) rise to the storey height — the same Level 1 top
+        # the columns bind to — instead of a fixed default, so wall tops meet
+        # column tops. Falls back to default_wall_height only if Level 1 is absent.
+        storey_height = level_elevation(levels, "Level 1", self.default_wall_height) - level0_elev
 
         # Build slabs first so structural_framing can attach the per-beam
         # OCR'd slab thickness (resolved from NSP/CIS zone codes) onto each
@@ -190,9 +194,9 @@ class GeometryGenerator:
                                       enriched_data.get("columns", []), grid_info,
                                       path_centroids_mm=path_centroids_mm),
             "walls":              self._build_wall_parameters(
-                                      enriched_data.get("walls", []), grid_info),
+                                      enriched_data.get("walls", []), grid_info, storey_height),
             "core_walls":         self._build_core_wall_parameters(
-                                      enriched_data.get("core_walls", []), grid_info),
+                                      enriched_data.get("core_walls", []), grid_info, storey_height),
             "structural_framing": self._build_structural_framing_parameters(
                                       enriched_data.get("structural_framing", []),
                                       grid_info, level0_elev,
@@ -391,9 +395,12 @@ class GeometryGenerator:
         return self._px_to_world(x_pt * s, y_pt * s, grid_info)
 
     def _build_wall_parameters(
-        self, walls_2d: List[Dict], grid_info: Dict
+        self, walls_2d: List[Dict], grid_info: Dict, wall_height_mm: float | None = None
     ) -> List[Dict]:
-        """Generate parameters for Revit Wall.Create (Solid Modeling)."""
+        """Generate parameters for Revit Wall.Create (Solid Modeling). Walls default
+        to `wall_height_mm` (the storey height, matching the columns' Level 1 top);
+        falls back to `default_wall_height` when not supplied."""
+        default_h = wall_height_mm if wall_height_mm is not None else self.default_wall_height
         walls_params = []
         for wall in walls_2d:
             endpoints = wall.get("endpoints", [[0, 0], [0, 0]])
@@ -414,7 +421,7 @@ class GeometryGenerator:
                 "start_point":   {"x": sx_mm, "y": sy_mm, "z": 0.0},
                 "end_point":     {"x": ex_mm, "y": ey_mm, "z": 0.0},
                 "thickness":     round(thickness_mm, 1),
-                "height":        wall.get("ceiling_height", self.default_wall_height),
+                "height":        wall.get("ceiling_height", default_h),
                 "material":      wall.get("material", "Concrete"),
                 "is_structural": wall.get("structural", False),
                 "function":      wall.get("wall_function", "Interior"),
@@ -432,7 +439,7 @@ class GeometryGenerator:
         return walls_params
 
     def _build_core_wall_parameters(
-        self, core_walls_2d: List[Dict], grid_info: Dict
+        self, core_walls_2d: List[Dict], grid_info: Dict, wall_height_mm: float | None = None
     ) -> List[Dict]:
         """A core wall is a filled poché region. Convert its pixel `outline` to a
         world-mm ring and emit `edges` (consecutive world point pairs, closing the
@@ -459,7 +466,7 @@ class GeometryGenerator:
                 "outline":   world_pts,
                 "edges":     edges,
                 "thickness": cw.get("thickness", DEFAULT_CORE_WALL_THICKNESS_MM),
-                "height":    cw.get("height", self.default_wall_height),
+                "height":    cw.get("height", wall_height_mm if wall_height_mm is not None else self.default_wall_height),
                 "material":  cw.get("material", "Concrete"),
                 "level":     "Level 0",
             })
