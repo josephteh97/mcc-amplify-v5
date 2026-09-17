@@ -526,6 +526,7 @@ simplify_diff.txt
 CLAUDE.md
 
 conversation/
+reports/session_summary_***.md
 
 
 ## remote review access — machine-local persistent tunnel id (scripts/share.sh)
