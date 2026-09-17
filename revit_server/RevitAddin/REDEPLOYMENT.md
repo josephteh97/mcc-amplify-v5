@@ -188,3 +188,67 @@ foreach (var cw in recipe.CoreWalls ?? new List<CoreWallItem>())
 Stamp created ids under `CreatedElementIds["core_walls"]` to match the recipe key
 (see the cross-language mirror in the repo `CLAUDE.md`). RVT file-size canary
 applies as usual: with a non-empty `core_walls`, the size moves.
+
+---
+
+## Appendix — worked example: wall top constraint (Level 1 − beam depth)
+
+Walls should bind their top to **Level 1** (like columns), then drop by one **beam
+depth** so the wall top sits at the beam soffit — leaving room for the structural
+framing. The Linux side now emits two new fields on every wall **and** core-wall
+entry (already live in the recipe; the current add-in ignores them and falls back
+to the numeric `height`, so nothing breaks until you make this edit):
+
+```jsonc
+{ "start_point": …, "end_point": …, "thickness": …,
+  "level":      "Level 0",
+  "top_level":  "Level 1",     // NEW — Top Constraint (Up to Level)
+  "top_offset": -800,          // NEW — mm, negative = below Level 1 by one beam depth
+  "height":     5000 }         // fallback only (used when top_level is absent/ignored)
+```
+`top_offset` is a single storey-wide clearance = the deepest placed beam, falling
+back to the default beam depth (**800 mm**) when there are no beams.
+
+**`WallItem` DTO — add two fields:**
+```csharp
+[JsonProperty("top_level")]  public string TopLevel  { get; set; }
+[JsonProperty("top_offset")] public double TopOffset { get; set; } = 0.0;   // mm
+```
+
+**`CreateWalls` — after `Wall.Create(...)`, bind the top to the level + offset:**
+```csharp
+Wall _wall = Wall.Create(doc, wallCurve, defaultType.Id, baseLevel.Id,
+                         height, 0.0, false, w.IsStructural);
+if (_wall != null)
+{
+    if (!string.IsNullOrEmpty(w.TopLevel))
+    {
+        Level top = GetLevel(doc, w.TopLevel);
+        if (top != null && top.Elevation > baseLevel.Elevation + 1e-6)
+        {
+            // Top Constraint → "Up to: Level 1"; then drop by the beam depth.
+            _wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.Set(top.Id);
+            _wall.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET)?.Set(w.TopOffset * MM); // mm→ft; negative = below
+        }
+    }
+    _ids[_i] = _wall.Id.IntegerValue;
+}
+```
+`WALL_HEIGHT_TYPE` is the wall's *Top Constraint* — set to a Level's `ElementId` to
+mean "Up to Level", or `ElementId.InvalidElementId` for "Unconnected". Once it's set
+to a level, the unconnected `height` from `Wall.Create` no longer governs — the wall
+tracks Level 1 and re-extrudes if the level moves (exactly like the column's
+`FAMILY_TOP_LEVEL_PARAM`). `WALL_TOP_OFFSET` is in internal **feet**, so multiply the
+mm value by `MM`; a negative offset drops the top below the level. Set both inside the
+same transaction as the create; no extra `Regenerate()` needed for parameter sets.
+
+**Verify:** rebuild (Release), redeploy, kill all Revit (free :5000), relaunch, run a
+job. In the RVT a wall's *Top Constraint* reads **Up to: Level 1**, *Top Offset* =
+**−800 mm**, and the wall top sits 800 mm below the column top. The RVT file-size
+canary moves.
+
+> ⚠ Beam-Z convention: this project models beams with their top flush with **Level 0**
+> (`geometry_generator.py`), so the beam a wall's top clears (under the slab above, at
+> Level 1) usually belongs to the **next storey's `-00`**, not this file. The offset is
+> therefore a *nominal clearance allowance* using the beam depth — it will not butt
+> against a beam modelled in this same storey (those sit at Level 0).

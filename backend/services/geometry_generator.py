@@ -181,6 +181,18 @@ class GeometryGenerator:
             zone_labels_mm=zone_labels_mm, slab_legend=slab_legend,
         )
 
+        # Framing built before walls so the wall top can be dropped to the beam
+        # soffit: walls are top-constrained to Level 1 with a downward offset of
+        # one beam depth, leaving room for the structural framing. The offset is a
+        # single storey-wide clearance = the deepest placed beam (falls back to the
+        # default beam depth when there are no beams).
+        framing_built = self._build_structural_framing_parameters(
+            enriched_data.get("structural_framing", []),
+            grid_info, level0_elev, slab_regions=slabs_built,
+        )
+        beam_clearance_mm = max((b["depth"] for b in framing_built),
+                                default=self.default_beam_depth)
+
         geometry = {
             "levels":   levels,
             "grids":    self._build_grid_commands(grid_info),
@@ -194,13 +206,12 @@ class GeometryGenerator:
                                       enriched_data.get("columns", []), grid_info,
                                       path_centroids_mm=path_centroids_mm),
             "walls":              self._build_wall_parameters(
-                                      enriched_data.get("walls", []), grid_info, storey_height),
+                                      enriched_data.get("walls", []), grid_info,
+                                      storey_height, beam_clearance_mm),
             "core_walls":         self._build_core_wall_parameters(
-                                      enriched_data.get("core_walls", []), grid_info, storey_height),
-            "structural_framing": self._build_structural_framing_parameters(
-                                      enriched_data.get("structural_framing", []),
-                                      grid_info, level0_elev,
-                                      slab_regions=slabs_built),
+                                      enriched_data.get("core_walls", []), grid_info,
+                                      storey_height, beam_clearance_mm),
+            "structural_framing": framing_built,
             "stairs":             self._build_stairs_parameters(
                                       enriched_data.get("stairs", [])),
             "lifts":              self._build_lift_parameters(
@@ -395,12 +406,15 @@ class GeometryGenerator:
         return self._px_to_world(x_pt * s, y_pt * s, grid_info)
 
     def _build_wall_parameters(
-        self, walls_2d: List[Dict], grid_info: Dict, wall_height_mm: float | None = None
+        self, walls_2d: List[Dict], grid_info: Dict,
+        wall_height_mm: float | None = None, beam_clearance_mm: float = 0.0,
     ) -> List[Dict]:
-        """Generate parameters for Revit Wall.Create (Solid Modeling). Walls default
-        to `wall_height_mm` (the storey height, matching the columns' Level 1 top);
-        falls back to `default_wall_height` when not supplied."""
+        """Generate parameters for Revit Wall.Create (Solid Modeling). Walls are
+        top-constrained to Level 1 (like columns) with a downward `top_offset` of one
+        beam depth so their tops sit at the beam soffit. `height` is kept as a fallback
+        (the storey height) for add-ins that don't honour the top constraint yet."""
         default_h = wall_height_mm if wall_height_mm is not None else self.default_wall_height
+        top_offset = -round(float(beam_clearance_mm), 1)
         walls_params = []
         for wall in walls_2d:
             endpoints = wall.get("endpoints", [[0, 0], [0, 0]])
@@ -426,6 +440,8 @@ class GeometryGenerator:
                 "is_structural": wall.get("structural", False),
                 "function":      wall.get("wall_function", "Interior"),
                 "level":         "Level 0",
+                "top_level":     "Level 1",
+                "top_offset":    top_offset,   # mm, negative → drop below Level 1 by one beam depth
             }
             # Curved wall: carry a third point ON the arc so the add-in can rebuild it via
             # Arc.Create(start, end, mid). Same px->world+Y-flip as the endpoints — no angle
@@ -439,7 +455,8 @@ class GeometryGenerator:
         return walls_params
 
     def _build_core_wall_parameters(
-        self, core_walls_2d: List[Dict], grid_info: Dict, wall_height_mm: float | None = None
+        self, core_walls_2d: List[Dict], grid_info: Dict,
+        wall_height_mm: float | None = None, beam_clearance_mm: float = 0.0,
     ) -> List[Dict]:
         """A core wall is a filled poché region. Convert its pixel `outline` to a
         world-mm ring and emit `edges` (consecutive world point pairs, closing the
@@ -469,6 +486,8 @@ class GeometryGenerator:
                 "height":    cw.get("height", wall_height_mm if wall_height_mm is not None else self.default_wall_height),
                 "material":  cw.get("material", "Concrete"),
                 "level":     "Level 0",
+                "top_level":  "Level 1",
+                "top_offset": -round(float(beam_clearance_mm), 1),
             })
         return out
 
