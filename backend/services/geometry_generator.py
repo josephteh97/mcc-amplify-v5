@@ -134,6 +134,13 @@ class GeometryGenerator:
         # and trusting it produces hallucinated type names like "1050x800mm".
         self.default_beam_width       = float(os.getenv("DEFAULT_BEAM_WIDTH_MM", "800"))
         self.default_beam_depth       = float(os.getenv("DEFAULT_BEAM_DEPTH_MM", "800"))
+        # Beam clearance (OFF by default). When enabled, a wall that carries a beam
+        # (a column sits on its centreline) has its TOP dropped below Level 1 by one
+        # beam depth so it stops at the beam soffit. Most schemes don't want this —
+        # the wall simply rises to the same Level 1 top as the columns — but some
+        # designs do, so it stays a flexible per-project switch (env WALL_BEAM_CLEARANCE=1
+        # or profile "wall_beam_clearance": true) rather than being hard-wired on.
+        self.enable_beam_clearance    = os.getenv("WALL_BEAM_CLEARANCE", "0").lower() in ("1", "true", "yes")
 
     def apply_profile(self, profile: dict) -> None:
         """
@@ -146,6 +153,7 @@ class GeometryGenerator:
             typical_sill_height_mm      → default_sill_height
             floor_to_floor_height_mm    → Level 1 elevation (storey height)
             typical_column_size_mm      → _MIN_COLUMN_MM clamp floor
+            wall_beam_clearance         → enable_beam_clearance (bool)
         """
         _map = {
             "typical_wall_height_mm":    "default_wall_height",
@@ -167,6 +175,11 @@ class GeometryGenerator:
             # Never lower it below the hard floor of 200 mm (Revit extrusion limit).
             self._min_column_mm = float(col_sz)
             logger.info(f"apply_profile: _min_column_mm raised to {self._min_column_mm:.0f} mm")
+
+        bc = profile.get("wall_beam_clearance")
+        if isinstance(bc, bool):
+            self.enable_beam_clearance = bc
+            logger.info(f"apply_profile: wall beam clearance {'ON' if bc else 'OFF'}")
 
     # ------------------------------------------------------------------
     # Public interface
@@ -213,21 +226,24 @@ class GeometryGenerator:
             zone_labels_mm=zone_labels_mm, slab_legend=slab_legend,
         )
 
-        # Framing built before walls so the wall top can be dropped to the beam
-        # soffit: walls are top-constrained to Level 1 with a downward offset of
-        # one beam depth, leaving room for the structural framing. The offset is a
-        # single storey-wide clearance = the deepest placed beam (falls back to the
-        # default beam depth when there are no beams).
         framing_built = self._build_structural_framing_parameters(
             enriched_data.get("structural_framing", []),
             grid_info, level0_elev, slab_regions=slabs_built,
         )
-        beam_clearance_mm = max((b["depth"] for b in framing_built),
-                                default=self.default_beam_depth)
+        # Beam clearance. By DEFAULT walls rise to the same Level 1 top as the
+        # columns (clearance 0 → no drop) — the common case. Only when the project
+        # enables it (self.enable_beam_clearance) is a wall's top dropped below
+        # Level 1 by one beam depth (the deepest placed beam, else the default) to
+        # clear the structural framing. The drop is still gated per wall by column
+        # adjacency below, so even when on it touches only beam-carrying walls.
+        beam_clearance_mm = (
+            max((b["depth"] for b in framing_built), default=self.default_beam_depth)
+            if self.enable_beam_clearance else 0.0
+        )
 
-        # Columns built before walls so a wall's top drop can be gated on column
-        # adjacency: only walls whose centreline carries a column (a beam runs
-        # along them) drop to the beam soffit; every other wall keeps a flush
+        # Columns built before walls so the (optional) wall top drop can be gated
+        # on column adjacency: only walls whose centreline carries a column (a beam
+        # runs along them) drop to the beam soffit; every other wall keeps a flush
         # Level 1 top. Footprint = (centre x, centre y, half-size + tolerance).
         columns_built = self._build_column_parameters(
             enriched_data.get("columns", []), grid_info,

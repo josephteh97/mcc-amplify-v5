@@ -72,3 +72,15 @@ def test_core_wall_carries_top_constraint(gen, grid_info):
     params = gen._build_core_wall_parameters(core, grid_info, 5000, 800)
     assert params[0]["top_level"] == "Level 1"
     assert params[0]["top_offset"] == A(-800.0)
+
+
+def test_beam_clearance_off_by_default(gen):
+    # Default scheme: walls rise to the same Level 1 top as the columns (no drop).
+    assert gen.enable_beam_clearance is False
+
+
+def test_profile_can_toggle_beam_clearance(gen):
+    gen.apply_profile({"wall_beam_clearance": True})
+    assert gen.enable_beam_clearance is True
+    gen.apply_profile({"wall_beam_clearance": False})
+    assert gen.enable_beam_clearance is False
