@@ -16,13 +16,13 @@ from __future__ import annotations
 
 from backend.services.intelligence.admittance.context import ElementContext
 from backend.services.intelligence.admittance.scoring import Decision, admit
-from backend.services.intelligence.cross_element_validator import OFF_GRID
 
 
 def judge(det: dict, siblings: list[dict], ctx: ElementContext) -> Decision:
     flags = det.get("validation_flags") or []
-    if OFF_GRID in flags:
-        # Keep it — just carry the flag through so it is surfaced for review,
-        # not removed.
-        return admit("off_grid_flagged_for_review", flags=list(flags))
-    return admit("on_grid")
+    if flags:
+        # Any CrossElementValidator flag (off-grid, isolated, duplicate) is a
+        # question about the column for the operator — keep it and carry the flag
+        # through so it is surfaced for review, never removed.
+        return admit("flagged_for_review", flags=list(flags))
+    return admit("clean")

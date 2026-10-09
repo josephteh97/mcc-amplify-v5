@@ -245,6 +245,8 @@ class GeometryGenerator:
         # on column adjacency: only walls whose centreline carries a column (a beam
         # runs along them) drop to the beam soffit; every other wall keeps a flush
         # Level 1 top. Footprint = (centre x, centre y, half-size + tolerance).
+        # Only built when the clearance feature is on — on the default path there is
+        # no drop, so the per-column scan would be wasted work.
         columns_built = self._build_column_parameters(
             enriched_data.get("columns", []), grid_info,
             path_centroids_mm=path_centroids_mm)
@@ -252,7 +254,7 @@ class GeometryGenerator:
             (c["location"]["x"], c["location"]["y"],
              max(c.get("width", 0.0), c.get("depth", 0.0)) / 2.0 + WALL_COLUMN_ADJ_TOL_MM)
             for c in columns_built
-        ]
+        ] if self.enable_beam_clearance else []
 
         geometry = {
             "levels":   levels,
@@ -548,6 +550,12 @@ class GeometryGenerator:
                 {"start_point": world_pts[i], "end_point": world_pts[(i + 1) % len(world_pts)]}
                 for i in range(len(world_pts))
             ]
+            # Core walls (lift/stair poché rings) always clear the full beam depth
+            # when the clearance feature is on — unlike ordinary walls they are closed
+            # loops, not centrelines, so the per-column adjacency gate doesn't map, and
+            # a structural core almost always carries floor framing. The `else 0.0`
+            # keeps a clean 0.0 (not -0.0) when clearance is off.
+            core_top_offset = -round(float(beam_clearance_mm), 1) if beam_clearance_mm else 0.0
             out.append({
                 "id":        cw.get("id"),
                 "outline":   world_pts,
@@ -557,7 +565,7 @@ class GeometryGenerator:
                 "material":  cw.get("material", "Concrete"),
                 "level":     "Level 0",
                 "top_level":  "Level 1",
-                "top_offset": -round(float(beam_clearance_mm), 1),
+                "top_offset": core_top_offset,
             })
         return out
 
