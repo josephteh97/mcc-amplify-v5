@@ -190,13 +190,17 @@ def apply_corrections(recipe: dict, actions: list[dict]) -> list[dict]:
     """Apply actions in order. All-or-nothing: if any action fails, the recipe
     is left as it was before the batch and CorrectionError is raised."""
     import copy
-    backup = copy.deepcopy(recipe)
+    # Each op validates before it writes, so a single action that fails leaves
+    # the recipe untouched — the rollback snapshot is only needed once a batch
+    # has more than one action.
+    backup = copy.deepcopy(recipe) if len(actions) > 1 else None
     results = []
     try:
         for action in actions:
             results.append(apply_correction(recipe, action))
     except CorrectionError:
-        recipe.clear()
-        recipe.update(backup)
+        if backup is not None:
+            recipe.clear()
+            recipe.update(backup)
         raise
     return results

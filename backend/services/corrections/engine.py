@@ -16,10 +16,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
-import re
 
 from .apply import TYPE_TO_ARRAY
+from backend.services.vlm.gemini import extract_json_array, gemini_json, get_gemini_client
 
 log = logging.getLogger(__name__)
 
@@ -59,66 +58,25 @@ def _element_summary(recipe: dict, elements_plan: list | None) -> str:
     return "\n".join(lines) if lines else "(none)"
 
 
-def _parse_actions(text: str) -> list[dict]:
-    if not text:
-        return []
-    t = text.strip()
-    if t.startswith("```"):
-        t = t.strip("`")
-        if t[:4].lower() == "json":
-            t = t[4:]
-    try:
-        data = json.loads(t)
-    except Exception:
-        m = re.search(r"\[.*\]", t, re.S)
-        if not m:
-            return []
-        try:
-            data = json.loads(m.group(0))
-        except Exception:
-            return []
-    if isinstance(data, dict):
-        data = data.get("actions", [])
-    return [a for a in data if isinstance(a, dict) and "op" in a] if isinstance(data, list) else []
-
-
 async def interpret(recipe: dict, instruction: str = "", annotation_b64: str | None = None,
                     elements_plan: list | None = None) -> list[dict]:
     """Return a list of correction actions. Raises RuntimeError if the Gemini
     engine is unavailable (no key / SDK)."""
-    import asyncio
-
-    try:
-        from google import genai
-        from google.genai import types as gtypes
-    except Exception as e:  # pragma: no cover
-        raise RuntimeError("google-genai not installed") from e
-    try:
-        from backend.utils.api_keys import get_google_api_key
-    except Exception:
-        from utils.api_keys import get_google_api_key
-
-    key = get_google_api_key()
-    if not key:
-        raise RuntimeError(
-            "No GOOGLE_API_KEY for the correction engine. Add a FREE key (no "
-            "billing) to backend/.env, or post explicit `actions` instead.")
+    client = get_gemini_client()  # raises a clear RuntimeError if no SDK / no key
+    from google.genai import types as gtypes
 
     prompt = _PROMPT.format(elements=_element_summary(recipe, elements_plan),
                             instruction=instruction or "(see pen marks on the image)")
-    parts = [gtypes.Part.from_text(prompt)]
-    if annotation_b64:
-        raw = base64.b64decode(annotation_b64.split(",", 1)[-1])
-        parts.insert(0, gtypes.Part.from_bytes(data=raw, mime_type="image/png"))
 
-    client = genai.Client(api_key=key)
-    cfg = gtypes.GenerateContentConfig(
-        response_mime_type="application/json",
-        thinking_config=gtypes.ThinkingConfig(thinking_budget=0))
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    resp = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: client.models.generate_content(
-            model=model, contents=[gtypes.Content(role="user", parts=parts)], config=cfg))
-    actions = _parse_actions(getattr(resp, "text", "") or "")
+    def _parts():
+        parts = [gtypes.Part.from_text(prompt)]
+        if annotation_b64:
+            raw = base64.b64decode(annotation_b64.split(",", 1)[-1])
+            parts.insert(0, gtypes.Part.from_bytes(data=raw, mime_type="image/png"))
+        return parts
+
+    text = await gemini_json(_parts, client=client)
+    actions = [a for a in extract_json_array(text, ["actions"])
+               if isinstance(a, dict) and "op" in a]
     log.info("[correct/engine] instruction=%r -> %d actions", instruction, len(actions))
     return actions

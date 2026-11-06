@@ -473,12 +473,13 @@ class PipelineOrchestrator:
             schedule_texts=schedule_page_texts,
         )
         detection_backend = os.getenv("DETECTION_BACKEND", "yolo").strip().lower()
+        # Grid detection is backend-independent (it supplies the px→mm scale),
+        # so it runs once regardless of which element detector follows.
+        grid_task = self.grid_agent.detect_grid(ctx)
         if detection_backend == "vlm":
-            # Trained YOLO/UNet agents are bypassed; a VLM produces every
-            # element type. Grid detection still runs — it supplies the px→mm
-            # scale and is independent of element detection.
+            # Trained YOLO/UNet agents are bypassed; a VLM produces every element type.
             grid_info, all_dets = await asyncio.gather(
-                self.grid_agent.detect_grid(ctx),
+                grid_task,
                 self.vlm_detector.detect_all(ctx, job_id),
             )
             (col_dets, wall_dets, core_wall_dets, sf_dets,
@@ -497,7 +498,7 @@ class PipelineOrchestrator:
                 lift_dets,
                 slab_dets,
             ) = await asyncio.gather(
-                self.grid_agent.detect_grid(ctx),
+                grid_task,
                 self.column_agent.detect(ctx),
                 self.wall_agent.detect(ctx),
                 self.core_wall_agent.detect(ctx),

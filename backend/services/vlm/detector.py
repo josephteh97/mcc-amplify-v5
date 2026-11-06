@@ -19,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .gemini import extract_json_array, gemini_json, get_gemini_client
+
 log = logging.getLogger(__name__)
 
 # Element type strings the geometry generator understands (singular form the
@@ -183,8 +185,14 @@ def bucket_by_type(dets: list[dict]) -> tuple[list, list, list, list, list, list
     returns, in order: column, wall, core_wall, structural_framing, stairs,
     lift, slab."""
     slots = {k: [] for k in TYPE_SLOTS}
+    dropped = 0
     for d in dets:
-        slots.get(d["type"], slots.setdefault("_other", [])).append(d)
+        if d["type"] in slots:
+            slots[d["type"]].append(d)
+        else:
+            dropped += 1
+    if dropped:
+        log.warning("[vlm] bucket_by_type dropped %d detection(s) of unknown type", dropped)
     return tuple(slots[k] for k in TYPE_SLOTS)
 
 
@@ -202,35 +210,6 @@ _DETECT_PROMPT = (
     "where box_2d is normalized 0-1000 relative to THIS image. "
     "Return [] if there are none. Do not include grid lines, dimensions, or text."
 )
-
-
-def _parse_json(text: str) -> list:
-    """Robustly pull a JSON array out of a model reply (handles ```json fences)."""
-    import json
-    import re
-    if not text:
-        return []
-    t = text.strip()
-    if t.startswith("```"):
-        t = t.strip("`")
-        if t[:4].lower() == "json":
-            t = t[4:]
-    try:
-        data = json.loads(t)
-    except Exception:
-        m = re.search(r"\[.*\]", t, re.S)
-        if not m:
-            return []
-        try:
-            data = json.loads(m.group(0))
-        except Exception:
-            return []
-    if isinstance(data, dict):
-        for k in ("detections", "objects", "boxes", "elements"):
-            if isinstance(data.get(k), list):
-                return data[k]
-        return []
-    return data if isinstance(data, list) else []
 
 
 def _tile_items_to_global(items: list, x0: int, y0: int, vw: int, vh: int) -> list[dict]:
@@ -292,24 +271,10 @@ class VlmDetector:
         import io
 
         from PIL import Image
-        try:
-            from google import genai
-            from google.genai import types as gtypes
-        except Exception as e:  # pragma: no cover - import guard
-            raise RuntimeError("google-genai is not installed "
-                               "(`pip install google-genai`)") from e
-        try:
-            from backend.utils.api_keys import get_google_api_key
-        except Exception:  # running with CWD=backend
-            from utils.api_keys import get_google_api_key
         from backend.services.walls.tiling import tile_image
 
-        key = get_google_api_key()
-        if not key:
-            raise RuntimeError(
-                "VLM_SOURCE=gemini but no GOOGLE_API_KEY. Add a FREE key (no "
-                "billing enabled, so it cannot be charged) to backend/.env or "
-                "backend/google_key.txt. Get one at aistudio.google.com.")
+        client = get_gemini_client()  # raises a clear error if no SDK / no free key
+        from google.genai import types as gtypes
 
         model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         tile = int(os.getenv("VLM_TILE_SIZE", "1400"))
@@ -318,32 +283,27 @@ class VlmDetector:
         types = os.getenv("VLM_ELEMENT_TYPES", "column,wall,structural_framing")
         prompt = _DETECT_PROMPT.format(types=types)
 
-        client = genai.Client(api_key=key)
-        cfg = gtypes.GenerateContentConfig(
-            response_mime_type="application/json",
-            thinking_config=gtypes.ThinkingConfig(thinking_budget=0),
-        )
         tiles, _ = tile_image(ctx.image, tile, overlap)
         sem = asyncio.Semaphore(max(1, conc))
         state = {"stop": False}
 
+        def _parts(crop):
+            # Invoked inside the executor (via gemini_json) so the PNG encode
+            # stays off the event loop and is skipped for stopped tiles.
+            buf = io.BytesIO()
+            Image.fromarray(crop).save(buf, format="PNG")
+            return [gtypes.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
+                    gtypes.Part.from_text(prompt)]
+
         async def do_tile(t):
             if state["stop"]:
                 return []
-            crop = t.image[: t.valid_h, : t.valid_w]
-            buf = io.BytesIO()
-            Image.fromarray(crop).save(buf, format="PNG")
-            parts = [gtypes.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
-                     gtypes.Part.from_text(prompt)]
             async with sem:
                 if state["stop"]:
                     return []
+                crop = t.image[: t.valid_h, : t.valid_w]
                 try:
-                    resp = await asyncio.get_event_loop().run_in_executor(
-                        None, lambda: client.models.generate_content(
-                            model=model,
-                            contents=[gtypes.Content(role="user", parts=parts)],
-                            config=cfg))
+                    text = await gemini_json(lambda: _parts(crop), model, client)
                 except Exception as e:
                     msg = str(e).lower()
                     if any(s in msg for s in ("429", "quota", "resource_exhausted",
@@ -354,8 +314,8 @@ class VlmDetector:
                     else:
                         log.warning("[vlm/gemini] tile #%d failed: %s", t.index, e)
                     return []
-            return _tile_items_to_global(_parse_json(getattr(resp, "text", "") or ""),
-                                         t.x0, t.y0, t.valid_w, t.valid_h)
+            items = extract_json_array(text, ["detections", "objects", "boxes", "elements"])
+            return _tile_items_to_global(items, t.x0, t.y0, t.valid_w, t.valid_h)
 
         results = await asyncio.gather(*(do_tile(t) for t in tiles))
         dets = [d for r in results for d in r]

@@ -2,9 +2,10 @@
 import json
 
 from backend.services.vlm.detector import (
-    nms_merge, bucket_by_type, _parse_json, _tile_items_to_global,
+    nms_merge, bucket_by_type, _tile_items_to_global,
     load_interactive_detections, _norm_type,
 )
+from backend.services.vlm.gemini import extract_json_array
 
 
 def test_norm_type_aliases():
@@ -35,12 +36,13 @@ def test_bucket_by_type_order():
     assert len(core) == len(sf) == len(stair) == len(lift) == 0
 
 
-def test_parse_json_plain_and_fenced_and_dict():
-    assert _parse_json('[{"a":1}]') == [{"a": 1}]
-    assert _parse_json('```json\n[{"a":1}]\n```') == [{"a": 1}]
-    assert _parse_json('{"detections": [{"a":1}]}') == [{"a": 1}]
-    assert _parse_json("not json at all") == []
-    assert _parse_json("") == []
+def test_extract_json_array_plain_fenced_and_dict():
+    assert extract_json_array('[{"a":1}]') == [{"a": 1}]
+    assert extract_json_array('```json\n[{"a":1}]\n```') == [{"a": 1}]
+    assert extract_json_array('{"detections": [{"a":1}]}', ["detections"]) == [{"a": 1}]
+    assert extract_json_array('{"actions": [{"op":"delete"}]}', ["actions"]) == [{"op": "delete"}]
+    assert extract_json_array("not json at all") == []
+    assert extract_json_array("") == []
 
 
 def test_tile_items_to_global_maps_normalized_boxes():
