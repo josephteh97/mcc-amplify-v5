@@ -237,6 +237,24 @@ export function useModelSession() {
     }
   }, [selectedElement, jobId]);
 
+  // Human-guided correction (pen annotation or explicit actions). POSTs to the
+  // auto-apply /correct endpoint, which edits the recipe + rebuilds the glTF,
+  // then cache-busts the model URL so the viewer reloads. Returns the result
+  // { status, applied, recipe, message }.
+  const applyCorrection = useCallback(async (payload) => {
+    if (!jobId) throw new Error('No active job');
+    const res = await fetch(`/api/jobs/${jobId}/correct`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    if (data.recipe) setRecipe(data.recipe);
+    setModelUrl(`/api/download/gltf/${jobId}?t=${Date.now()}`);
+    return data;
+  }, [jobId]);
+
   const confirmRebuild = useCallback(async () => {
     if (!jobId) return;
     setRevitGate(null);
@@ -342,6 +360,7 @@ export function useModelSession() {
     focusElement,
     focusFlagged,
     handlePatch,
+    applyCorrection,
     requestRebuild,
     confirmRebuild,
     handleSaveProfile,
