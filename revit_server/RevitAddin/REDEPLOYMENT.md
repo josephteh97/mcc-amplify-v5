@@ -36,7 +36,7 @@ Run PowerShell **as Administrator** on the Windows machine.
 Make your change in `revit_server\RevitAddin\App.cs`. Confirm it's actually in
 the file you're about to build (edited the right file, saved it):
 ```powershell
-cd C:\MyDocuments\mcc-amplify-v5\revit_server\RevitAddin
+cd "C:\MyDocuments\1. Projects\mcc-amplify-v5\revit_server\RevitAddin"   # quotes required: path has a space
 Select-String -Path .\App.cs -Pattern "Arc.Create","MidPoint"   # your change's keywords
 ```
 If this prints nothing, your edit is not in this file — stop and fix that first.
