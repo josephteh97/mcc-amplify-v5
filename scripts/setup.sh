@@ -12,7 +12,6 @@ fi
 
 source venv/bin/activate
 echo "Installing dependencies..."
-pip install -r requirements.txt
-pip install transformers qwen-vl-utils accelerate
+pip install -r requirements.txt || { echo "Dependency install FAILED - see pip errors above."; exit 1; }
 
 echo "Setup complete."

@@ -23,6 +23,7 @@ from api.websocket import manager as ws_manager
 from services.columns.pair_policy import HalfSnap
 from services.columns.flags import FLAG_REVIEW_REQUIRED
 from services.core.orchestrator import PipelineOrchestrator
+from services.project_profile import DEFAULT_PROFILE as _DEFAULT_PROFILE, ProjectProfileModel
 from services.corrections_logger import CorrectionsLogger
 from services.corrections.apply import apply_corrections, CorrectionError, TYPE_TO_ARRAY
 from services.corrections.engine import interpret as interpret_correction
@@ -773,22 +774,6 @@ async def corrections_yolo_export(output_dir: str = "data/yolo_training"):
 # ── Project profile ────────────────────────────────────────────────────────────
 
 _PROFILE_PATH = Path("data/project_profile.json")
-_DEFAULT_PROFILE = {
-    "building_type":             "commercial",
-    "typical_wall_height_mm":    2800.0,
-    "typical_wall_thickness_mm": 200.0,
-    "typical_column_size_mm":    800.0,
-    "floor_to_floor_height_mm":  3000.0,
-    "typical_door_width_mm":     900.0,
-    "typical_sill_height_mm":    900.0,
-    # Revit commit confidence gate — warn user before sending a risky model.
-    # gate_block_on_fallback_grid : block on fallback grid detection
-    # gate_block_on_scanned_pdf   : block when PDF appears to be scanned
-    # gate_low_conf_threshold     : fraction of low-confidence elements that triggers a warning
-    "gate_block_on_fallback_grid": True,
-    "gate_block_on_scanned_pdf":   True,
-    "gate_low_conf_threshold":     0.30,
-}
 
 
 @router.get("/project_profile")
@@ -798,20 +783,6 @@ async def get_project_profile():
         with open(_PROFILE_PATH) as f:
             return json.load(f)
     return _DEFAULT_PROFILE
-
-
-class ProjectProfileModel(BaseModel):
-    building_type:             str   = "commercial"
-    typical_wall_height_mm:    float = 2800.0
-    typical_wall_thickness_mm: float = 200.0
-    typical_column_size_mm:    float = 800.0
-    floor_to_floor_height_mm:  float = 3000.0
-    typical_door_width_mm:     float = 900.0
-    typical_sill_height_mm:    float = 900.0
-    # Revit commit confidence gate
-    gate_block_on_fallback_grid: bool  = True
-    gate_block_on_scanned_pdf:   bool  = True
-    gate_low_conf_threshold:     float = 0.30
 
 
 @router.post("/project_profile")

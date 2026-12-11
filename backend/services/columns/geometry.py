@@ -23,7 +23,7 @@ from loguru import logger
 # Importing here so column code can call them by short names while keeping
 # the grid-building / wall code unchanged.
 from backend.services.geometry_generator import (  # noqa: F401
-    _nearest, _nearest_index, _x_label, _y_label,
+    DEFAULT_COLUMN_SIZE_MM, _nearest, _nearest_index, _x_label, _y_label,
 )
 from backend.services.intelligence.grid_coords import (
     grid_lines_world_mm,
@@ -140,34 +140,15 @@ def normalize_column_dimensions(
             if nearest != diameter:
                 logger.debug(f"[CIRCULAR] diameter={diameter} → snapped to {nearest}")
 
-        elif column_shape == "square":
-            if ann_w != ann_d:
-                avg = (ann_w + ann_d) / 2
-                nearest = _nearest(avg, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                logger.debug(f"[SQUARE] {ann_w}x{ann_d} mismatch → corrected to {nearest}x{nearest}")
-            else:
-                nearest = _nearest(ann_w, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-
-        elif column_shape == "rectangular":
-            diff = abs(ann_w - ann_d)
-            if diff == 0:
-                nearest = _nearest(ann_w, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                if nearest != ann_w:
-                    logger.debug(f"[RECT→SQUARE] {ann_w}x{ann_d} → {nearest}x{nearest}")
-            elif diff <= 100:
-                avg = (ann_w + ann_d) / 2
-                nearest = _nearest(avg, STANDARD_SQUARE_COLUMN_SIZES)
-                annotated_dimensions = (float(nearest), float(nearest))
-                logger.debug(f"[RECT→SQUARE] {ann_w}x{ann_d} diff={diff}mm → {nearest}x{nearest}")
-            else:
-                w_rounded = round(ann_w / 50) * 50
-                d_rounded = round(ann_d / 50) * 50
-                annotated_dimensions = (float(w_rounded), float(d_rounded))
-                if w_rounded != ann_w or d_rounded != ann_d:
-                    logger.debug(f"[RECTANGULAR] {ann_w}x{ann_d} → {w_rounded}x{d_rounded}")
+        elif column_shape in ("square", "rectangular"):
+            # The printed size is authoritative: keep its aspect (a 700x800
+            # stays 700x800) and only tidy each side to 50 mm. Standard-size
+            # snapping is for unannotated, YOLO-measured sections only.
+            w_rounded = round(ann_w / 50) * 50
+            d_rounded = round(ann_d / 50) * 50
+            annotated_dimensions = (float(w_rounded), float(d_rounded))
+            if w_rounded != ann_w or d_rounded != ann_d:
+                logger.debug(f"[ANNOTATED] {ann_w}x{ann_d} → {w_rounded}x{d_rounded}")
 
     # Priority 1: validated annotated dimensions
     if annotated_dimensions is not None:
@@ -252,6 +233,7 @@ def build_pair_entries(
     min_column_mm:       float,
     default_wall_height: float,
     pair_gap_mm:         float = _PAIR_DEFAULT_GAP_MM,
+    default_column_mm:   float = DEFAULT_COLUMN_SIZE_MM,
 ) -> List[Dict]:
     """Split a paired YOLO bbox into two recipe column entries straddling
     the shared grid line. The shared line is the V- or H-line nearest the
@@ -296,8 +278,8 @@ def build_pair_entries(
     for side_idx, ann in enumerate(annotations[:2]):
         # side 0 = lower coord (west / south of the shared line);
         # side 1 = higher coord. annotation order already matches.
-        a_mm = float(ann.get("width_mm")  or min_column_mm)
-        b_mm = float(ann.get("depth_mm")  or min_column_mm)
+        a_mm = max(float(ann.get("width_mm") or default_column_mm), min_column_mm)
+        b_mm = max(float(ann.get("depth_mm") or default_column_mm), min_column_mm)
         is_circ = bool(ann.get("is_circular"))
         mark = ann.get("type_mark")
 
@@ -512,6 +494,7 @@ def build_column_parameters(
     min_column_mm:       float,
     default_wall_height: float,
     pair_gap_mm:         float = _PAIR_DEFAULT_GAP_MM,
+    default_column_mm:   float = DEFAULT_COLUMN_SIZE_MM,
 ) -> List[Dict]:
     """Build Revit Column recipe entries from YOLO+annotation column dicts.
 
@@ -555,6 +538,7 @@ def build_column_parameters(
                 min_column_mm=min_column_mm,
                 default_wall_height=default_wall_height,
                 pair_gap_mm=pair_gap_mm,
+                default_column_mm=default_column_mm,
             )
             column_params.extend(entries)
         else:
@@ -602,7 +586,7 @@ def build_column_parameters(
         # ── Dimension source priority ──────────────────────────────────
         # 1. Circular annotation  (Ø200 → diameter_mm)
         # 2. Rectangular/square annotation  (C1 800×800 → width_mm/depth_mm)
-        # 3. No annotation → safe structural default (min_column_mm)
+        # 3. No annotation → safe structural default (default_column_mm)
         # Circular columns always snap to STANDARD_CIRCULAR_COLUMN_DIAMETERS
         # regardless of annotated value; annotated_dims stays None so Priority 2
         # fires inside normalize_column_dimensions.
@@ -619,10 +603,10 @@ def build_column_parameters(
         else:
             # No PDF annotation found — use safe structural default.
             # YOLO pixel bboxes are too noisy for dimension extraction.
-            width_mm = min_column_mm
-            depth_mm = min_column_mm
+            width_mm = default_column_mm
+            depth_mm = default_column_mm
 
-        # Enforce minimum — prevents Revit family extrusion errors
+        # Revit extrusion floor only — never the default size.
         width_mm = max(width_mm, min_column_mm)
         depth_mm = max(depth_mm, min_column_mm)
 

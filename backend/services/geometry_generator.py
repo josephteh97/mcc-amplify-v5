@@ -13,7 +13,7 @@ Default levels
 --------------
 When the number of storeys is unknown (the common case for a single floor plan),
 Level 0  (Ground Floor, elevation = 0 mm)  and
-Level 1  (First Floor,  elevation = 3000 mm)
+Level 1  (First Floor,  elevation = DEFAULT_STOREY_HEIGHT_MM)
 are always created.  Grid lines are placed at Level 0.
 """
 
@@ -31,6 +31,16 @@ from backend.services.intelligence.slab_thickness_parser import resolve_code_thi
 
 # Default floor-to-floor height when no storey height annotation is present.
 DEFAULT_STOREY_HEIGHT_MM = 5000              # actual case: refer to arch drawing
+
+# Defaults the pipeline uses when no project profile is saved. project_profile.py
+# serves these as the profile panel's defaults, so the panel never shows a value
+# the pipeline isn't using.
+DEFAULT_WALL_HEIGHT_MM    = 2800
+DEFAULT_WALL_THICKNESS_MM = 200
+DEFAULT_SILL_HEIGHT_MM    = 900
+DEFAULT_COLUMN_SIZE_MM    = 800.0   # only for columns the drawing gives no size for
+# Revit refuses column families below ~200 mm (same floor as columns/sanitize.py).
+MIN_COLUMN_SIZE_MM        = float(os.getenv("COL_MIN_MM", "200"))
 
 # A wall gets the beam-clearance top offset only when a column lies on (or very
 # near) its centreline — i.e. it runs along a beam line and a beam sits above it.
@@ -117,17 +127,18 @@ class GeometryGenerator:
         self.grid_detector = GridDetector()
 
         # Default architectural standards (mm) — overridable via apply_profile()
-        self.default_wall_height      = 2800
-        self.default_wall_thickness   = 200
+        self.default_wall_height      = DEFAULT_WALL_HEIGHT_MM
+        self.default_wall_thickness   = DEFAULT_WALL_THICKNESS_MM
         self.default_door_height      = 2100
         self.default_window_height    = 1500
-        self.default_sill_height      = 900
+        self.default_sill_height      = DEFAULT_SILL_HEIGHT_MM
         self.default_floor_thickness  = 200
         self._storey_height_override  = None   # set by apply_profile()
-        # Minimum structural column section (mm). 200 mm is the Revit extrusion floor.
-        # Stored as an instance attribute so apply_profile() can raise it per-job
-        # without mutating the class and affecting other GeometryGenerator instances.
-        self._min_column_mm           = 800.0
+        # Floor applied to every column (Revit extrusion limit) vs the size used
+        # only when the drawing prints none. Instance attributes so
+        # apply_profile() can change them per job without touching the class.
+        self._min_column_mm           = MIN_COLUMN_SIZE_MM
+        self._default_column_mm       = DEFAULT_COLUMN_SIZE_MM
         # Default beam cross-section dimensions — 800×800 matches column default.
         # We do NOT derive beam section from the YOLO bbox short-side: the bbox's
         # on-plan short side is a drafting-line thickness, not a structural section,
@@ -152,7 +163,7 @@ class GeometryGenerator:
             typical_wall_thickness_mm   → default_wall_thickness
             typical_sill_height_mm      → default_sill_height
             floor_to_floor_height_mm    → Level 1 elevation (storey height)
-            typical_column_size_mm      → _MIN_COLUMN_MM clamp floor
+            typical_column_size_mm      → size for columns with no printed size
             wall_beam_clearance         → enable_beam_clearance (bool)
         """
         _map = {
@@ -170,11 +181,11 @@ class GeometryGenerator:
             self._storey_height_override = float(fth)
 
         col_sz = profile.get("typical_column_size_mm")
-        if col_sz and isinstance(col_sz, (int, float)) and col_sz > self._min_column_mm:
-            # Raise the minimum clamp if the project profile indicates larger columns.
-            # Never lower it below the hard floor of 200 mm (Revit extrusion limit).
-            self._min_column_mm = float(col_sz)
-            logger.info(f"apply_profile: _min_column_mm raised to {self._min_column_mm:.0f} mm")
+        if col_sz and isinstance(col_sz, (int, float)) and col_sz >= self._min_column_mm:
+            # A typical size must not become a floor: that would enlarge every
+            # column whose printed size is smaller.
+            self._default_column_mm = float(col_sz)
+            logger.info(f"apply_profile: unannotated column size {self._default_column_mm:.0f} mm")
 
         bc = profile.get("wall_beam_clearance")
         if isinstance(bc, bool):
@@ -306,7 +317,7 @@ class GeometryGenerator:
         Priority for storey height:
           1. project profile override (apply_profile was called)
           2. semantic analysis (room ceiling_height)
-          3. DEFAULT_STOREY_HEIGHT_MM (3000 mm)
+          3. DEFAULT_STOREY_HEIGHT_MM
         """
         # 1. Project profile override
         if self._storey_height_override:
@@ -622,6 +633,7 @@ class GeometryGenerator:
             px_to_world=self._px_to_world,
             min_column_mm=self._min_column_mm,
             default_wall_height=self.default_wall_height,
+            default_column_mm=self._default_column_mm,
         )
 
     # ------------------------------------------------------------------
