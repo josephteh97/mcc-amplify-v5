@@ -27,7 +27,7 @@ Downstream, the v4 pipeline (security → vector/raster → detection → fusion
 Upload a storey batch (`<stem>-00.pdf` plus optional `<stem>-NN.pdf` enlarged pages) and receive a fully-formed, editable Revit file plus a 3D web preview. No manual re-drawing, no IFC round-trips. The system:
 
 1. **Validates the batch** — `<stem>-00.pdf` is required; any number of same-stem `<stem>-NN.pdf` enlarged pages may accompany it. Mixed stems, duplicate suffixes, and a missing `-00` fail loud.
-2. Runs **6 ML detection agents** (column, structural framing, core wall, stairs, lift, slab) **in parallel with an algorithmic `GridDetector`** on the **overall (-00)** plan — the grid detector derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
+2. Runs **7 ML detection agents** (column, wall, core wall, structural framing, stairs, lift, slab) **in parallel with an algorithmic `GridDetector`** on the **overall (-00)** plan — the grid detector derives the real-world coordinate scale directly from PDF vector text (grid labels + dimension annotations), not from a model. Scale text (e.g. "1:100") is intentionally ignored as unreliable.
 3. **Stage 3b — element-typed enlarged blocks.** Once the -00 grid is in hand, each uploaded `-NN` page is processed by per-element-type blocks: the **column block** (`extract_enlarged` × N) produces `LabelledColumn`s with annotation-verbatim dims, and the **construction-joint block** traces dashed joint polylines via a local-PCA walker and stitches them across page seams. The whole stage is skipped when no `-NN` pages were uploaded. Future beam/slab blocks slot in here alongside.
 4. Merges all -00 agent outputs, snaps detections to the PDF vector geometry, and resolves pixel coordinates into real-world mm using the detected grid.
 5. Runs an **intelligence middleware layer** — type resolution (circular/rectangular/L-shape via cv2 contour analysis), cross-element validation (IoU overlap, grid distance, isolation checks), DfMA rule enforcement (SS CP 65), and an **admittance agent** that scores each element (dashline, legend tag, grid alignment, proximity) into admit / fix / reject.
@@ -48,7 +48,7 @@ Ubuntu (Linux) Machine                                Windows Machine
 |  |  PDF Security (150 MP budget)          |  |      |  |  TcpListener TCP :5000     |  |
 |  |  Source: Vector + Raster (parallel)    |  |      |  |  Receives JSON recipe      |  |
 |  |  GridDetector (algorithmic, -00 page)  |  |      |  |  Builds columns/framing/   |  |
-|  |   + 6 ML Detection Agents (YOLO)       |  |      |  |  walls/slabs natively      |  |
+|  |   + 7 ML Detection Agents (YOLO)       |  |      |  |  walls/slabs natively      |  |
 |  |   Col · Frame · Wall · Stairs ·        |  |      |  |                            |  |
 |  |   Lift · Slab                          |  |      |  |  WarningCollector          |  |
 |  |  v5 Stage 3b — Enlarged + Joints       |--+------+->|  auto-resolves join errors |  |
@@ -86,7 +86,7 @@ flowchart TB
     PDF(["📄 storey batch
     &lt;stem&gt;-00.pdf  overall  (required)
     &lt;stem&gt;-NN.pdf  enlarged pages  (any count, optional)"])
-    PDF --> val
+    PDF -->|"%PDF signature check (upload · file_handler)"| val
 
     subgraph PIPE["🏗️ Pipeline"]
         direction TB
@@ -98,8 +98,8 @@ flowchart TB
 
         subgraph SEC["Stage 1 — Security & Size Check  (-00 page)"]
             sec["SecurePDFRenderer
-            Validate magic bytes
-            150 MP pixel budget · 300 DPI up to A0"]
+            150 MP pixel budget · 300 DPI up to A0
+            (DPI ladder 300→72 keeps A0 under budget)"]
         end
 
         subgraph SRC["Stage 2 — Source Data  (parallel I/O)"]
@@ -152,17 +152,23 @@ flowchart TB
         HybridFusionPipeline · grid pixel alignment
         {bbox, center, confidence} → pixel coords"]
 
-        subgraph INTBOX["Stage 4c — Intelligence Middleware"]
+        subgraph INTBOX["Stage 4c — Intelligence Middleware  (flag for review — don't delete)"]
             direction TB
             INT["TypeResolver
             cv2 contour → circular / rectangular / L-shape"]
-            INT --> CEV["CrossElementValidator
-            IoU overlap · grid distance · isolation"]
-            CEV --> DFMA["DfMA Rules
-            SS CP 65 bay spacing"]
-            DFMA --> ADM["Admittance Agent
-            score signals (dashline · legend tag ·
-            grid align · proximity) → admit / fix / reject"]
+            INT --> CEV["CrossElementValidator — FLAGS ONLY, never removes
+            ① IoU overlap (duplicate)  ② off-grid  ③ isolated
+            → validation_flags; off-grid / isolated are surfaced for
+            review (lower placement_confidence), NOT deleted"]
+            CEV --> CULL["remove_outside_grid — the ONLY cull in 4c
+            drops detections outside the gridded plan + 1 median bay
+            (off-plan title-block / legend noise; skipped if grid untrusted)"]
+            CULL --> DFMA["DfMA Rules (SS CP 65) — FLAGS ONLY
+            bay spacing 3000–12000 mm · orphan = off-grid AND isolated"]
+            DFMA --> ADM["Admittance Agent — DISABLED today
+            judge() call commented out → every detection admitted
+            (when on: score dashline · legend · grid · proximity
+            → admit / fix / reject; off-grid columns kept, not dropped)"]
         end
 
         subgraph SEMBOX["Stage 5 — Semantic AI  (Ollama)  ·  columns.annotator 5-pass"]
@@ -177,9 +183,13 @@ flowchart TB
         GEO["Stage 6 — Geometry Generation
         _px_to_world → columns.geometry.build_column_parameters
         Beam Z = Level 0 (beam top and slab top both flush with Level 0)
+        Walls top-bind to Level 1 — same height as columns
+        (optional beam-clearance drop, OFF by default, lowers only
+         beam-carrying walls to the soffit · per-project switch)
         curved walls → 3-point arc (kind:arc → C# Arc.Create)
         + floor_plan overlay mesh (grid-aligned) for the web viewer
-        Admittance-rejected elements skipped; material tag → family name"]
+        material tag → family name (admittance rejection is off today, so
+        only off-plan culls from Stage 4c are missing)"]
 
         subgraph BTEBOX["Stage 6.5 — ColumnPipeline.run_post_processing"]
             BTE["columns/pipeline.py orchestrates the column chain:
@@ -240,7 +250,7 @@ flowchart TB
             subgraph GLTBOX["Stage 7b — glTF Export"]
                 GLTF["GltfExporter
                 Z-up → Y-up rotation
-                Columns extrude to top_level elevation
+                Columns + walls rise to Level 1 top (same height)
                 columns · framing · walls (+ arcs) · core walls · slabs
                 <b>+ red construction-joint polylines</b>
                 <b>+ floor-plan ground-plane mesh</b>"]
@@ -283,18 +293,18 @@ flowchart TB
 | # | Stage | Component | Notes |
 |---|-------|-----------|-------|
 | 0 | **Storey batch validator** ⭐ | `storey_filename.validate_batch` | v5 entry point — `<stem>-00.pdf` required; any number of same-stem `<stem>-NN.pdf` enlarged pages accepted. Rejects mixed stems, duplicate suffixes, missing `-00`. Mismatch → HTTP 400 |
-| 1 | Security & size check | `SecurePDFRenderer` | Validates magic bytes; 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size. Runs on the -00 overall plan |
+| 1 | Security & size check | `SecurePDFRenderer` | 150 MP pixel budget allows 300 DPI up to A0/ANSI-E size (DPI ladder 300→72 keeps larger sheets under budget). Runs on the -00 overall plan. (The `%PDF` magic-byte signature is checked earlier, at upload, in `utils/file_handler.py`.) |
 | 2 | Source data (parallel I/O) | `VectorProcessor` + `StreamingProcessor` | PDF paths/text spans + 300 DPI raster render, run concurrently |
-| 3 | Parallel detection (-00) | `GridDetector` (algorithmic) + ML agents: Column · Structural Framing · Stairs · Lift · Wall · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
+| 3 | Parallel detection (-00) | `GridDetector` (algorithmic) + 7 ML agents: Column · Wall · Core Wall · Structural Framing · Stairs · Lift · Slab | All run concurrently via `asyncio.gather`. `GridDetector` uses PyMuPDF text extraction (no ML) and returns `grid_info` (mm scale + line positions). ML agents return `{bbox, center, confidence}` dicts from YOLO weights |
 | **3b** | **Enlarged pages + construction joints** ⭐ | `extract_enlarged` × N + `detect_construction_joints` | Runs immediately after Stage 3 once the -00 grid mm scale is known. **Skipped entirely when the batch has no `-NN` pages** — enlarged extraction is a dimension fallback, not a gate. **Element-typed blocks**: the column block produces `LabelledColumn`s with annotation-verbatim dims (e.g. `"390x800mm"`); the construction-joint block traces dashed joint polylines with a local-PCA walker + corner snap + cooldown across L/Z/U turns, then stitches across page seams. Beam / slab blocks slot in here later. Outputs are checkpointed (`enlarged_results`, `joints_00.json`) for the Stage 6.6 stamp pass and the glTF exporter |
 | 4 | Detection merger | `HybridFusionPipeline` / `GridDetector` | Fuses agent outputs, snaps to vector geometry, resolves pixel → mm coordinate space |
-| 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `admittance.judge` | cv2 contour type classification; IoU/grid/isolation validation; DfMA bay-spacing rules (SS CP 65); **Admittance Agent** scores per-element signals (dashline → RC/steel, legend tag, grid alignment, column proximity) into admit / admit-with-fix (snap beam end to column face) / reject — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
+| 4c | Intelligence middleware | `resolve_types` / `validate_elements` / `enforce_rules` / `remove_outside_grid` / `admittance.judge` | cv2 contour type classification. **`validate_elements` and `enforce_rules` only FLAG — they never delete**: IoU/off-grid/isolation checks write `validation_flags`, and DfMA bay-spacing (SS CP 65, 3000–12000 mm) + orphan (off-grid AND isolated) write `dfma_violations` — off-grid / isolated columns are surfaced for review (lower `placement_confidence`), **not removed**. **`remove_outside_grid` is the only cull here** — it drops off-plan detections (outside the grid rect + 1 median bay), and refuses to cull against an untrusted grid. **Admittance Agent is currently DISABLED** (`admittance_judge` call commented out at `orchestrator.py`), so every detection is admitted; when enabled it scores per-element signals (dashline → RC/steel, legend tag, grid alignment, proximity) into admit / admit-with-fix (snap beam end to column face) / reject (off-grid columns are kept, not dropped) — see `intelligence/VALIDATION_AGENT.skill.md`. Writes decision overlay to `data/debug/{job}_join_conflicts.png` |
 | 5 | Semantic AI + column annotation | `SemanticAnalyzer` (Ollama) + `columns.annotator` (5 passes) | `aisingapore/Gemma-SEA-LION-v4-4B-VL`. Column annotation runs 5 passes — schedule scan, proximity match, vision-LLM crop (`VISION_ANNOTATION_MAX_CALLS` cap, default 10), single-scheme fallback, then a safe 800 mm structural default. Any column reaching Pass 5 gets `FLAG_DIM_FALLBACK` so the operator can spot the guess in the glTF preview / review queue (the flag is cleared in Stage 6.6 if the enlarged-page stamp supplies a real dim) |
 | 6 | Geometry generation | `GeometryGenerator` + `columns.geometry.build_column_parameters` | `_px_to_world` → snap to grid → Revit recipe. The column slice is built by `columns.geometry.build_column_parameters` (off-mat / no-vector drop filters, pair-split pass, silhouette-aware snap, dimension priority, grid-offset payload); `GeometryGenerator._build_column_parameters` is a 5-line delegate threading instance state through. Beams skip admittance-rejected elements; read `admittance_metadata.material` to emit `RCBeam…` / `SteelBeam…` family names |
 | **6.5** | **`ColumnPipeline.run_post_processing`** ⭐ | `columns/pipeline.py` (calls `enrich_recipe` + dedup + `apply_stamp_pass` + `collect_dim_fallback_review`) | Single public entrypoint owning the entire column post-build chain. **6.5** merges intelligence metadata; **6.5b** dedupes columns at the same grid intersection (rounds to 0.1 mm). **6.6 — v5 Column-Stamp Pass**: snapshots self-sufficiency by stamping `FLAG_OVERALL_LABELLED` on every -00-annotator-labelled column *before* the mapper mutates `type_mark`, then consumes Stage 3b enlarged columns + joints. Column pair policy (`columns/pair_policy.py`) classifies joint-straddling columns into full pair (±10 mm gap on joint normal) / on-grid half / off-grid half. Cross-page mapper (`columns/cross_page_mapper.py`) does bay-precise grid-coord matching to stamp `(label, shape, dim_x, dim_y, diameter)` onto -00 columns; when a real dim lands the stamp calls `unmark_dim_fallback()` so the Pass-5 safe-default flag drops (glTF stops colouring the column yellow). Orphan annotations are promoted to new columns. Post-stamp drop filter keeps any column that (a) got a v5 type-mark prefix, (b) carries `FLAG_OVERALL_LABELLED`, (c) carries `FLAG_DIM_FALLBACK` (surfaced for review, not dropped), or (d) is off-grid with any `type_mark`. **6.6b**: when no enlarged pages were uploaded, the stamp pass is skipped — `placement_confidence` is computed on flagged columns from the four remaining terms (YOLO conf + snap + dim + label). **6.7**: `collect_dim_fallback_review` rounds up any column still carrying `FLAG_DIM_FALLBACK` for the review queue. Writes `{job_id}_review.json` (`label_missing` / `label_conflict` / `dim_fallback`) and surfaces construction joints on the recipe. **The whole block is one method call from the orchestrator.** |
 | 6.7 | Pre-export sanitizer | `sanitize_recipe` | Snaps beam endpoints to nearest column centre, then trims each endpoint inward by the column's half-dimension so the beam body stops at the column face; rejects floating / same-column / diagonal / post-trim sub-500 mm beams; clamps column size ≥ 200 mm (Revit extrusion floor). On a fresh run, also re-snaps beam endpoints to the post-stamp column positions — fixing columns upstream auto-fixes beams |
 | 7a | RVT export | `RvtExporter` + Revit Add-in | Sends recipe to Windows Revit; `LoadStructuralFramingFamily` defaults beams to **CJY_RC Structural Framing** (800×800 mm); per-size `FamilySymbol` duplication via `GetOrDuplicateSizedType`; `ApplyRCFramingPlacementDefaults` zeroes `START/END_EXTENSION` and leaves `Z_JUSTIFICATION = Center`. Deterministic `handle_revit_warnings` runs first (pattern-based fixes); unresolved warnings go to the AI fallback. Max 3 rounds total; `WarningCollector` auto-resolves join errors |
-| 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns extrude to their `top_level` elevation so beams sit flush; renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
+| 7b | glTF export | `GltfExporter` | Writes `.glb` (Z-up → Y-up); columns and walls both rise to the `Level 1` top (same height — beam-clearance wall drop is off by default); renders columns, framing, walls, slabs **and red construction-joint polylines** (recipe `construction_joints[].polyline_mm`) |
 
 ---
 

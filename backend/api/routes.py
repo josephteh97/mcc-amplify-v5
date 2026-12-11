@@ -24,6 +24,8 @@ from services.columns.pair_policy import HalfSnap
 from services.columns.flags import FLAG_REVIEW_REQUIRED
 from services.core.orchestrator import PipelineOrchestrator
 from services.corrections_logger import CorrectionsLogger
+from services.corrections.apply import apply_corrections, CorrectionError, TYPE_TO_ARRAY
+from services.corrections.engine import interpret as interpret_correction
 from services.job_store import JobStore
 from services.revit_client import RevitClient
 from services.storey_filename import OVERALL_SUFFIX, validate_batch
@@ -531,6 +533,74 @@ async def patch_recipe(job_id: str, patch: RecipePatch):
         "message": "Recipe patched and glTF rebuilt",
         "recipe":  recipe,
     }
+
+
+class CorrectionRequest(BaseModel):
+    actions: Optional[list[dict]] = None        # explicit structured edits (primary path)
+    instruction: Optional[str] = None           # natural-language note (automated path)
+    annotation: Optional[str] = None            # base64 PNG of the pen-annotated plan
+    elements_plan: Optional[list[dict]] = None  # frontend plan positions, for mark->element matching
+
+
+@router.post("/jobs/{job_id}/correct")
+async def correct_model(job_id: str, req: CorrectionRequest):
+    """Human-guided correction (auto-apply): apply explicit structured `actions`,
+    or interpret an `instruction` + pen `annotation` via Gemini, then rebuild
+    the glTF so the viewer reloads. Mirrors patch_recipe's load->mutate->rebuild
+    path but handles add/delete/reclassify across element types."""
+    if not job_store.contains(job_id):
+        raise HTTPException(404, "Job not found")
+    tx = Path(f"data/models/rvt/{job_id}_transaction.json")
+    if not tx.exists():
+        raise HTTPException(404, "Recipe not found on disk")
+    with open(tx) as f:
+        recipe = json.load(f)
+
+    actions = req.actions
+    if not actions:
+        if not (req.instruction or req.annotation):
+            raise HTTPException(
+                400, "Provide `actions`, or an `instruction`/`annotation` to interpret")
+        try:
+            actions = await interpret_correction(
+                recipe, req.instruction or "", req.annotation, req.elements_plan)
+        except RuntimeError as e:
+            raise HTTPException(503, f"Correction engine unavailable: {e}")
+        if not actions:
+            return {"status": "noop", "job_id": job_id, "applied": [], "recipe": recipe,
+                    "message": "No change inferred from the instruction/annotation"}
+
+    try:
+        results = apply_corrections(recipe, actions)
+    except CorrectionError as e:
+        raise HTTPException(400, f"Correction failed: {e}")
+
+    # Feed the training flywheel only when explicitly enabled (same guard as
+    # patch_recipe) — a VLM correction is still a human-verified signal, but we
+    # don't auto-retrain on it by default.
+    if _YOLO_RETRAIN_ENABLED:
+        for r in results:
+            if r.get("snapshot") is not None:
+                corrections_log.log(
+                    job_id=job_id,
+                    element_type=TYPE_TO_ARRAY.get(r["type"], r["type"]),
+                    element_index=r["index"],
+                    original_element=r["snapshot"],
+                    changes={"op": r["op"], "summary": r["summary"]},
+                    is_delete=(r["op"] == "delete"),
+                )
+
+    with open(tx, "w") as f:
+        json.dump(recipe, f)
+    try:
+        await orchestrator.rebuild_gltf(job_id)
+    except Exception as e:
+        raise HTTPException(500, f"glTF rebuild failed: {e}")
+
+    return {"status": "ok", "job_id": job_id,
+            "message": f"Applied {len(results)} correction(s); glTF rebuilt",
+            "applied": [r["summary"] for r in results],
+            "recipe": recipe}
 
 
 @router.post("/rebuild/{job_id}")

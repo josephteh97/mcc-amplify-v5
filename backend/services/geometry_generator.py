@@ -17,6 +17,7 @@ Level 1  (First Floor,  elevation = 3000 mm)
 are always created.  Grid lines are placed at Level 0.
 """
 
+import math
 import os
 
 import numpy as np
@@ -30,6 +31,37 @@ from backend.services.intelligence.slab_thickness_parser import resolve_code_thi
 
 # Default floor-to-floor height when no storey height annotation is present.
 DEFAULT_STOREY_HEIGHT_MM = 5000              # actual case: refer to arch drawing
+
+# A wall gets the beam-clearance top offset only when a column lies on (or very
+# near) its centreline — i.e. it runs along a beam line and a beam sits above it.
+# Walls with no column near their line keep a flush Level 1 top (no drop). The
+# tolerance is added to the column's half-size so an endpoint that stops a little
+# short of, or overshoots, the column face still counts as "at the column".
+WALL_COLUMN_ADJ_TOL_MM = 300.0
+
+
+def _point_segment_distance(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    """Shortest distance from point (px, py) to segment a→b, same units in/out."""
+    dx, dy = bx - ax, by - ay
+    seg_sq = dx * dx + dy * dy
+    if seg_sq == 0.0:                       # degenerate segment → point-to-point
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * dx + (py - ay) * dy) / seg_sq
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _wall_is_column_adjacent(
+    sx: float, sy: float, ex: float, ey: float,
+    column_footprints: List[Tuple[float, float, float]],
+) -> bool:
+    """True when any column centre lies within its reach of the wall centreline."""
+    return any(
+        _point_segment_distance(cx, cy, sx, sy, ex, ey) <= reach
+        for cx, cy, reach in column_footprints
+    )
 
 
 def _nearest(v: float, candidates: List[float]) -> float:
@@ -102,6 +134,13 @@ class GeometryGenerator:
         # and trusting it produces hallucinated type names like "1050x800mm".
         self.default_beam_width       = float(os.getenv("DEFAULT_BEAM_WIDTH_MM", "800"))
         self.default_beam_depth       = float(os.getenv("DEFAULT_BEAM_DEPTH_MM", "800"))
+        # Beam clearance (OFF by default). When enabled, a wall that carries a beam
+        # (a column sits on its centreline) has its TOP dropped below Level 1 by one
+        # beam depth so it stops at the beam soffit. Most schemes don't want this —
+        # the wall simply rises to the same Level 1 top as the columns — but some
+        # designs do, so it stays a flexible per-project switch (env WALL_BEAM_CLEARANCE=1
+        # or profile "wall_beam_clearance": true) rather than being hard-wired on.
+        self.enable_beam_clearance    = os.getenv("WALL_BEAM_CLEARANCE", "0").lower() in ("1", "true", "yes")
 
     def apply_profile(self, profile: dict) -> None:
         """
@@ -114,6 +153,7 @@ class GeometryGenerator:
             typical_sill_height_mm      → default_sill_height
             floor_to_floor_height_mm    → Level 1 elevation (storey height)
             typical_column_size_mm      → _MIN_COLUMN_MM clamp floor
+            wall_beam_clearance         → enable_beam_clearance (bool)
         """
         _map = {
             "typical_wall_height_mm":    "default_wall_height",
@@ -135,6 +175,11 @@ class GeometryGenerator:
             # Never lower it below the hard floor of 200 mm (Revit extrusion limit).
             self._min_column_mm = float(col_sz)
             logger.info(f"apply_profile: _min_column_mm raised to {self._min_column_mm:.0f} mm")
+
+        bc = profile.get("wall_beam_clearance")
+        if isinstance(bc, bool):
+            self.enable_beam_clearance = bc
+            logger.info(f"apply_profile: wall beam clearance {'ON' if bc else 'OFF'}")
 
     # ------------------------------------------------------------------
     # Public interface
@@ -181,17 +226,35 @@ class GeometryGenerator:
             zone_labels_mm=zone_labels_mm, slab_legend=slab_legend,
         )
 
-        # Framing built before walls so the wall top can be dropped to the beam
-        # soffit: walls are top-constrained to Level 1 with a downward offset of
-        # one beam depth, leaving room for the structural framing. The offset is a
-        # single storey-wide clearance = the deepest placed beam (falls back to the
-        # default beam depth when there are no beams).
         framing_built = self._build_structural_framing_parameters(
             enriched_data.get("structural_framing", []),
             grid_info, level0_elev, slab_regions=slabs_built,
         )
-        beam_clearance_mm = max((b["depth"] for b in framing_built),
-                                default=self.default_beam_depth)
+        # Beam clearance. By DEFAULT walls rise to the same Level 1 top as the
+        # columns (clearance 0 → no drop) — the common case. Only when the project
+        # enables it (self.enable_beam_clearance) is a wall's top dropped below
+        # Level 1 by one beam depth (the deepest placed beam, else the default) to
+        # clear the structural framing. The drop is still gated per wall by column
+        # adjacency below, so even when on it touches only beam-carrying walls.
+        beam_clearance_mm = (
+            max((b["depth"] for b in framing_built), default=self.default_beam_depth)
+            if self.enable_beam_clearance else 0.0
+        )
+
+        # Columns built before walls so the (optional) wall top drop can be gated
+        # on column adjacency: only walls whose centreline carries a column (a beam
+        # runs along them) drop to the beam soffit; every other wall keeps a flush
+        # Level 1 top. Footprint = (centre x, centre y, half-size + tolerance).
+        # Only built when the clearance feature is on — on the default path there is
+        # no drop, so the per-column scan would be wasted work.
+        columns_built = self._build_column_parameters(
+            enriched_data.get("columns", []), grid_info,
+            path_centroids_mm=path_centroids_mm)
+        column_footprints = [
+            (c["location"]["x"], c["location"]["y"],
+             max(c.get("width", 0.0), c.get("depth", 0.0)) / 2.0 + WALL_COLUMN_ADJ_TOL_MM)
+            for c in columns_built
+        ] if self.enable_beam_clearance else []
 
         geometry = {
             "levels":   levels,
@@ -202,12 +265,11 @@ class GeometryGenerator:
             "floor_plan": self._build_floor_plan_overlay(grid_info, plan_image_size),
 
             # ── Structural elements ────────────────────────────────────
-            "columns":            self._build_column_parameters(
-                                      enriched_data.get("columns", []), grid_info,
-                                      path_centroids_mm=path_centroids_mm),
+            "columns":            columns_built,
             "walls":              self._build_wall_parameters(
                                       enriched_data.get("walls", []), grid_info,
-                                      storey_height, beam_clearance_mm),
+                                      storey_height, beam_clearance_mm,
+                                      column_footprints=column_footprints),
             "core_walls":         self._build_core_wall_parameters(
                                       enriched_data.get("core_walls", []), grid_info,
                                       storey_height, beam_clearance_mm),
@@ -408,13 +470,17 @@ class GeometryGenerator:
     def _build_wall_parameters(
         self, walls_2d: List[Dict], grid_info: Dict,
         wall_height_mm: float | None = None, beam_clearance_mm: float = 0.0,
+        column_footprints: List[Tuple[float, float, float]] | None = None,
     ) -> List[Dict]:
-        """Generate parameters for Revit Wall.Create (Solid Modeling). Walls are
-        top-constrained to Level 1 (like columns) with a downward `top_offset` of one
-        beam depth so their tops sit at the beam soffit. `height` is kept as a fallback
-        (the storey height) for add-ins that don't honour the top constraint yet."""
+        """Generate parameters for Revit Wall.Create (Solid Modeling). Every wall is
+        top-constrained to Level 1 (like columns). A wall that runs along a beam line —
+        one whose centreline carries a column — also gets a downward `top_offset` of one
+        beam depth so its top sits at the beam soffit; walls with no column on their line
+        keep a flush Level 1 top (`top_offset` 0). `height` is kept as a fallback (the
+        storey height) for add-ins that don't honour the top constraint yet."""
         default_h = wall_height_mm if wall_height_mm is not None else self.default_wall_height
-        top_offset = -round(float(beam_clearance_mm), 1)
+        beam_top_offset = -round(float(beam_clearance_mm), 1)
+        footprints = column_footprints or []
         walls_params = []
         for wall in walls_2d:
             endpoints = wall.get("endpoints", [[0, 0], [0, 0]])
@@ -422,6 +488,12 @@ class GeometryGenerator:
 
             sx_mm, sy_mm = self._px_to_world(s0[0], s0[1], grid_info)
             ex_mm, ey_mm = self._px_to_world(s1[0], s1[1], grid_info)
+
+            # Drop only walls that carry a column on their line (beam above);
+            # others stay flush to Level 1.
+            top_offset = (beam_top_offset
+                          if _wall_is_column_adjacent(sx_mm, sy_mm, ex_mm, ey_mm, footprints)
+                          else 0.0)
 
             # Convert pixel thickness to mm using average px/mm
             px_per_mm = grid_info.get("pixels_per_mm", 1.0)
@@ -478,6 +550,12 @@ class GeometryGenerator:
                 {"start_point": world_pts[i], "end_point": world_pts[(i + 1) % len(world_pts)]}
                 for i in range(len(world_pts))
             ]
+            # Core walls (lift/stair poché rings) always clear the full beam depth
+            # when the clearance feature is on — unlike ordinary walls they are closed
+            # loops, not centrelines, so the per-column adjacency gate doesn't map, and
+            # a structural core almost always carries floor framing. The `else 0.0`
+            # keeps a clean 0.0 (not -0.0) when clearance is off.
+            core_top_offset = -round(float(beam_clearance_mm), 1) if beam_clearance_mm else 0.0
             out.append({
                 "id":        cw.get("id"),
                 "outline":   world_pts,
@@ -487,7 +565,7 @@ class GeometryGenerator:
                 "material":  cw.get("material", "Concrete"),
                 "level":     "Level 0",
                 "top_level":  "Level 1",
-                "top_offset": -round(float(beam_clearance_mm), 1),
+                "top_offset": core_top_offset,
             })
         return out
 

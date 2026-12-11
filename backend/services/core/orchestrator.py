@@ -64,6 +64,7 @@ from backend.services.detection_agents import (
 from backend.services.detection_agents.core_wall_detection_agent import (
     CoreWallDetectionAgent,
 )
+from backend.services.vlm import VlmDetector, bucket_by_type
 from backend.services.cnn_classifier import load_cnn
 
 # ── Intelligence layer ────────────────────────────────────────────────────────
@@ -153,6 +154,12 @@ class PipelineOrchestrator:
         self.stairs_agent = UntrainedDetectionAgent("stairs")
         self.lift_agent   = UntrainedDetectionAgent("lift")
         self.slab_agent   = UntrainedDetectionAgent("slab")
+
+        # VLM detection backend — used when DETECTION_BACKEND=vlm (branch in
+        # _run_detection). Replaces the trained YOLO/UNet agents above with a
+        # VLM (interactive operator detections, or tiled Gemini). Constructed
+        # once; stateless across concurrent jobs (job_id passed per call).
+        self.vlm_detector = VlmDetector()
 
     # ──────────────────────────────────────────────────────────────────────────
 
@@ -465,25 +472,41 @@ class PipelineOrchestrator:
             vector_data=vector_data,
             schedule_texts=schedule_page_texts,
         )
-        (
-            grid_info,
-            col_dets,
-            wall_dets,
-            core_wall_dets,
-            sf_dets,
-            stair_dets,
-            lift_dets,
-            slab_dets,
-        ) = await asyncio.gather(
-            self.grid_agent.detect_grid(ctx),
-            self.column_agent.detect(ctx),
-            self.wall_agent.detect(ctx),
-            self.core_wall_agent.detect(ctx),
-            self.structural_framing_agent.detect(ctx),
-            self.stairs_agent.detect(ctx),
-            self.lift_agent.detect(ctx),
-            self.slab_agent.detect(ctx),
-        )
+        detection_backend = os.getenv("DETECTION_BACKEND", "yolo").strip().lower()
+        # Grid detection is backend-independent (it supplies the px→mm scale),
+        # so it runs once regardless of which element detector follows.
+        grid_task = self.grid_agent.detect_grid(ctx)
+        if detection_backend == "vlm":
+            # Trained YOLO/UNet agents are bypassed; a VLM produces every element type.
+            grid_info, all_dets = await asyncio.gather(
+                grid_task,
+                self.vlm_detector.detect_all(ctx, job_id),
+            )
+            (col_dets, wall_dets, core_wall_dets, sf_dets,
+             stair_dets, lift_dets, slab_dets) = bucket_by_type(all_dets)
+            logger.info(
+                f"[detect] VLM backend (source={self.vlm_detector.source}): "
+                f"{len(all_dets)} detections")
+        else:
+            (
+                grid_info,
+                col_dets,
+                wall_dets,
+                core_wall_dets,
+                sf_dets,
+                stair_dets,
+                lift_dets,
+                slab_dets,
+            ) = await asyncio.gather(
+                grid_task,
+                self.column_agent.detect(ctx),
+                self.wall_agent.detect(ctx),
+                self.core_wall_agent.detect(ctx),
+                self.structural_framing_agent.detect(ctx),
+                self.stairs_agent.detect(ctx),
+                self.lift_agent.detect(ctx),
+                self.slab_agent.detect(ctx),
+            )
         self._save_job_checkpoint(job_id, "render.jpg", image_data["image"])
         self._save_job_checkpoint(job_id, "px_detections.json", col_dets)
         if self.wall_agent.last_artifacts:

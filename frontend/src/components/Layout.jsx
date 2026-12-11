@@ -5,10 +5,12 @@ import Viewer from './Viewer';
 import EditPanel from './EditPanel';
 import ReviewQueueBanner from './ReviewQueueBanner';
 import ElementSearch from './ElementSearch';
+import CorrectionCanvas from './CorrectionCanvas';
 import { useModelSession } from '../hooks/useModelSession';
 
 const Layout = () => {
   const s = useModelSession();
+  const [showFix, setShowFix] = React.useState(false);
 
   return (
     <div className="w-screen h-screen flex flex-col bg-slate-950 overflow-hidden">
@@ -222,6 +224,19 @@ const Layout = () => {
             </div>
           )}
 
+          {/* Pen-annotation correction — draw on wrong detections, VLM fixes them */}
+          {s.modelReady && s.jobId && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10">
+              <button
+                onClick={() => setShowFix(true)}
+                className="bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-semibold rounded-lg px-3 py-1.5 border border-rose-400/40 shadow"
+                title="Draw on a wrong detection and describe the fix"
+              >
+                ✏️ Fix on plan
+              </button>
+            </div>
+          )}
+
           {s.modelReady && s.flaggedColumns.length > 0 && (
             <ReviewQueueBanner
               columns={s.flaggedColumns}
@@ -289,6 +304,15 @@ const Layout = () => {
         </aside>
 
       </div>
+
+      {/* ── Pen-annotation correction overlay ──────────────────────────────── */}
+      {showFix && s.jobId && (
+        <CorrectionCanvas
+          jobId={s.jobId}
+          applyCorrection={s.applyCorrection}
+          onClose={() => setShowFix(false)}
+        />
+      )}
 
       {/* ── Confidence gate modal ──────────────────────────────────────────── */}
       {s.revitGate && (

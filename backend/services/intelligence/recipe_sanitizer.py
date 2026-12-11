@@ -358,21 +358,6 @@ def _point_in_polygon(x: float, y: float, polygon: list[tuple[float, float]]) ->
     return inside
 
 
-def _point_segment_dist(
-    px: float, py: float,
-    ax: float, ay: float,
-    bx: float, by: float,
-) -> float:
-    vx, vy = bx - ax, by - ay
-    L2 = vx * vx + vy * vy
-    if L2 < 1e-9:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / L2))
-    qx = ax + t * vx
-    qy = ay + t * vy
-    return math.hypot(px - qx, py - qy)
-
-
 def _beam_axis(dx: float, dy: float) -> str:
     return "x" if abs(dx) >= abs(dy) else "y"
 
