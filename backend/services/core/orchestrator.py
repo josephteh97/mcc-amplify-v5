@@ -943,6 +943,22 @@ class PipelineOrchestrator:
         rvt_status  = "skipped"
         rvt_warnings_final: list = []
         _use_agent  = os.getenv("USE_AGENT_BUILDER", "").lower() == "true"
+
+        # Fallback: if the Windows Revit server is not reachable (Revit not turned
+        # on, or off-LAN), skip the RVT build cleanly and deliver the glTF only.
+        # This is an expected "skipped", not a "failed" — no doomed build attempts
+        # and no traceback. (The glTF was already exported before this stage.)
+        if not await self.rvt_exporter.client.check_health():
+            logger.info(
+                "Revit server not reachable (%s) — skipping RVT build; "
+                "delivering glTF only.", self.rvt_exporter.client.server_url,
+            )
+            emit(observer.warn(job_id, "rvt_skipped_no_server", {
+                "reason": "Revit server not connected",
+                "server": self.rvt_exporter.client.server_url,
+            }))
+            return rvt_path, vision_diff, rvt_status, rvt_warnings_final
+
         try:
             if _use_agent:
                 rvt_path, vision_diff = await self._run_agent_export(recipe, job_id, progress, pdf_filename)
