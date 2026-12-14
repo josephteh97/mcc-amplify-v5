@@ -30,16 +30,23 @@ _PROMPT = (
     "crosses, arrows, text), use them to decide what to fix.\n\n"
     "CURRENT ELEMENTS (reference them by \"index\" within their \"type\"):\n{elements}\n\n"
     "USER INSTRUCTION: {instruction}\n\n"
-    "Return ONLY a JSON array of actions. Each action is one of:\n"
+    "Positions use image fractions: u,v in 0..1 (u=left->right, v=top->bottom) at "
+    "the CENTRE of the relevant pen mark. Lengths are millimetres.\n\n"
+    "Return ONLY a JSON array of actions. Use as many as the fix needs. Each is one of:\n"
+    "EDIT AN EXISTING element (reference it by its \"type\" + \"index\" above):\n"
     '  {{"op":"delete","type":T,"index":I}}\n'
-    '  {{"op":"reclassify","type":T,"index":I,"new_type":T2}}   // wall<->structural_framing only\n'
-    '  {{"op":"set_dims","type":T,"index":I,"changes":{{"width":W,"depth":D}}}}  // or thickness/height\n'
-    '  {{"op":"add","type":"column","at":[u,v]}}   // place a NEW column where the user '
-    "marked an empty spot. u,v are fractions 0..1 of the image at the CENTRE of the pen "
-    'mark (u=left->right, v=top->bottom). Add "size_mm":S for an SxS column (else a default is used).\n'
-    "T is one of: column, wall, structural_framing, slab, core_wall. "
-    "Only reference existing indices for delete/reclassify/set_dims. "
-    '"add" is for columns only. Return [] if nothing should change.'
+    '  {{"op":"set_dims","type":T,"index":I,"changes":{{...}}}}   // any of width, depth, height, thickness, elevation, diameter\n'
+    '  {{"op":"reclassify","type":T,"index":I,"new_type":T2}}     // wall<->structural_framing only\n'
+    '  {{"op":"move","type":"column","index":I,"to":[u,v]}}       // move a column to the marked spot\n'
+    '  {{"op":"move","type":T,"index":I,"from":[u,v],"to":[u,v]}} // move a wall/beam: new end points\n'
+    "ADD A NEW element where the user marked an empty spot:\n"
+    '  {{"op":"add","type":"column","at":[u,v],"size_mm":S}}            // S optional\n'
+    '  {{"op":"add","type":"wall","from":[u,v],"to":[u,v],"thickness_mm":Tk,"height_mm":H}}  // Tk,H optional\n'
+    '  {{"op":"add","type":"structural_framing","from":[u,v],"to":[u,v],"width_mm":W,"depth_mm":D}}  // beam; W,D optional\n'
+    '  {{"op":"add","type":"slab","boundary":[[u,v],[u,v],[u,v],...],"thickness_mm":Tk}}  // >=3 corners; Tk optional\n'
+    "T is one of: column, wall, structural_framing, slab. Only reference indices that "
+    "exist above. Omit optional mm fields to use sensible defaults. Return [] if nothing "
+    "should change."
 )
 
 
@@ -82,40 +89,93 @@ async def interpret(recipe: dict, instruction: str = "", annotation_b64: str | N
     text = await gemini_json(_parts, client=client)
     actions = [a for a in extract_json_array(text, ["actions"])
                if isinstance(a, dict) and "op" in a]
-    actions = _resolve_adds(recipe, actions)
+    actions = _resolve_geometry(recipe, actions)
     log.info("[correct/engine] instruction=%r -> %d actions", instruction, len(actions))
     return actions
 
 
-def _resolve_adds(recipe: dict, actions: list[dict]) -> list[dict]:
-    """Turn Gemini `add` actions (which carry a normalized `at:[u,v]` pen-mark
-    position) into apply-ready ones with a world-mm `element`. Non-add actions
-    pass through untouched. An add that can't be placed (no floor_plan, missing
-    position, non-column type) is dropped with a warning rather than failing the
-    whole batch."""
-    from .placement import DEFAULT_COLUMN_SIZE_MM, new_column_element, uv_to_world
+def _resolve_geometry(recipe: dict, actions: list[dict]) -> list[dict]:
+    """Turn Gemini `add`/`move` actions carrying normalized pen-mark positions
+    (`at`/`from`/`to`/`boundary` in 0..1 image coords) into apply-ready actions
+    with world-mm geometry. `delete`/`set_dims`/`reclassify`, and actions that are
+    already resolved (`element`/`changes` present), pass through untouched. An
+    action that can't be placed (no floor_plan, missing/too-few positions, or an
+    unsupported type) is dropped with a warning rather than failing the batch."""
+    from . import placement as P
 
-    floor_plan = recipe.get("floor_plan")
+    fp = recipe.get("floor_plan")
+
+    def world(uv):
+        if not (isinstance(uv, (list, tuple)) and len(uv) >= 2):
+            return None
+        return P.uv_to_world(fp, uv[0], uv[1])
+
+    def num(v, default):
+        try:
+            return float(v) if v is not None else float(default)
+        except (TypeError, ValueError):
+            return float(default)
+
     resolved: list[dict] = []
     for a in actions:
-        if a.get("op") != "add" or "element" in a:
-            resolved.append(a)
+        op, typ = a.get("op"), a.get("type")
+
+        # ---- ADD a new element from pen marks ----
+        if op == "add" and "element" not in a:
+            if typ == "column":
+                pos = world(a.get("at") or a.get("location") or a.get("center"))
+                if pos is None:
+                    log.warning("[correct/engine] add column: no placeable position — skipped")
+                    continue
+                el = P.new_column_element(recipe, pos[0], pos[1],
+                                         width=num(a.get("size_mm") or a.get("size"),
+                                                   P.DEFAULT_COLUMN_SIZE_MM))
+            elif typ in ("wall", "structural_framing"):
+                s, e = world(a.get("from") or a.get("start")), world(a.get("to") or a.get("end"))
+                if s is None or e is None:
+                    log.warning("[correct/engine] add %s: need from+to marks — skipped", typ)
+                    continue
+                if typ == "wall":
+                    el = P.new_wall_element(recipe, s, e,
+                                            thickness=num(a.get("thickness_mm"), P.DEFAULT_WALL_THICKNESS_MM),
+                                            height=num(a.get("height_mm"), P.DEFAULT_WALL_HEIGHT_MM))
+                else:
+                    el = P.new_beam_element(recipe, s, e,
+                                            width=num(a.get("width_mm"), P.DEFAULT_BEAM_WIDTH_MM),
+                                            depth=num(a.get("depth_mm"), P.DEFAULT_BEAM_DEPTH_MM))
+            elif typ == "slab":
+                pts = [p for p in (world(uv) for uv in (a.get("boundary") or [])) if p is not None]
+                if len(pts) < 3:
+                    log.warning("[correct/engine] add slab: need >=3 boundary marks — skipped")
+                    continue
+                el = P.new_slab_element(recipe, pts,
+                                        thickness=num(a.get("thickness_mm"), P.DEFAULT_SLAB_THICKNESS_MM))
+            else:
+                log.warning("[correct/engine] add: unsupported type %r — skipped", typ)
+                continue
+            resolved.append({"op": "add", "type": el["type"], "element": el})
             continue
-        if a.get("type", "column") != "column":
-            log.warning("[correct/engine] add only supports column (got %r) — skipped",
-                        a.get("type"))
+
+        # ---- MOVE an existing element to pen marks ----
+        if op == "move" and "changes" not in a:
+            if typ == "column":
+                pos = world(a.get("to") or a.get("at"))
+                if pos is None:
+                    log.warning("[correct/engine] move column: no target mark — skipped")
+                    continue
+                resolved.append({"op": "move", "type": "column", "index": a.get("index"),
+                                 "changes": {"location": P.world_point(pos[0], pos[1])}})
+            elif typ in ("wall", "structural_framing"):
+                s, e = world(a.get("from") or a.get("start")), world(a.get("to") or a.get("end"))
+                if s is None or e is None:
+                    log.warning("[correct/engine] move %s: need from+to marks — skipped", typ)
+                    continue
+                resolved.append({"op": "move", "type": typ, "index": a.get("index"),
+                                 "changes": {"start_point": P.world_point(s[0], s[1]),
+                                             "end_point": P.world_point(e[0], e[1])}})
+            else:
+                log.warning("[correct/engine] move: unsupported type %r — skipped", typ)
             continue
-        at = a.get("at") or a.get("location") or a.get("center")
-        if not (isinstance(at, (list, tuple)) and len(at) >= 2):
-            log.warning("[correct/engine] add has no position — skipped: %r", a)
-            continue
-        world = uv_to_world(floor_plan, at[0], at[1])
-        if world is None:
-            log.warning("[correct/engine] cannot place added column (no floor_plan "
-                        "mapping) — skipped")
-            continue
-        size = a.get("size_mm") or a.get("size")
-        width = float(size) if size else DEFAULT_COLUMN_SIZE_MM
-        element = new_column_element(recipe, world[0], world[1], width=width)
-        resolved.append({"op": "add", "type": "column", "element": element})
+
+        resolved.append(a)
     return resolved

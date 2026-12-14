@@ -4,9 +4,13 @@ import pytest
 
 from backend.services.corrections.placement import (
     DEFAULT_COLUMN_SIZE_MM,
+    new_beam_element,
     new_column_element,
+    new_slab_element,
+    new_wall_element,
     normalize_uv,
     uv_to_world,
+    world_point,
 )
 
 
@@ -73,3 +77,35 @@ def test_new_column_element_id_increments_and_custom_size():
     assert el["id"] == "column_1"
     assert el["width"] == el["depth"] == 600.0
     assert el["type_name"] == "600x600mm"
+
+
+def test_world_point():
+    assert world_point(10, 20) == {"x": 10.0, "y": 20.0, "z": 0.0}
+
+
+def test_new_wall_element_schema():
+    recipe = {"walls": []}
+    el = new_wall_element(recipe, (0, 0), (5000, 0), thickness=150, height=3000)
+    assert el["id"] == "wall_0" and el["type"] == "wall"
+    assert el["start_point"] == {"x": 0.0, "y": 0.0, "z": 0.0}
+    assert el["end_point"] == {"x": 5000.0, "y": 0.0, "z": 0.0}
+    assert el["thickness"] == 150.0 and el["height"] == 3000.0
+    assert "user_added" in el["flags"]
+
+
+def test_new_beam_element_schema():
+    recipe = {"structural_framing": [{"id": "structural_framing_0"}]}
+    el = new_beam_element(recipe, (0, 0), (8000, 0), width=400, depth=700)
+    assert el["id"] == "structural_framing_1" and el["type"] == "structural_framing"
+    assert el["width"] == 400.0 and el["depth"] == 700.0
+    assert el["family_type"] == "RCBeam400x700mm"
+    assert el["start_point"]["x"] == 0.0 and el["end_point"]["x"] == 8000.0
+
+
+def test_new_slab_element_schema():
+    recipe = {"slabs": []}
+    el = new_slab_element(recipe, [(0, 0), (6000, 0), (6000, 6000), (0, 6000)], thickness=250)
+    assert el["id"] == "slab_0" and el["type"] == "slab"
+    assert len(el["boundary_points"]) == 4
+    assert el["boundary_points"][1] == {"x": 6000.0, "y": 0.0}
+    assert el["thickness"] == 250.0 and el["elevation"] == 0.0
