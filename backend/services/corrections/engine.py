@@ -69,7 +69,7 @@ async def interpret(recipe: dict, instruction: str = "", annotation_b64: str | N
                             instruction=instruction or "(see pen marks on the image)")
 
     def _parts():
-        parts = [gtypes.Part.from_text(prompt)]
+        parts = [gtypes.Part.from_text(text=prompt)]
         if annotation_b64:
             raw = base64.b64decode(annotation_b64.split(",", 1)[-1])
             parts.insert(0, gtypes.Part.from_bytes(data=raw, mime_type="image/png"))

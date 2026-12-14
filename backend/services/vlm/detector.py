@@ -293,7 +293,7 @@ class VlmDetector:
             buf = io.BytesIO()
             Image.fromarray(crop).save(buf, format="PNG")
             return [gtypes.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
-                    gtypes.Part.from_text(prompt)]
+                    gtypes.Part.from_text(text=prompt)]
 
         async def do_tile(t):
             if state["stop"]:

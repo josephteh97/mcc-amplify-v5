@@ -6,11 +6,13 @@ import EditPanel from './EditPanel';
 import ReviewQueueBanner from './ReviewQueueBanner';
 import ElementSearch from './ElementSearch';
 import CorrectionCanvas from './CorrectionCanvas';
+import CorrectionChat from './CorrectionChat';
 import { useModelSession } from '../hooks/useModelSession';
 
 const Layout = () => {
   const s = useModelSession();
   const [showFix, setShowFix] = React.useState(false);
+  const [rightTab, setRightTab] = React.useState('fix');
 
   return (
     <div className="w-screen h-screen flex flex-col bg-slate-950 overflow-hidden">
@@ -24,7 +26,17 @@ const Layout = () => {
           <span className="text-sm font-bold text-slate-900 tracking-wide">MCC Singapore</span>
           <span className="text-slate-600 text-xs font-light">· Floor Plan → 3D BIM</span>
         </div>
-        <span className="text-xs text-slate-800 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
+        <div className="flex items-center gap-4">
+          <button
+            onClick={() => (s.jobId ? setShowFix(true)
+              : alert('Upload and process a drawing first, then draw on it to fix detections.'))}
+            className="bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold rounded-lg px-3 py-1.5 shadow"
+            title="Draw on a wrong detection and describe the fix"
+          >
+            ✏️ Fix on plan
+          </button>
+          <span className="text-xs text-slate-800 font-medium">China Jingye Engineering Corporation Ltd (Singapore Branch)</span>
+        </div>
       </header>
 
       {/* ── Three-column workspace ──────────────────────────────────── */}
@@ -224,19 +236,6 @@ const Layout = () => {
             </div>
           )}
 
-          {/* Pen-annotation correction — draw on wrong detections, VLM fixes them */}
-          {s.modelReady && s.jobId && (
-            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10">
-              <button
-                onClick={() => setShowFix(true)}
-                className="bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-semibold rounded-lg px-3 py-1.5 border border-rose-400/40 shadow"
-                title="Draw on a wrong detection and describe the fix"
-              >
-                ✏️ Fix on plan
-              </button>
-            </div>
-          )}
-
           {s.modelReady && s.flaggedColumns.length > 0 && (
             <ReviewQueueBanner
               columns={s.flaggedColumns}
@@ -291,14 +290,29 @@ const Layout = () => {
           )}
         </main>
 
-        {/* ── RIGHT: Chat agent ───────────────────────────────────── */}
+        {/* ── RIGHT: AI panel — Fix (Gemini corrections) · Ask (local Ollama) ── */}
         <aside className="w-80 shrink-0 flex flex-col bg-slate-900 border-l border-slate-800">
-          <div className="px-4 pt-4 pb-2 shrink-0">
-            <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-widest">AI Worker</p>
+          <div className="flex gap-1 px-3 pt-3 shrink-0">
+            <button
+              onClick={() => setRightTab('fix')}
+              className={`flex-1 rounded-t-md px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider ${
+                rightTab === 'fix' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:text-slate-300'}`}
+            >
+              🛠 Fix with AI
+            </button>
+            <button
+              onClick={() => setRightTab('chat')}
+              className={`flex-1 rounded-t-md px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider ${
+                rightTab === 'chat' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:text-slate-300'}`}
+            >
+              💬 Ask (local)
+            </button>
           </div>
-          <div className="flex-1 min-h-0 px-3 pb-3">
+          <div className="flex-1 min-h-0 px-3 pb-3 pt-2">
             <div className="h-full">
-              <ChatPanel jobId={s.jobId} />
+              {rightTab === 'fix'
+                ? <CorrectionChat jobId={s.jobId} modelReady={s.modelReady} applyCorrection={s.applyCorrection} />
+                : <ChatPanel jobId={s.jobId} />}
             </div>
           </div>
         </aside>

@@ -135,25 +135,41 @@ class PipelineOrchestrator:
         self.column_pipeline  = ColumnPipeline()
 
         weights = Path(__file__).parent.parent.parent / "ml" / "weights"
+        self.detection_backend = os.getenv("DETECTION_BACKEND", "yolo").strip().lower()
 
         # ── Detection agents (one per structural element type) ────────────────
-        self.grid_agent               = GridDetectionAgent(self.grid_detector)
-        self.column_agent             = ColumnDetectionAgent(
-            primary_yolo_model=load_yolo(weights / "column-detect.pt"),
-            rescue_yolo_model=load_yolo(weights / "column_rescue.pt"),
-            cnn_model=load_cnn(weights / "column_classifier.pt"),
-        )
-        self.structural_framing_agent = YoloDetectionAgent(
-            load_yolo(weights / "structural-framing-detect.pt"), "structural_framing",
-            min_squareness=0.0,   # beams are rectangular, not square
-            max_side=300,
-            imgsz=640,            # framing model trained at 640 (column at 1280)
-        )
-        self.wall_agent  = WallDetectionAgent(weights)        # UNet raster walls (hard-fail gate)
-        self.core_wall_agent = CoreWallDetectionAgent(weights)  # filled-region core walls (inert until its model ships)
-        self.stairs_agent = UntrainedDetectionAgent("stairs")
-        self.lift_agent   = UntrainedDetectionAgent("lift")
-        self.slab_agent   = UntrainedDetectionAgent("slab")
+        self.grid_agent = GridDetectionAgent(self.grid_detector)  # grid always runs
+
+        if self.detection_backend == "vlm":
+            # Trained YOLO/UNet detectors are DISABLED — not even constructed,
+            # so no .pt weights are loaded and the app runs without them. A VLM
+            # (interactive operator, or tiled Gemini) produces every detection.
+            self.column_agent = None
+            self.structural_framing_agent = None
+            self.wall_agent = None
+            self.core_wall_agent = None
+            self.stairs_agent = None
+            self.lift_agent = None
+            self.slab_agent = None
+            logger.info("[detect] DETECTION_BACKEND=vlm — trained YOLO/UNet agents "
+                        "disabled (no weights loaded)")
+        else:
+            self.column_agent             = ColumnDetectionAgent(
+                primary_yolo_model=load_yolo(weights / "column-detect.pt"),
+                rescue_yolo_model=load_yolo(weights / "column_rescue.pt"),
+                cnn_model=load_cnn(weights / "column_classifier.pt"),
+            )
+            self.structural_framing_agent = YoloDetectionAgent(
+                load_yolo(weights / "structural-framing-detect.pt"), "structural_framing",
+                min_squareness=0.0,   # beams are rectangular, not square
+                max_side=300,
+                imgsz=640,            # framing model trained at 640 (column at 1280)
+            )
+            self.wall_agent  = WallDetectionAgent(weights)        # UNet raster walls (hard-fail gate)
+            self.core_wall_agent = CoreWallDetectionAgent(weights)  # filled-region core walls (inert until its model ships)
+            self.stairs_agent = UntrainedDetectionAgent("stairs")
+            self.lift_agent   = UntrainedDetectionAgent("lift")
+            self.slab_agent   = UntrainedDetectionAgent("slab")
 
         # VLM detection backend — used when DETECTION_BACKEND=vlm (branch in
         # _run_detection). Replaces the trained YOLO/UNet agents above with a
@@ -472,11 +488,10 @@ class PipelineOrchestrator:
             vector_data=vector_data,
             schedule_texts=schedule_page_texts,
         )
-        detection_backend = os.getenv("DETECTION_BACKEND", "yolo").strip().lower()
         # Grid detection is backend-independent (it supplies the px→mm scale),
         # so it runs once regardless of which element detector follows.
         grid_task = self.grid_agent.detect_grid(ctx)
-        if detection_backend == "vlm":
+        if self.detection_backend == "vlm":
             # Trained YOLO/UNet agents are bypassed; a VLM produces every element type.
             grid_info, all_dets = await asyncio.gather(
                 grid_task,
@@ -509,7 +524,7 @@ class PipelineOrchestrator:
             )
         self._save_job_checkpoint(job_id, "render.jpg", image_data["image"])
         self._save_job_checkpoint(job_id, "px_detections.json", col_dets)
-        if self.wall_agent.last_artifacts:
+        if self.wall_agent is not None and self.wall_agent.last_artifacts:
             self._save_job_checkpoint(
                 job_id, "wall_mask.png", self.wall_agent.last_artifacts["mask"])
             self._save_job_checkpoint(
@@ -565,7 +580,9 @@ class PipelineOrchestrator:
         (enlarged_results, joints_00); both empty when no enlarged pages."""
         enlarged_results: list = []
         joints_00: list = []
-        if enlarged_paths:
+        # Stage 3b uses the column YOLO on enlarged pages — skipped in VLM mode
+        # (the trained models are disabled).
+        if enlarged_paths and self.detection_backend != "vlm":
             emit(observer.stage_started(job_id, 31, "Enlarged quadrants + construction joints"))
             progress(35, "Enlarged quadrants + construction joints…")
             yolo = self.column_agent.model
